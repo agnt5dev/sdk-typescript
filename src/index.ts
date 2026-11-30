@@ -342,6 +342,7 @@ export type {
   ToolCall as LMToolCall,
   TokenUsage as LMTokenUsage,
   GenerateResponse as LMGenerateResponse,
+  Citation,
   StreamChunk,
   ReasoningEffort,
   Modality,

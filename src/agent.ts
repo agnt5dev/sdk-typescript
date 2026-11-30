@@ -8,7 +8,12 @@ import { rejectsSamplingParams } from './providers/model-caps.js';
 import type { Context, ToolSchema } from './types.js';
 import { Tool, requireAgentCanPause } from './tool.js';
 import { ContextImpl } from './context.js';
-import { LM, normalizePromptCache, validateModelForProvider } from './lm.js';
+import {
+  LM,
+  normalizeCitations,
+  normalizePromptCache,
+  validateModelForProvider,
+} from './lm.js';
 import type { Sandbox } from './sandbox.js';
 import { sandboxTools } from './sandbox-tools.js';
 import { Skill, makeLoadSkillTool, renderCatalog, resolveSkills, type SkillInput } from './skills.js';
@@ -16,6 +21,7 @@ import { loadAgentsMd, renderGuidance, type AgentsMdSource } from './agents-md.j
 import type {
   BuiltInTool,
   CacheOption,
+  Citation,
   Message as LMMessage,
   GenerateRequest as LMGenerateRequest,
   GenerateResponse as LMGenerateResponse,
@@ -164,6 +170,7 @@ export interface GenerateResponse {
   usage?: TokenUsage;
   finishReason?: string;
   toolCalls?: ToolCall[];
+  citations?: Citation[];
 }
 
 export type LanguageModelStreamChunk =
@@ -225,6 +232,12 @@ export interface AgentResult {
     builtIn?: boolean;
   }>;
   context: Context;
+  /**
+   * Sources the model cited across every turn of the run, in the order they
+   * first appeared, each listed once. Always set on results the agent builds;
+   * optional so results returned from callbacks don't have to set it.
+   */
+  citations?: Citation[];
   /** Name of agent control was handed off to (null if no handoff) */
   handoffTo: string | null;
   /** Metadata from the handoff (empty if no handoff) */
@@ -850,6 +863,7 @@ export class Agent {
       } : undefined,
       finishReason: response.finishReason ?? response.finish_reason,
       toolCalls: response.toolCalls ?? response.tool_calls,
+      citations: normalizeCitations(response.citations),
     };
   }
 
@@ -1239,6 +1253,7 @@ export class Agent {
             provider,
             output: response.text,
             toolCalls: response.toolCalls ?? null,
+            citations: response.citations,
             inputTokens: usage?.promptTokens ?? 0,
             outputTokens: usage?.completionTokens ?? 0,
             totalTokens: usage?.totalTokens ?? 0,
@@ -1400,6 +1415,7 @@ export class Agent {
             provider,
             output: response.text ?? '',
             toolCalls: response.toolCalls ?? null,
+            citations: response.citations,
             inputTokens: usage?.promptTokens ?? 0,
             outputTokens: usage?.completionTokens ?? 0,
             totalTokens: usage?.totalTokens ?? 0,
@@ -1565,6 +1581,9 @@ export class Agent {
 
     const toolNames = Array.from(this.tools.keys());
     const allToolCalls: AgentResult['toolCalls'] = [];
+    // Each model turn can cite sources, such as the pages a web search used;
+    // the result lists all of them, not only the final turn's.
+    let allCitations: Citation[] = [];
 
     // ── AgentStarted ──
     if (!managed) yield agentStarted(this.name, agentCorrelationId, {
@@ -1636,6 +1655,8 @@ export class Agent {
         if (!response) {
           throw new Error(`Model '${this.modelName}' stream completed without a response`);
         }
+
+        allCitations = normalizeCitations([...allCitations, ...(response.citations ?? [])]);
 
         const builtInNames = builtInToolNames(this.builtInTools);
         let localToolCalls = response.toolCalls ?? [];
@@ -1753,6 +1774,7 @@ export class Agent {
                   output: (result as any).output,
                   toolCalls: [...allToolCalls, ...((result as any).tool_calls || [])],
                   context: ctx,
+                  citations: normalizeCitations([...allCitations, ...((result as any).citations || [])]),
                   handoffTo: (result as any).to_agent,
                   handoffMetadata: result as Record<string, any>,
                 };
@@ -1857,6 +1879,7 @@ export class Agent {
             output: response.text,
             toolCalls: allToolCalls,
             context: ctx,
+            citations: allCitations,
             handoffTo: null,
             handoffMetadata: {},
           };

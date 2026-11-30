@@ -192,6 +192,56 @@ describe('LM durable activation', () => {
     expect(transport.completeRequests).toHaveLength(0);
   });
 
+  it('records the cited sources with the accepted final', async () => {
+    generate.mockClear();
+    const transport = new ModelActivationTransport();
+    const context = durableContext(transport);
+    const citations = [{ url: 'https://example.com/crm', title: 'CRM guide', citedText: 'Built for accounting firms.' }];
+    generate.mockImplementationOnce(async request => ({
+      id: 'response-cited',
+      model: request.model,
+      text: 'cited final',
+      finishReason: 'stop',
+      citations: citations.map(citation => ({ ...citation })),
+    }) as any);
+
+    const response = await runWithContext(
+      { runId: context.runId, executionContext: context },
+      () => LM.openai().generate({
+        model: 'openai/gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    );
+
+    expect(response.citations).toEqual(citations);
+    const recorded = JSON.parse(new TextDecoder().decode(transport.completeRequests[0].output));
+    expect(recorded.citations).toEqual(citations);
+  });
+
+  it('replays the cited sources of an accepted final', async () => {
+    generate.mockClear();
+    const citations = [{ url: 'https://example.com/crm', title: 'CRM guide' }];
+    const transport = new ModelActivationTransport({
+      id: 'response-replay',
+      model: 'openai/gpt-4o-mini',
+      text: 'replayed final',
+      finishReason: 'stop',
+      citations,
+    });
+    const context = durableContext(transport);
+
+    const response = await runWithContext(
+      { runId: context.runId, executionContext: context },
+      () => LM.openai().generate({
+        model: 'openai/gpt-4o-mini',
+        messages: [{ role: 'user', content: 'hello' }],
+      }),
+    );
+
+    expect(response.citations).toEqual(citations);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
   it('records and returns structured output recovered from text (AGNT5-1416)', async () => {
     generate.mockClear();
     const transport = new ModelActivationTransport();

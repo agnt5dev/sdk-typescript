@@ -90,6 +90,14 @@ export interface TokenUsage {
   cacheCreationTokens?: number;
 }
 
+/** One source a provider tied to an answer, such as a page a built-in web search used. */
+export interface Citation {
+  url: string;
+  title?: string;
+  /** The passage the provider quoted from the source, when it sends one. */
+  citedText?: string;
+}
+
 export interface GenerateResponse {
   id: string;
   model: string;
@@ -100,6 +108,12 @@ export interface GenerateResponse {
   toolCalls?: ToolCall[];
   structuredOutput?: unknown;
   raw?: string; // JSON string
+  /**
+   * Sources the provider cited. Responses from `LM` always carry a list,
+   * empty when nothing was cited; the field is optional so models you
+   * implement yourself don't have to set it.
+   */
+  citations?: Citation[];
 }
 
 export interface StreamChunk {
@@ -563,6 +577,33 @@ function withStructuredOutputFallback(
   }
 }
 
+/**
+ * Reads citations from a native response, a recorded final or a custom
+ * model. napi-rs sends a missing title as `null`, and journal payloads spell
+ * the passage `cited_text`, so both are folded into the public shape.
+ * Exact repeats are dropped, matching sdk-core.
+ */
+export function normalizeCitations(value: unknown): Citation[] {
+  if (!Array.isArray(value)) return [];
+  const citations: Citation[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || typeof (item as any).url !== 'string') continue;
+    const raw = item as { url: string; title?: unknown; citedText?: unknown; cited_text?: unknown };
+    const citedText = raw.citedText ?? raw.cited_text;
+    const citation: Citation = withoutUndefined({
+      url: raw.url,
+      title: typeof raw.title === 'string' ? raw.title : undefined,
+      citedText: typeof citedText === 'string' ? citedText : undefined,
+    }) as Citation;
+    const key = JSON.stringify([citation.url, citation.title ?? null, citation.citedText ?? null]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    citations.push(citation);
+  }
+  return citations;
+}
+
 function normalizeNativeResponse(
   response: GenerateResponse,
   responseFormat?: ResponseFormatOption,
@@ -575,6 +616,7 @@ function normalizeNativeResponse(
     ...response,
     toolCalls,
     structuredOutput: parseJsonIfPossible(response.structuredOutput),
+    citations: normalizeCitations(response.citations),
   }, responseFormat);
 }
 
@@ -620,7 +662,9 @@ function encodeDurableModelResponse(response: GenerateResponse): Uint8Array {
 }
 
 function decodeDurableModelResponse(value: Uint8Array): GenerateResponse {
-  return JSON.parse(new TextDecoder().decode(value)) as GenerateResponse;
+  const response = JSON.parse(new TextDecoder().decode(value)) as GenerateResponse;
+  // A final recorded before citations existed has none; give it an empty list.
+  return { ...response, citations: normalizeCitations(response.citations) };
 }
 
 async function modelTerminalEvidence(response: GenerateResponse): Promise<ActivationEvidence[]> {
@@ -1262,6 +1306,7 @@ async function runManagedPrompt(request: GenerateRequest): Promise<GenerateRespo
     } : undefined,
     finishReason: data.finish_reason,
     raw: JSON.stringify(data),
+    citations: [],
   };
 }
 
