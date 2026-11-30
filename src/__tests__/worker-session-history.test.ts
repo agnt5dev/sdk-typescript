@@ -56,6 +56,10 @@ describe('agent session history', () => {
     { name: 'the gateway fails', onGet: () => new Response('{"error":"unavailable"}', { status: 503 }) },
     { name: 'the request fails', onGet: () => { throw new TypeError('fetch failed'); } },
     { name: 'the body is not JSON', onGet: () => new Response('<html>', { status: 200 }) },
+    // The gateway answers 200 with a null state when the stored bytes aren't JSON.
+    { name: 'the stored state is unreadable', onGet: () => new Response('{"state":null,"version":4}', { status: 200 }) },
+    { name: 'the stored state is not an object', onGet: () => new Response('{"state":"oops","version":4}', { status: 200 }) },
+    { name: 'the response has no state', onGet: () => new Response('{"version":4}', { status: 200 }) },
   ])('fails the run and keeps the stored history when $name', async ({ onGet }) => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const { sets } = stubGateway(onGet);

@@ -1960,7 +1960,13 @@ export class Worker {
     } catch (error) {
       throw failed(`response is not JSON: ${getErrorMessage(error)}`, error);
     }
-    const messages = data?.state?.messages ?? [];
+    // The gateway answers 200 with a null state when the stored bytes aren't
+    // JSON. That is a session it couldn't read, not an empty one.
+    const state = data?.state;
+    if (!state || typeof state !== 'object' || Array.isArray(state)) {
+      throw failed('stored state is missing or unreadable');
+    }
+    const messages = state.messages ?? [];
     if (!Array.isArray(messages)) throw failed('stored messages are not a list');
     return messages.map((m: any) => ({ role: m?.role || 'user', content: m?.content || '' }));
   }
