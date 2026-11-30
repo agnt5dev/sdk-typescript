@@ -15,6 +15,8 @@
 
 import { randomUUID } from 'node:crypto';
 
+import type { Citation } from './lm.js';
+
 // ─── Base event fields ───────────────────────────────────────────────
 
 export interface BaseEvent {
@@ -1042,6 +1044,15 @@ export function lmStarted(
   };
 }
 
+/** Citations as journal and trace payloads spell them, matching the Python SDK. */
+export function citationsForPayload(citations: Citation[] | undefined): Array<Record<string, string | null>> {
+  return (citations ?? []).map(citation => ({
+    url: citation.url,
+    title: citation.title ?? null,
+    cited_text: citation.citedText ?? null,
+  }));
+}
+
 export function lmCompleted(
   correlationId: string,
   parentCorrelationId: string,
@@ -1050,6 +1061,8 @@ export function lmCompleted(
     provider: string;
     output: string;
     toolCalls?: any;
+    /** Sources the model cited; recorded only when there are some. */
+    citations?: Citation[];
     inputTokens: number;
     outputTokens: number;
     totalTokens: number;
@@ -1077,6 +1090,7 @@ export function lmCompleted(
     outputData: {
       output: opts.output,
       tool_calls: opts.toolCalls ?? null,
+      ...(opts.citations?.length ? { citations: citationsForPayload(opts.citations) } : {}),
     },
     durationMs: opts.durationMs,
     finishReason: opts.finishReason,

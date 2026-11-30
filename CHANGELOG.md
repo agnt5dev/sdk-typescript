@@ -7,6 +7,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-11-30
+
+### Added
+
+- Responses from `LM` carry `citations`, the sources the provider cited, as `Citation { url, title?, citedText? }`, and an empty list when it cited none. Claude and Gemini fill it when built-in web search grounds an answer, on `generate()` and on the completed chunk of `stream()`, with native bindings and in edge environments such as Cloudflare Workers. Gemini's `url` is a `vertexaisearch.cloud.google.com` redirect, with the source's domain as `title`. A durable model call records its citations with the final, so a replayed run returns them too.
+- `AgentResult.citations` lists the sources cited across every model turn of a run, including the turns of an agent it handed off to, in the order they first appeared, each once. `lm.completed` events and a hosted agent's run output record them as `citations: [{ url, title, cited_text }]` when there are any, and leave the payload unchanged otherwise.
+
+### Fixed
+
+- Claude and Gemini answers that use `BuiltInTool.WEB_SEARCH` keep their source URLs, through sdk-core's new `citations`. Before, the URLs never reached `LM` or `Agent`. For a non-streaming call, `raw` is now the provider's response body unchanged.
+- Report the worker's CPU and memory use to the runtime, through sdk-core 0.3.15, so the runtime stops adding runs to a worker close to its memory limit.
+
+### Upgrade
+
+- The native binding builds on sdk-core 0.3.15.
+
 ## [0.12.1] - 2026-11-21
 
 ### Security

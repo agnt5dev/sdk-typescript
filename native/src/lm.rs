@@ -759,6 +759,16 @@ pub struct JsGenerateResponse {
     pub tool_calls: Option<Vec<JsToolCall>>,
     pub structured_output: Option<String>, // JSON string
     pub raw: Option<String>,               // JSON string
+    /// Sources the provider cited, such as the pages a built-in web search
+    /// used. Empty when it cited none.
+    pub citations: Vec<JsCitation>,
+}
+
+#[napi(object)]
+pub struct JsCitation {
+    pub url: String,
+    pub title: Option<String>,
+    pub cited_text: Option<String>,
 }
 
 impl From<GenerateResponse> for JsGenerateResponse {
@@ -786,6 +796,16 @@ impl From<GenerateResponse> for JsGenerateResponse {
             .map(|value| serde_json::to_string(&value).ok())
             .flatten();
 
+        let citations = resp
+            .citations
+            .into_iter()
+            .map(|citation| JsCitation {
+                url: citation.url,
+                title: citation.title,
+                cited_text: citation.cited_text,
+            })
+            .collect();
+
         JsGenerateResponse {
             id: resp.id,
             model: resp.model,
@@ -796,6 +816,7 @@ impl From<GenerateResponse> for JsGenerateResponse {
             tool_calls,
             structured_output,
             raw,
+            citations,
         }
     }
 }
