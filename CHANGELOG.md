@@ -7,6 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- A step or durable tool that returns nothing (`undefined`) is recorded once and returns `undefined` on replay without running again. A workerless or standalone step used to read as never run, so it ran again, side effects included, on every resume; a step whose result crossed a pause in a managed worker did the same. On a durable activation, the step or tool ran and then failed while recording its result, leaving the activation neither completed nor failed. Every path now records "completed with no value" as `{"version":1,"kind":"undefined"}`, the marker functions and child workflows already use. Other results are recorded as before, so runs paused by an earlier release replay unchanged.
+- A step or tool whose result can't be stored as JSON, such as a `BigInt`, fails its activation without a retry instead of leaving it open. Declared steps accept `undefined` and no longer ask you to return `null` instead.
+
 ## [0.13.0] - 2026-12-05
 
 ### Added

@@ -14,6 +14,7 @@ import type {
 } from './types.js';
 import type { ContextImpl } from './context.js';
 import { ActivationError, ActivationErrorCode, ConfigurationError, ToolCannotPauseError } from './errors.js';
+import { decodeCheckpointOutput, encodeCheckpointOutput } from './activation-output.js';
 import { withSpan } from './tracing.js';
 import {
   ActivationKind,
@@ -203,14 +204,8 @@ export class Tool<TInput = any, TOutput = any> {
         }
         return runWithActivation(decision, () => this.invokeHandler(ctx, toolArgs, options?.span));
       }, {
-        encodeOutput: value => {
-          const encoded = JSON.stringify(value);
-          if (encoded === undefined) {
-            throw new ConfigurationError('durable tool output is not JSON serializable');
-          }
-          return new TextEncoder().encode(encoded);
-        },
-        decodeOutput: value => JSON.parse(new TextDecoder().decode(value)) as TOutput,
+        encodeOutput: encodeCheckpointOutput,
+        decodeOutput: value => decodeCheckpointOutput<TOutput>(value),
         latencyMs: () => Date.now() - startMs,
         onAdmitted: admitted => { decision = admitted; },
         failureErrorCode: 'TOOL_FAILED',
@@ -300,8 +295,8 @@ export class Tool<TInput = any, TOutput = any> {
     // A tool activation records the result itself. Otherwise checkpoint it,
     // so a replay for a later pause returns it instead of running the
     // approved effect again.
-    // The result is wrapped so a tool that returns nothing still leaves a
-    // checkpoint; an undefined one reads as never run.
+    // The result is wrapped in an object. Steps now keep an undefined result
+    // themselves, but runs paused by earlier releases recorded this shape.
     if (recordsResult) return execute();
     const done = await step.call(ctx, 'confirmed', async () => ({ result: await execute() }), { key });
     return done.result;

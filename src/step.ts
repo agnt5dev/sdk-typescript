@@ -3,6 +3,7 @@ import type { BackoffPolicy, Context, RetryPolicy, StepOptions } from './types.j
 import { ActivationClient, runWithActivation, stepActivationRequest } from './activation.js';
 import type { ActivationDecision, ActivationExecution } from './activation.js';
 import { ActivationError, ActivationErrorCode } from './errors.js';
+import { decodeCheckpointOutput, encodeCheckpointOutput } from './activation-output.js';
 import { abortable, combineSignals, throwIfAborted } from './cancellation.js';
 import { retryDelay, retrySleep } from './function-execution.js';
 import { normalizeStepInput } from './step-input.js';
@@ -128,12 +129,8 @@ export async function runDeclaredStep<I, O>(
       }
     });
   }, {
-    encodeOutput: value => {
-      const encoded = JSON.stringify(value);
-      if (encoded === undefined) throw new ActivationError(ActivationErrorCode.InvalidArgument, 'step output must be JSON serializable; return null instead of undefined');
-      return new TextEncoder().encode(encoded);
-    },
-    decodeOutput: value => JSON.parse(new TextDecoder().decode(value)) as O,
+    encodeOutput: encodeCheckpointOutput,
+    decodeOutput: value => decodeCheckpointOutput<O>(value),
     latencyMs: () => Date.now() - started,
     onAdmitted: decision => { checkCancellation(); admitted = decision; },
     maxAttempts: policy.retries?.maxAttempts ?? 1,

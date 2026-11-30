@@ -121,9 +121,9 @@ export class WorkerlessContext implements Context {
     const input = normalizeStepInput(options?.input) as I;
     const checkpointKey = options?.key ? `step:${stepName}:${options.key}` : `step:${stepName}`;
     this.visitedStepCheckpointKeys.add(checkpointKey);
-    const existingCheckpoint = this.checkpoints.get(checkpointKey);
-    if (existingCheckpoint !== undefined) {
-      return existingCheckpoint as T;
+    // A step that returned undefined has a checkpoint too.
+    if (this.checkpoints.has(checkpointKey)) {
+      return this.checkpoints.get(checkpointKey) as T;
     }
     this.warnIfPotentialUnsafeStepChange(stepName, checkpointKey);
 

@@ -755,7 +755,27 @@ export class ActivationClient {
       throw error;
     }
 
-    const output = options.encodeOutput(result);
+    // A result that can't be encoded must still close the activation, or the
+    // runtime waits on it and a caller may run the handler again. Running it
+    // again returns the same kind of value, so the failure is not retryable.
+    let output: Uint8Array;
+    try {
+      output = options.encodeOutput(result);
+    } catch (error) {
+      const receipt = await this.fail(request, decision, {
+        errorCode: options.failureErrorCode ?? 'STEP_FAILED',
+        errorData: utf8(JSON.stringify({
+          message: error instanceof Error ? error.message : String(error),
+          type: error instanceof Error ? error.constructor.name : typeof error,
+        })),
+        retryable: false,
+        externalOutcomeCertainty: options.failureExternalOutcomeCertainty ?? 'UNKNOWN',
+        evidence: await options.failureEvidence?.(error) ?? [],
+        latencyMs: options.latencyMs(),
+      });
+      await options.onFailed?.(decision, receipt, error);
+      throw error;
+    }
     const receipt = await this.complete(
       request,
       decision,
