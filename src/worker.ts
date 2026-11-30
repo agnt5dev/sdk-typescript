@@ -33,8 +33,10 @@ import {
   ActivationErrorCode,
   ConfigurationError,
   DurableSleepSuspensionError,
+  StateLoadError,
   SuspensionRequestedError,
   WaitingForUserInputError,
+  getErrorMessage,
 } from './errors.js';
 import type { HITLInputType, HITLOption } from './errors.js';
 import { EventEmitter } from './event-emitter.js';
@@ -1933,20 +1935,34 @@ export class Worker {
     if (metadata?.tenant_id) headers['X-Tenant-ID'] = metadata.tenant_id;
     if (metadata?.deployment_id) headers['X-Deployment-ID'] = metadata.deployment_id;
 
+    // Only "not found" means an empty history. Any other failure raises: the
+    // turn is saved over the whole stored history, so an empty one read from
+    // an error would erase the conversation.
+    const failed = (reason: string, cause?: unknown) => new StateLoadError(
+      `Failed to load session history for AgentSession:${entityKey}: ${reason}`,
+      { entityType: 'AgentSession', entityKey, scope: 'session', scopeId: sessionId, cause },
+    );
+    let resp: Response;
     try {
-      const resp = await fetch(`${gatewayUrl}/v1/entity/AgentSession/${entityKey}/get`, {
+      resp = await fetch(`${gatewayUrl}/v1/entity/AgentSession/${entityKey}/get`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ scope: 'session', scope_id: sessionId }),
       });
-      if (resp.status === 404) return [];
-      if (!resp.ok) return [];
-      const data = (await resp.json()) as any;
-      const messages = data?.state?.messages || [];
-      return messages.map((m: any) => ({ role: m.role || 'user', content: m.content || '' }));
-    } catch {
-      return [];
+    } catch (error) {
+      throw failed(getErrorMessage(error), error);
     }
+    if (resp.status === 404) return [];
+    if (!resp.ok) throw failed(`gateway returned HTTP ${resp.status}`);
+    let data: any;
+    try {
+      data = await resp.json();
+    } catch (error) {
+      throw failed(`response is not JSON: ${getErrorMessage(error)}`, error);
+    }
+    const messages = data?.state?.messages ?? [];
+    if (!Array.isArray(messages)) throw failed('stored messages are not a list');
+    return messages.map((m: any) => ({ role: m?.role || 'user', content: m?.content || '' }));
   }
 
   /**

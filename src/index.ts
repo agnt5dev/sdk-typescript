@@ -34,6 +34,7 @@ export {
   MaxIterationsExceededError,
   HandoffDepthExceededError,
   StateError,
+  StateLoadError,
   CheckpointError,
   ActivationError,
   ActivationErrorCode,
