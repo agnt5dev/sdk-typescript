@@ -186,3 +186,52 @@ describe('lm.completed citations', () => {
     expect(event.outputData).toEqual({ output: 'Firms like it.', tool_calls: null });
   });
 });
+
+describe('handoff citations', () => {
+  it('keeps the sources the handoff target cited', async () => {
+    const target = new Agent({
+      name: 'researcher',
+      model: callbackStreamingLM(async (_request, callback) => {
+        callback({
+          chunkType: 'completed',
+          response: {
+            id: 'response-target',
+            model: 'claude-sonnet-5-5',
+            text: 'Firms like it for billing.',
+            citations: [review],
+          },
+        });
+      }),
+      modelName: 'anthropic/claude-sonnet-5-5',
+      instructions: 'Research the question.',
+    });
+    const coordinator = new Agent({
+      name: 'coordinator',
+      model: callbackStreamingLM(async (_request, callback) => {
+        callback({
+          chunkType: 'completed',
+          response: {
+            id: 'response-coordinator',
+            model: 'claude-sonnet-5-5',
+            text: '',
+            toolCalls: [{
+              id: 'call-handoff',
+              name: 'transfer_to_researcher',
+              arguments: '{"message":"Best CRM for accountants?"}',
+            }],
+            citations: [crmGuide],
+          },
+        });
+      }),
+      modelName: 'anthropic/claude-sonnet-5-5',
+      instructions: 'Hand research questions off.',
+      handoffs: [target],
+    });
+
+    const result = await coordinator.run('Best CRM for accountants?');
+
+    expect(result.handoffTo).toBe('researcher');
+    expect(result.output).toBe('Firms like it for billing.');
+    expect(result.citations).toEqual([crmGuide, review]);
+  });
+});

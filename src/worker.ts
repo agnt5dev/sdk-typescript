@@ -40,6 +40,7 @@ import type { HITLInputType, HITLOption } from './errors.js';
 import { EventEmitter } from './event-emitter.js';
 import {
   generateCid,
+  citationsForPayload,
   runStarted, runCompleted, runFailed,
   functionStarted, functionCompleted, functionFailed,
   workflowStarted, workflowCompleted, workflowFailed, workflowPaused, approvalRequested,
@@ -1642,9 +1643,15 @@ export class Worker {
                 throw new Error(`Agent '${message.componentName}' completed without producing a result`);
               }
               const assistantOutput = agentResult.output;
+              // Citations use the journal spelling, as the Python worker does.
+              // The key is left out when nothing was cited, so those outputs
+              // stay byte-for-byte what they were.
               result = {
                 output: assistantOutput,
                 tool_calls: agentResult.toolCalls ?? [],
+                ...(agentResult.citations?.length
+                  ? { citations: citationsForPayload(agentResult.citations) }
+                  : {}),
               };
 
               // Gateway chat persists the completed turn centrally. Keep the

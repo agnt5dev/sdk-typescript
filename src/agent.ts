@@ -62,6 +62,7 @@ import {
   toolCallCompleted,
   toolCallFailed,
   lmStarted,
+  citationsForPayload,
   lmCompleted,
   lmFailed,
   lmStreamEvent,
@@ -683,12 +684,14 @@ export class Agent {
           h.joinPolicy,
         );
 
-        // Return with handoff marker
+        // Return with handoff marker. The target's citations ride along in
+        // their journal form, since a durable tool records this marker as is.
         return {
           _handoff: true,
           to_agent: targetAgent.name,
           output: result.output,
           tool_calls: result.toolCalls,
+          ...(result.citations?.length ? { citations: citationsForPayload(result.citations) } : {}),
         };
       },
       {
@@ -720,11 +723,11 @@ export class Agent {
     message: string,
     history: Message[] | undefined,
     joinPolicy: ChildJoinPolicy,
-  ): Promise<{ output: string; toolCalls: AgentResult['toolCalls'] }> {
+  ): Promise<{ output: string; toolCalls: AgentResult['toolCalls']; citations?: Citation[] }> {
     const metadata = ctx.metadata || {};
     if (metadata.durable_activation_v1 !== 'true') {
       const result = await this.run(message, ctx, history);
-      return { output: result.output, toolCalls: result.toolCalls };
+      return { output: result.output, toolCalls: result.toolCalls, citations: result.citations };
     }
     const client = (ctx as ContextImpl).getActivationClient?.();
     if (!client) {
@@ -766,13 +769,21 @@ export class Agent {
       const admitted = decision;
       return runWithActivation(admitted, async () => {
         const result = await this.run(message, ctx, history, { managedActivationId: admitted.activationId });
-        return { output: result.output, toolCalls: result.toolCalls };
+        const child: { output: string; toolCalls: AgentResult['toolCalls']; citations?: Citation[] } = {
+          output: result.output,
+          toolCalls: result.toolCalls,
+        };
+        // Recorded only when there are some, so other child outputs are unchanged.
+        if (result.citations?.length) child.citations = result.citations;
+        return child;
       });
     }, {
       encodeOutput: value => new TextEncoder().encode(JSON.stringify(value)),
+      // A child recorded before citations existed decodes without them.
       decodeOutput: value => JSON.parse(new TextDecoder().decode(value)) as {
         output: string;
         toolCalls: AgentResult['toolCalls'];
+        citations?: Citation[];
       },
       latencyMs: () => Date.now() - startMs,
       onAdmitted: admitted => { decision = admitted; },

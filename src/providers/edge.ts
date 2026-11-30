@@ -5,6 +5,7 @@ import type {
   AzureOpenAIConfig,
   BasetenConfig,
   BedrockConfig,
+  Citation,
   DeepSeekConfig,
   FireworksConfig,
   GenerateRequest,
@@ -735,6 +736,46 @@ function responseFromOpenAI(value: JsonObject): GenerateResponse {
   }) as GenerateResponse;
 }
 
+/**
+ * Adds a citation unless an identical one is already listed, as sdk-core
+ * does: a model often cites the same passage more than once in one answer.
+ */
+function pushCitation(citations: Citation[], citation: Citation): void {
+  const same = (other: Citation) => other.url === citation.url
+    && other.title === citation.title
+    && other.citedText === citation.citedText;
+  if (!citations.some(same)) citations.push(citation);
+}
+
+/**
+ * Reads one entry of an Anthropic text block's `citations`. Web search
+ * citations carry a URL; document citations don't and are skipped.
+ */
+function addAnthropicCitation(citations: Citation[], entry: JsonObject | undefined): void {
+  if (!entry || typeof entry.url !== 'string') return;
+  pushCitation(citations, compact({
+    url: entry.url,
+    title: typeof entry.title === 'string' ? entry.title : undefined,
+    citedText: typeof entry.cited_text === 'string' ? entry.cited_text : undefined,
+  }) as Citation);
+}
+
+/**
+ * Reads Google Search grounding sources from a Gemini candidate. Each `uri`
+ * is a vertexaisearch.cloud.google.com redirect to the page, and `title` is
+ * usually its domain. Gemini sends no quoted text for a chunk.
+ */
+function addGoogleCitations(citations: Citation[], candidate: JsonObject | undefined): void {
+  for (const chunk of candidate?.groundingMetadata?.groundingChunks ?? []) {
+    const web = chunk?.web;
+    if (!web || typeof web.uri !== 'string') continue;
+    pushCitation(citations, compact({
+      url: web.uri,
+      title: typeof web.title === 'string' ? web.title : undefined,
+    }) as Citation);
+  }
+}
+
 class AnthropicEdgeProvider implements EdgeLanguageModel {
   constructor(private readonly config: LooseConfig) {}
 
@@ -753,6 +794,7 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
       cachedTokens: undefined as number | undefined,
       cacheCreationTokens: undefined as number | undefined,
       tools: new Map<number, { id: string; name: string; arguments: string }>(),
+      citations: [] as Citation[],
     };
     for await (const event of readSse(response)) {
       const value = JSON.parse(event.data) as JsonObject;
@@ -776,6 +818,9 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
         if (value.delta?.type === 'text_delta' && value.delta.text) {
           state.text += value.delta.text;
           callback({ chunkType: 'delta', content: value.delta.text });
+        } else if (value.delta?.type === 'citations_delta') {
+          // Each citation arrives as its own delta beside the text it supports.
+          addAnthropicCitation(state.citations, value.delta.citation);
         } else if (value.delta?.type === 'input_json_delta') {
           const index = value.index ?? 0;
           const tool = state.tools.get(index) ?? { id: `call_${index}`, name: '', arguments: '' };
@@ -805,6 +850,7 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
         usage: Object.keys(usage).length ? usage : undefined,
         finishReason: state.finishReason,
         toolCalls: state.tools.size ? Array.from(state.tools.values()) : undefined,
+        citations: state.citations.length ? state.citations : undefined,
       }) as GenerateResponse,
     });
   }
@@ -900,6 +946,11 @@ function responseFromAnthropic(value: JsonObject): GenerateResponse {
     .filter((block: JsonObject) => block.type === 'text')
     .map((block: JsonObject) => block.text ?? '')
     .join('');
+  const citations: Citation[] = [];
+  for (const block of value.content ?? []) {
+    if (block.type !== 'text') continue;
+    for (const entry of block.citations ?? []) addAnthropicCitation(citations, entry);
+  }
   const toolCalls = (value.content ?? [])
     .filter((block: JsonObject) => block.type === 'tool_use')
     .map((block: JsonObject, index: number) => ({
@@ -923,6 +974,7 @@ function responseFromAnthropic(value: JsonObject): GenerateResponse {
     }),
     finishReason: value.stop_reason,
     toolCalls: toolCalls.length ? toolCalls : undefined,
+    citations: citations.length ? citations : undefined,
     raw: JSON.stringify(value),
   }) as GenerateResponse;
 }
@@ -943,9 +995,12 @@ class GoogleEdgeProvider implements EdgeLanguageModel {
     let finishReason: string | undefined;
     let usage: JsonObject | undefined;
     const toolCalls: ToolCall[] = [];
+    // Grounding metadata arrives on the last chunk of a stream.
+    const citations: Citation[] = [];
     for await (const event of readSse(response)) {
       const value = JSON.parse(event.data) as JsonObject;
       const candidate = value.candidates?.[0];
+      addGoogleCitations(citations, candidate);
       for (const part of candidate?.content?.parts ?? []) {
         if (typeof part.text === 'string' && part.text) {
           text += part.text;
@@ -974,6 +1029,7 @@ class GoogleEdgeProvider implements EdgeLanguageModel {
         usage: usageFromGoogle(usage),
         finishReason,
         toolCalls: toolCalls.length ? toolCalls : undefined,
+        citations: citations.length ? citations : undefined,
       }) as GenerateResponse,
     });
   }
@@ -1086,6 +1142,8 @@ function responseFromGoogle(value: JsonObject, model: string): GenerateResponse 
         ? { google: { thought_signature: part.thoughtSignature } }
         : undefined,
     }));
+  const citations: Citation[] = [];
+  addGoogleCitations(citations, candidate);
   return compact({
     id: value.responseId ?? '',
     model: value.modelVersion ?? model,
@@ -1093,6 +1151,7 @@ function responseFromGoogle(value: JsonObject, model: string): GenerateResponse 
     usage: usageFromGoogle(value.usageMetadata),
     finishReason: candidate.finishReason,
     toolCalls: toolCalls.length ? toolCalls : undefined,
+    citations: citations.length ? citations : undefined,
     raw: JSON.stringify(value),
   }) as GenerateResponse;
 }

@@ -59,3 +59,53 @@ describe('agent dispatch input', () => {
     expect(received).toEqual(['']);
   });
 });
+
+describe('agent dispatch citations', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  async function dispatchAgent(agent: Agent) {
+    const worker = new Worker('agent-citations', { containProcessErrors: false });
+    worker.registerAgents([agent]);
+    vi.spyOn(worker as any, '_loadSessionHistory').mockResolvedValue([]);
+    vi.spyOn(worker as any, '_saveSessionHistory').mockResolvedValue(undefined);
+    return JSON.parse(await (worker as any).processMessage({
+      invocationId: 'run',
+      componentName: agent.name,
+      componentType: 'agent',
+      inputJson: JSON.stringify({ message: 'Best CRM for accountants?' }),
+      metadata: { run_id: 'run', dispatch_mode: 'pull' },
+    }));
+  }
+
+  it('returns the cited sources in the run output', async () => {
+    const citing = {
+      name: 'citing',
+      async *stream() {
+        yield {
+          output: 'Firms like it.',
+          toolCalls: [],
+          context: {},
+          citations: [{ url: 'https://example.com/crm', title: 'CRM guide' }],
+        };
+      },
+    } as unknown as Agent;
+
+    const result = await dispatchAgent(citing);
+
+    expect(result.eventType).not.toBe('run.failed');
+    expect(JSON.parse(result.outputJson)).toEqual({
+      output: 'Firms like it.',
+      tool_calls: [],
+      citations: [{ url: 'https://example.com/crm', title: 'CRM guide', cited_text: null }],
+    });
+  });
+
+  it('leaves the run output unchanged when nothing was cited', async () => {
+    const result = await dispatchAgent(echoAgent([]));
+
+    expect(JSON.parse(result.outputJson)).toEqual({
+      output: 'echo: Best CRM for accountants?',
+      tool_calls: [],
+    });
+  });
+});
