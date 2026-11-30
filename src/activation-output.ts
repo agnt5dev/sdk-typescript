@@ -36,7 +36,13 @@ function isOutputEnvelope(value: unknown): value is ActivationOutput<unknown> {
  */
 export function encodeCheckpointValue(value: unknown): unknown {
   if (value === undefined) return { version: 1, kind: 'undefined' };
-  if (isOutputEnvelope(value)) return { version: 1, kind: 'value', value };
+  // Decide on the JSON form, which is what replay reads: an undefined field
+  // or a toJSON method can make an object look like a marker only once
+  // serialised. Only objects can, so other values skip the round trip.
+  if (value !== null && typeof value === 'object') {
+    const json = JSON.stringify(value);
+    if (json !== undefined && isOutputEnvelope(JSON.parse(json))) return { version: 1, kind: 'value', value };
+  }
   return value;
 }
 

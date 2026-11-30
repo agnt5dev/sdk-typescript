@@ -697,6 +697,29 @@ export class ActivationClient {
     }
   }
 
+  /** Record a failed execution and tell the caller's onFailed hook. */
+  private async failExecution<T>(
+    request: BeginActivationRequest,
+    decision: ActivationDecision,
+    options: ActivationRunOptions<T>,
+    error: unknown,
+    retryable: boolean,
+  ): Promise<ActivationFailureReceipt> {
+    const receipt = await this.fail(request, decision, {
+      errorCode: options.failureErrorCode ?? 'STEP_FAILED',
+      errorData: utf8(JSON.stringify({
+        message: error instanceof Error ? error.message : String(error),
+        type: error instanceof Error ? error.constructor.name : typeof error,
+      })),
+      retryable,
+      externalOutcomeCertainty: options.failureExternalOutcomeCertainty ?? 'UNKNOWN',
+      evidence: await options.failureEvidence?.(error) ?? [],
+      latencyMs: options.latencyMs(),
+    });
+    await options.onFailed?.(decision, receipt, error);
+    return receipt;
+  }
+
   private async runAdmitted<T>(
     request: BeginActivationRequest,
     execute: () => T | Promise<T>,
@@ -735,19 +758,8 @@ export class ActivationClient {
       const failureRetryable = (typeof retryableOption === 'function' ? retryableOption(error) : retryableOption)
         && !(error instanceof ToolCannotPauseError);
       const retryable = failureRetryable && (options.shouldRetry?.(error) ?? true) && decision.attempt < (options.maxAttempts ?? 1);
-      const errorData = utf8(JSON.stringify({
-        message: error instanceof Error ? error.message : String(error),
-        type: error instanceof Error ? error.constructor.name : typeof error,
-      }));
-      const receipt = await this.fail(request, decision, {
-        errorCode: options.failureErrorCode ?? 'STEP_FAILED',
-        errorData,
-        retryable: options.maxAttempts === undefined ? failureRetryable : retryable,
-        externalOutcomeCertainty: options.failureExternalOutcomeCertainty ?? 'UNKNOWN',
-        evidence: await options.failureEvidence?.(error) ?? [],
-        latencyMs: options.latencyMs(),
-      });
-      await options.onFailed?.(decision, receipt, error);
+      const receipt = await this.failExecution(request, decision, options, error,
+        options.maxAttempts === undefined ? failureRetryable : retryable);
       if (retryable && ['RETRY_READY', 'retry_ready'].includes(receipt.status)) {
         await options.retryDelay?.(decision.attempt);
         continue;
@@ -762,18 +774,7 @@ export class ActivationClient {
     try {
       output = options.encodeOutput(result);
     } catch (error) {
-      const receipt = await this.fail(request, decision, {
-        errorCode: options.failureErrorCode ?? 'STEP_FAILED',
-        errorData: utf8(JSON.stringify({
-          message: error instanceof Error ? error.message : String(error),
-          type: error instanceof Error ? error.constructor.name : typeof error,
-        })),
-        retryable: false,
-        externalOutcomeCertainty: options.failureExternalOutcomeCertainty ?? 'UNKNOWN',
-        evidence: await options.failureEvidence?.(error) ?? [],
-        latencyMs: options.latencyMs(),
-      });
-      await options.onFailed?.(decision, receipt, error);
+      await this.failExecution(request, decision, options, error, false);
       throw error;
     }
     const receipt = await this.complete(

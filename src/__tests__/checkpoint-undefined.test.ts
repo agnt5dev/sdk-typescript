@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ContextImpl } from '../context.js';
+import { mkdtempSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ContextImpl, SQLiteStorage } from '../context.js';
 import { ActivationClient, activationId } from '../activation.js';
 import { step } from '../step.js';
 import { tool, ToolRegistry } from '../tool.js';
@@ -145,6 +149,17 @@ describe('a step or tool that returns undefined', () => {
     await expect(durableContext(journal).step('echo', async () => 'other')).resolves.toEqual(lookalike);
   });
 
+  it.each([
+    { name: 'an undefined extra field', value: { version: 1, kind: 'undefined', extra: undefined } },
+    { name: 'a toJSON method', value: { toJSON: () => ({ version: 1, kind: 'undefined' }) } },
+    { name: 'a toJSON method on a value envelope', value: { toJSON: () => ({ version: 1, kind: 'value', value: 7 }) } },
+  ])('keeps a value whose JSON looks like a marker through $name', async ({ value }) => {
+    const journal = new Journal();
+    const expected = JSON.parse(JSON.stringify(value));
+    await expect(durableContext(journal).step('echo', async () => value)).resolves.toBe(value);
+    await expect(durableContext(journal).step('echo', async () => 'other')).resolves.toEqual(expected);
+  });
+
   it('replays a value recorded before the no-value marker existed', async () => {
     const journal = new Journal();
     const ctx = durableContext(journal);
@@ -170,6 +185,79 @@ describe('a step or tool that returns undefined', () => {
     expect(journal.fails).toHaveLength(1);
     expect(journal.fails[0].errorCode).toBe('TOOL_FAILED');
     expect(journal.fails[0].retryable).toBe(false);
+  });
+});
+
+/** A stand-in for better-sqlite3 that stores each row as TEXT, as SQLite does. */
+function textTable() {
+  const rows = new Map<string, string>();
+  return {
+    rows,
+    exec() {},
+    prepare(sql: string) {
+      return {
+        get: (key: string) => {
+          if (!rows.has(key)) return undefined;
+          return sql.startsWith('SELECT 1') ? { 1: 1 } : { value: rows.get(key) };
+        },
+        run: (key: string, value: unknown) => {
+          if (typeof value !== 'string') throw new TypeError('NOT NULL constraint failed: checkpoints.value');
+          rows.set(key, value);
+          return { changes: 1 };
+        },
+      };
+    },
+  };
+}
+
+function sqliteAvailable(): boolean {
+  try {
+    const Database = createRequire(import.meta.url)('better-sqlite3');
+    new Database(':memory:').close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+describe('a step that returns undefined with SQLite storage', () => {
+  const lookalike = { version: 1, kind: 'undefined' };
+
+  async function runTwice(storage: () => object) {
+    let sends = 0;
+    const results: unknown[] = [];
+    for (let i = 0; i < 2; i++) {
+      const ctx = new ContextImpl('inv-1', 'run-1', 0, 'notify', { storage: 'memory' });
+      (ctx as any).storage = storage();
+      results.push(await ctx.step('send', async () => { sends += 1; }));
+      results.push(await ctx.step('echo', async () => lookalike));
+      results.push(await ctx.step('total', async () => ({ amount: 42 })));
+    }
+    return { sends, results };
+  }
+
+  it('stores each checkpoint as JSON text and reads it back', async () => {
+    const db = textTable();
+    const { sends, results } = await runTwice(() => new SQLiteStorage('', db));
+
+    expect(sends).toBe(1);
+    expect(results).toEqual([undefined, lookalike, { amount: 42 }, undefined, lookalike, { amount: 42 }]);
+    expect(db.rows.get('step:send')).toBe(NO_VALUE);
+    expect(JSON.parse(db.rows.get('step:total')!)).toEqual({ amount: 42 });
+  });
+
+  it.skipIf(!sqliteAvailable())('round-trips through a real SQLite database', async () => {
+    const dbPath = join(mkdtempSync(join(tmpdir(), 'agnt5-sqlite-')), 'state.db');
+    const opened: SQLiteStorage[] = [];
+    const { sends, results } = await runTwice(() => {
+      const storage = new SQLiteStorage(dbPath);
+      opened.push(storage);
+      return storage;
+    });
+    for (const storage of opened) storage.close();
+
+    expect(sends).toBe(1);
+    expect(results).toEqual([undefined, lookalike, { amount: 42 }, undefined, lookalike, { amount: 42 }]);
   });
 });
 

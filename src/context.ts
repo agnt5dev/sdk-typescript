@@ -58,19 +58,24 @@ interface StorageBackend {
 /**
  * SQLite storage backend for durable state
  */
-class SQLiteStorage implements StorageBackend {
+export class SQLiteStorage implements StorageBackend {
   private db: any;
 
-  constructor(dbPath: string) {
-    // Ensure directory exists
-    const dir = join(dbPath, '..');
-    if (!existsSync(dir)) {
-      mkdirSync(dir, { recursive: true });
-    }
+  /** @internal `database` stands in for better-sqlite3 in tests. */
+  constructor(dbPath: string, database?: any) {
+    if (database) {
+      this.db = database;
+    } else {
+      // Ensure directory exists
+      const dir = join(dbPath, '..');
+      if (!existsSync(dir)) {
+        mkdirSync(dir, { recursive: true });
+      }
 
-    // Initialize SQLite database
-    const Database = loadBetterSqlite3();
-    this.db = new Database(dbPath);
+      // Initialize SQLite database
+      const Database = loadBetterSqlite3();
+      this.db = new Database(dbPath);
+    }
 
     // Create tables
     this.db.exec(`
