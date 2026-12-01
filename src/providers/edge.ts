@@ -883,7 +883,11 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
         input_schema: parseParameters(tool.parameters),
       })) ?? []),
       ...(request.config?.builtInTools ?? []).flatMap(tool => {
-        if (tool === 'web_search') return [{ type: 'web_search_20260209', name: 'web_search' }];
+        // Called directly, not through dynamic filtering: with filtering,
+        // Claude searches from code execution and answers without citations.
+        if (tool === 'web_search') {
+          return [{ type: 'web_search_20260209', name: 'web_search', allowed_callers: ['direct'] }];
+        }
         if (tool === 'web_fetch') return [{ type: 'web_fetch_20260209', name: 'web_fetch' }];
         return [];
       }),

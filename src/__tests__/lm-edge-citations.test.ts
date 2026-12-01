@@ -65,6 +65,28 @@ afterEach(() => {
 });
 
 describe('edge Anthropic citations', () => {
+  it('calls web search directly so the answer cites its sources', async () => {
+    // Dynamic filtering, the default for web_search_20260209, has Claude
+    // search from code execution and answer without citations.
+    stubJson({
+      id: 'msg_1',
+      model: 'claude-sonnet-5-5',
+      content: [{ type: 'text', text: 'Firms like it.' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    });
+
+    await LM.anthropic({ apiKey: 'test' }).generate(anthropicRequest);
+
+    const fetchMock = vi.mocked(fetch);
+    const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(body.tools).toContainEqual({
+      type: 'web_search_20260209',
+      name: 'web_search',
+      allowed_callers: ['direct'],
+    });
+  });
+
   it('returns text-block citations from generate', async () => {
     stubJson({
       id: 'msg_ws',
