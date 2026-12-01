@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.12.3] - 2026-12-01
+
+### Fixed
+
+- Claude web search answers cite their sources, through sdk-core 0.3.16 and in the edge Anthropic provider. `web_search_20260209` defaults to dynamic filtering, where Claude searches from inside code execution and answers without citations, so `citations` stayed empty for Claude in 0.12.2. Web search is now called directly (`allowed_callers: ['direct']`), so the answer cites the pages it used. Search-heavy answers use more input tokens as a result.
+
+### Upgrade
+
+- The native binding builds on sdk-core 0.3.16.
+
 ## [0.12.2] - 2026-11-30
 
 ### Added
