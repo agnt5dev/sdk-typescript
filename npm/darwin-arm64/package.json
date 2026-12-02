@@ -1,6 +1,6 @@
 {
   "name": "@agnt5/sdk-darwin-arm64",
-  "version": "0.12.3",
+  "version": "0.12.4",
   "cpu": [
     "arm64"
   ],

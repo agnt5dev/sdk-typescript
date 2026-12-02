@@ -7,6 +7,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.12.4] - 2026-12-01
+
+### Fixed
+
+- Gemini answers no longer stop at 2,048 output tokens when `maxOutputTokens` is unset, through sdk-core 0.3.17. Gemini 3.x counts its thinking tokens against the output limit, so in 0.12.3 ordinary answers from the native Google provider often ended with `finishReason: MAX_TOKENS`. With no limit set, Gemini now applies the model's own output limit (65,536 tokens on current models). An explicit `maxOutputTokens` is still sent. The edge Google provider already worked this way.
+
+### Upgrade
+
+- The native binding builds on sdk-core 0.3.17.
+
 ## [0.12.3] - 2026-12-01
 
 ### Fixed
