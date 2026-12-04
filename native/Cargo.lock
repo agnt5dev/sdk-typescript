@@ -20,17 +20,15 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "agnt5-eval-scorers"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24e18896c688a2b60762440150bb3aa7066603765a889403650c43d3644ee0ef"
+source = "git+https://github.com/agnt5dev/sdk-core?rev=a9f58ec8f9096ab2491b43e52ac96c6d8d9a87b0#a9f58ec8f9096ab2491b43e52ac96c6d8d9a87b0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "agnt5-sdk-core"
-version = "0.3.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5045e05031267b363b0e4e4418c14a226d41e738517b748fdcb691f5974fdc0b"
+version = "0.5.0"
+source = "git+https://github.com/agnt5dev/sdk-core?rev=a9f58ec8f9096ab2491b43e52ac96c6d8d9a87b0#a9f58ec8f9096ab2491b43e52ac96c6d8d9a87b0"
 dependencies = [
  "agnt5-eval-scorers",
  "anyhow",

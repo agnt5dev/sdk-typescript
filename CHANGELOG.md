@@ -7,9 +7,23 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Images, PDFs and audio in model calls. A message's `content` can be a string or a list of `TextPart` and `FilePart` objects, in the Vercel AI SDK's shapes: `{ type: 'text', text }` and `{ type: 'file', data, mediaType, filename? }`, where `data` is a `Uint8Array` (or `Buffer`), an `ArrayBuffer`, a base64 string or a base64 data URL. The parts reach the provider in the order given. `userMessage` and `assistantMessage` take the same content; `systemMessage` stays text only. `TextPart`, `FilePart`, `ContentPart` and `Content` are exported.
+- OpenAI (Responses, and Chat Completions on api.openai.com), Anthropic and Google take files, for the media types each model accepts: images on vision models, PDFs where the provider reads documents, and wav and mp3 audio on Gemini and OpenAI's `-audio` chat models. Media types are normalized before they are sent (lower case, no parameters, `image/jpg` as `image/jpeg`). A model or media type the SDK doesn't know goes to the provider, which decides.
+- Three errors, raised before any provider call so a file is never dropped silently, and none retryable: `InvalidDataContentError` for a missing or malformed media type or data that doesn't decode; `UnsupportedFunctionalityError` for a file the provider, model or message role can't take (any file on another provider, a file in a system message, audio on Claude), with `functionality`, `provider` and, when the model is the reason, `model`; and `FileTooLargeError` above 20 MiB per file or 50 MiB per call, with `limit`, `limitBytes` and `sizeBytes`. Each extends `AGNT5Error` and keeps the native error as its `cause`. `AGNT5Error` now accepts `{ cause }`.
+- The edge providers (workerd, edge-light) send and refuse files exactly as the native path does, checked against sdk-core's shared fixtures in `test-fixtures/lm/`.
+
 ### Changed
 
+- `Message.content` is now `Content`, a string or a list of parts. A message with string content sends exactly the request it sent before, and its durable replay key doesn't change. **Upgrade:** narrow with `typeof message.content === 'string'` where you read it as a string.
+- The native binding builds on sdk-core 0.5.0.
 - The native binding is ready for sdk-core 0.4.0. It refuses an activation decision it doesn't handle, such as the tool policy's `APPROVAL_REQUIRED` and `DENIED`, with an `UNSUPPORTED_DECISION` error instead of failing to build, and builds `BeginActivationRequest` so new fields keep their defaults. This SDK doesn't advertise `tool_policy_v1`, so the runtime doesn't send those decisions to it.
+
+### Known limitations
+
+- URL file data (`https://...` strings and `URL` objects) fails with `UnsupportedFunctionalityError` until downloads arrive in a later release. Download the file in your code and pass the bytes.
+- Files in tool results, generated files and `agent.run` with parts come in later releases.
 
 ### Fixed
 

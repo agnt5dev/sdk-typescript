@@ -13,7 +13,8 @@ napi = { version = "2", features = ["async", "tokio_rt"] }
 napi-derive = "2"
 
 # Shared AGNT5 runtime foundation
-agnt5-sdk-core = "0.3.17"
+# Pinned to the merged file-parts commit until sdk-core 0.5.0 is on crates.io.
+agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core", rev = "a9f58ec8f9096ab2491b43e52ac96c6d8d9a87b0" }
 
 # Async runtime
 tokio = { version = "1.0", features = ["full"] }
