@@ -902,6 +902,17 @@ fn native_activation_decision(
             replay_output: None,
             message: Some(receipt.error_code),
         }),
+        // A decision this binding doesn't handle yet, such as the tool
+        // policy's APPROVAL_REQUIRED and DENIED in newer sdk-core releases.
+        // This worker never advertises tool_policy_v1, so the runtime doesn't
+        // send them; refuse one rather than run a call the runtime held.
+        #[allow(unreachable_patterns)]
+        _ => Err(native_activation_bridge_error(
+            "UNSUPPORTED_DECISION",
+            "the runtime returned an activation decision this TypeScript SDK doesn't support",
+            "",
+            0,
+        )),
     }
 }
 
@@ -953,6 +964,9 @@ impl Worker {
             display_parent_correlation_id: request
                 .display_parent_correlation_id
                 .unwrap_or_default(),
+            // Fields newer sdk-core releases add, such as the tool policy's
+            // requires_confirmation, keep their defaults.
+            ..Default::default()
         };
         let mut adapter = self.connected_activation_adapter().await?;
         let decision = adapter
