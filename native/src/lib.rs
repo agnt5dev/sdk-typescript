@@ -528,6 +528,10 @@ impl From<TriggerSpecData> for TriggerSpec {
             input_mapping: data.input_mapping.unwrap_or_default(),
             batch_window_ms: data.batch_window_ms.unwrap_or_default(),
             delay_expression: data.delay_expression.unwrap_or_default(),
+            // Fields the core adds later, such as an agent trigger's routing
+            // fields, keep their defaults until this SDK declares them, so a
+            // newer core doesn't break the build.
+            ..Default::default()
         }
     }
 }

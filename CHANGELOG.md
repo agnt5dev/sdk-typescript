@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Fixed
+
+- The native binding builds against an sdk-core that adds fields to a trigger declaration. New fields, such as an agent trigger's routing fields, keep their defaults until this SDK declares them.
+
 ## [0.12.4] - 2026-12-01
 
 ### Fixed
