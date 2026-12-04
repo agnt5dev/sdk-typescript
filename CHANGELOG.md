@@ -18,12 +18,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - `Message.content` is now `Content`, a string or a list of parts. A message with string content sends exactly the request it sent before, and its durable replay key doesn't change. **Upgrade:** narrow with `typeof message.content === 'string'` where you read it as a string.
 - The native binding builds on sdk-core 0.5.0.
-- The native binding is ready for sdk-core 0.4.0. It refuses an activation decision it doesn't handle, such as the tool policy's `APPROVAL_REQUIRED` and `DENIED`, with an `UNSUPPORTED_DECISION` error instead of failing to build, and builds `BeginActivationRequest` so new fields keep their defaults. This SDK doesn't advertise `tool_policy_v1`, so the runtime doesn't send those decisions to it.
-
-### Known limitations
-
 - URL file data (`https://...` strings and `URL` objects) fails with `UnsupportedFunctionalityError` until downloads arrive in a later release. Download the file in your code and pass the bytes.
 - Files in tool results, generated files and `agent.run` with parts come in later releases.
+- The native binding is ready for sdk-core 0.4.0. It refuses an activation decision it doesn't handle, such as the tool policy's `APPROVAL_REQUIRED` and `DENIED`, with an `UNSUPPORTED_DECISION` error instead of failing to build, and builds `BeginActivationRequest` so new fields keep their defaults. This SDK doesn't advertise `tool_policy_v1`, so the runtime doesn't send those decisions to it.
 
 ### Fixed
 
