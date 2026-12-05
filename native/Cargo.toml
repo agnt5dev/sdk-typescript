@@ -14,7 +14,7 @@ napi-derive = "2"
 
 # Shared AGNT5 runtime foundation
 # Pinned to the sdk-core file-parts commit until sdk-core 0.5.0 is on crates.io.
-agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core", rev = "161fd4e3fac1f938e149089c8c6d361f82fd659f" }
+agnt5-sdk-core = "0.5.0"
 
 # Async runtime
 tokio = { version = "1.0", features = ["full"] }
