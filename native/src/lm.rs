@@ -51,9 +51,12 @@ use agnt5_sdk_core::lm::{
     BedrockConfig,
     BedrockProvider,
     BuiltInTool,
+    ContentPart,
     DeepSeekConfig,
     // Additional providers
     DeepSeekProvider,
+    FileData,
+    FilePart,
     FireworksConfig,
     FireworksProvider,
     GenerateRequest,
@@ -240,9 +243,172 @@ impl From<MessageRole> for JsMessageRole {
 pub struct JsMessage {
     pub role: String,
     pub content: String,
+    /// Text and file parts, in order. When set, `content` is empty: a
+    /// message holds either plain text or parts, as in sdk-core.
+    pub parts: Option<Vec<JsContentPart>>,
     pub name: Option<String>,
     pub tool_call_id: Option<String>,
     pub tool_calls: Option<Vec<JsToolCall>>,
+}
+
+/// One text or file part of a message. A file carries either `bytes` or
+/// string `data` (base64, a base64 data URL or an http(s) URL); bytes cross
+/// as-is so a large file isn't base64-encoded only to be decoded again.
+#[napi(object)]
+pub struct JsContentPart {
+    #[napi(js_name = "type")]
+    pub part_type: String,
+    pub text: Option<String>,
+    pub data: Option<String>,
+    pub bytes: Option<Uint8Array>,
+    pub media_type: Option<String>,
+    pub filename: Option<String>,
+}
+
+impl TryFrom<JsContentPart> for ContentPart {
+    type Error = Error;
+
+    fn try_from(part: JsContentPart) -> Result<Self> {
+        content_part(
+            &part.part_type,
+            part.text,
+            part.data,
+            part.bytes.map(|bytes| bytes.to_vec()),
+            part.media_type,
+            part.filename,
+        )
+        .map_err(lm_error)
+    }
+}
+
+/// Builds a content part from its JS fields. Kept free of napi types so it
+/// can be tested without a JavaScript runtime.
+fn content_part(
+    part_type: &str,
+    text: Option<String>,
+    data: Option<String>,
+    bytes: Option<Vec<u8>>,
+    media_type: Option<String>,
+    filename: Option<String>,
+) -> SdkResult<ContentPart> {
+    match part_type {
+        "text" => Ok(ContentPart::text(text.unwrap_or_default())),
+        "file" => {
+            let media_type = media_type.unwrap_or_default();
+            let file = match (bytes, data) {
+                (Some(bytes), _) => FilePart::new(FileData::Bytes(bytes), media_type),
+                (None, Some(data)) => FilePart::from_string(&data, &media_type)?,
+                (None, None) => {
+                    return Err(SdkError::InvalidDataContent {
+                        message: "a file part has no data".to_string(),
+                    })
+                }
+            };
+            Ok(ContentPart::file(match filename {
+                Some(filename) => file.with_filename(filename),
+                None => file,
+            }))
+        }
+        other => Err(SdkError::InvalidDataContent {
+            message: format!("'{other}' is not a content part type; use 'text' or 'file'"),
+        }),
+    }
+}
+
+impl From<ContentPart> for JsContentPart {
+    fn from(part: ContentPart) -> Self {
+        let empty = JsContentPart {
+            part_type: "text".to_string(),
+            text: None,
+            data: None,
+            bytes: None,
+            media_type: None,
+            filename: None,
+        };
+        match part {
+            ContentPart::Text(text) => JsContentPart {
+                text: Some(text),
+                ..empty
+            },
+            ContentPart::File(file) => {
+                let (data, bytes) = match file.data {
+                    FileData::Bytes(bytes) => (None, Some(Uint8Array::new(bytes))),
+                    FileData::Url(url) => (Some(url), None),
+                    // Kinds of file data later sdk-core releases add.
+                    _ => (None, None),
+                };
+                JsContentPart {
+                    part_type: "file".to_string(),
+                    data,
+                    bytes,
+                    media_type: Some(file.media_type),
+                    filename: file.filename,
+                    ..empty
+                }
+            }
+            // Part kinds later sdk-core releases add have no JS shape yet.
+            _ => empty,
+        }
+    }
+}
+
+/// Prefix of an error message that carries one of sdk-core's typed model
+/// errors as JSON, so the TypeScript side can raise the matching error
+/// class with its fields instead of reading the message text.
+const LM_ERROR_PREFIX: &str = "AGNT5_LM_ERROR:";
+
+/// The JSON a typed model error crosses the boundary as, or `None` for an
+/// error that keeps its message only.
+fn lm_error_detail(error: &SdkError) -> Option<Value> {
+    Some(match error {
+        SdkError::InvalidDataContent { message } => serde_json::json!({
+            "code": "invalid_data_content",
+            "message": error.to_string(),
+            "detail": message,
+        }),
+        SdkError::UnsupportedFunctionality {
+            functionality,
+            provider,
+            model,
+            tool_name,
+        } => serde_json::json!({
+            "code": "unsupported_functionality",
+            "message": error.to_string(),
+            "functionality": functionality,
+            "provider": provider,
+            "model": model,
+            "toolName": tool_name,
+        }),
+        SdkError::FileTooLarge {
+            limit,
+            limit_bytes,
+            size_bytes,
+        } => serde_json::json!({
+            "code": "file_too_large",
+            "message": error.to_string(),
+            "limit": limit.to_string(),
+            "limitBytes": limit_bytes,
+            "sizeBytes": size_bytes,
+        }),
+        _ => return None,
+    })
+}
+
+/// Converts an sdk-core error from a model call. The file part errors keep
+/// their fields; any other error keeps its message, as before.
+fn lm_error(error: SdkError) -> Error {
+    match lm_error_detail(&error) {
+        Some(detail) => Error::from_reason(format!("{LM_ERROR_PREFIX}{detail}")),
+        None => Error::from_reason(error.to_string()),
+    }
+}
+
+/// Like [`lm_error`], with `context` before the message of an untyped error.
+fn lm_call_error(context: &str, error: SdkError) -> Error {
+    if lm_error_detail(&error).is_some() {
+        return lm_error(error);
+    }
+    Error::from_reason(format!("{context}: {error}"))
 }
 
 impl TryFrom<JsMessage> for Message {
@@ -282,9 +448,17 @@ impl TryFrom<JsMessage> for Message {
             })
             .transpose()?;
 
+        let parts = msg
+            .parts
+            .unwrap_or_default()
+            .into_iter()
+            .map(ContentPart::try_from)
+            .collect::<Result<Vec<_>>>()?;
+
         Ok(Message {
             role,
             content: msg.content,
+            parts,
             tool_calls,
             tool_call_id: msg.tool_call_id,
         })
@@ -296,6 +470,8 @@ impl From<Message> for JsMessage {
         JsMessage {
             role: msg.role.as_str().to_string(),
             content: msg.content,
+            parts: (!msg.parts.is_empty())
+                .then(|| msg.parts.into_iter().map(JsContentPart::from).collect()),
             name: None,
             tool_call_id: msg.tool_call_id,
             tool_calls: msg.tool_calls.map(|calls| {
@@ -1620,7 +1796,7 @@ impl LanguageModel {
             biased;
             _ = cancelled(&mut cancellation) => return Err(Error::from_reason("Model call cancelled")),
             response = self.provider.generate(req) => response
-                .map_err(|e| Error::from_reason(format!("Generate failed: {}", e)))?,
+                .map_err(|e| lm_call_error("Generate failed", e))?,
         };
         Ok(response.into())
     }
@@ -1662,7 +1838,7 @@ impl LanguageModel {
             biased;
             _ = cancelled(&mut cancellation) => return Err(Error::from_reason("Model call cancelled")),
             stream = self.provider.stream(req) => stream
-                .map_err(|e| Error::from_reason(format!("Stream failed: {}", e)))?,
+                .map_err(|e| lm_call_error("Stream failed", e))?,
         };
 
         loop {
@@ -1718,5 +1894,83 @@ impl LanguageModel {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // These avoid napi values: dropping one calls into Node, which a plain
+    // `cargo test` binary doesn't link.
+    use super::*;
+
+    fn file(data: Option<&str>, bytes: Option<Vec<u8>>) -> SdkResult<ContentPart> {
+        content_part(
+            "file",
+            None,
+            data.map(str::to_string),
+            bytes,
+            Some("image/png".to_string()),
+            Some("a.png".to_string()),
+        )
+    }
+
+    #[test]
+    fn bytes_and_base64_build_the_same_file_part() {
+        let expected = ContentPart::file(
+            FilePart::new(FileData::Bytes(b"hi".to_vec()), "image/png").with_filename("a.png"),
+        );
+        assert_eq!(file(None, Some(b"hi".to_vec())).unwrap(), expected);
+        assert_eq!(file(Some("aGk="), None).unwrap(), expected);
+        assert_eq!(
+            file(Some("data:image/png;base64,aGk="), None).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn unreadable_parts_are_invalid_data() {
+        for result in [
+            file(Some("not base64!!"), None),
+            file(None, None),
+            content_part("image", None, None, None, None, None),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(
+                lm_error_detail(&error).unwrap()["code"],
+                "invalid_data_content"
+            );
+        }
+    }
+
+    #[test]
+    fn file_errors_keep_their_fields() {
+        let detail = lm_error_detail(&SdkError::UnsupportedFunctionality {
+            functionality: "audio/wav input".to_string(),
+            provider: "Anthropic".to_string(),
+            model: Some("claude-sonnet-4-6".to_string()),
+            tool_name: None,
+        })
+        .unwrap();
+        assert_eq!(detail["code"], "unsupported_functionality");
+        assert_eq!(detail["functionality"], "audio/wav input");
+        assert_eq!(detail["provider"], "Anthropic");
+        assert_eq!(detail["model"], "claude-sonnet-4-6");
+        assert!(detail["toolName"].is_null());
+
+        let detail = lm_error_detail(&SdkError::FileTooLarge {
+            limit: agnt5_sdk_core::lm::FileSizeLimit::PerCall,
+            limit_bytes: 10,
+            size_bytes: 11,
+        })
+        .unwrap();
+        assert_eq!(detail["code"], "file_too_large");
+        assert_eq!(detail["limit"], "per-call");
+        assert_eq!(detail["limitBytes"], 10);
+        assert_eq!(detail["sizeBytes"], 11);
+    }
+
+    #[test]
+    fn other_errors_keep_their_message() {
+        assert!(lm_error_detail(&SdkError::Internal("boom".to_string())).is_none());
     }
 }

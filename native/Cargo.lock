@@ -28,9 +28,9 @@ dependencies = [
 
 [[package]]
 name = "agnt5-sdk-core"
-version = "0.3.17"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5045e05031267b363b0e4e4418c14a226d41e738517b748fdcb691f5974fdc0b"
+checksum = "e2d119855e3f73b947cb4ddc27893c93cfa017b98c041b89aea2875802008238"
 dependencies = [
  "agnt5-eval-scorers",
  "anyhow",
@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "agnt5-sdk-native"
-version = "0.12.4"
+version = "0.13.0"
 dependencies = [
  "agnt5-sdk-core",
  "flume",

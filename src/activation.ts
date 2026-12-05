@@ -488,7 +488,8 @@ export interface ActivationRunOptions<T> {
     error: unknown,
   ): void | Promise<void>;
   failureErrorCode?: string;
-  failureRetryable?: boolean;
+  /** Whether a failure may be retried: one answer for every error, or decided per error. */
+  failureRetryable?: boolean | ((error: unknown) => boolean);
   maxAttempts?: number;
   shouldRetry?: (error: unknown) => boolean;
   retryDelay?(attempt: number): Promise<void>;
@@ -730,7 +731,9 @@ export class ActivationClient {
       // A tool that can't pause where it was called fails the same way on
       // every attempt, and a retry would run the model and the earlier tools
       // again to get there.
-      const failureRetryable = (options.failureRetryable ?? false) && !(error instanceof ToolCannotPauseError);
+      const retryableOption = options.failureRetryable ?? false;
+      const failureRetryable = (typeof retryableOption === 'function' ? retryableOption(error) : retryableOption)
+        && !(error instanceof ToolCannotPauseError);
       const retryable = failureRetryable && (options.shouldRetry?.(error) ?? true) && decision.attempt < (options.maxAttempts ?? 1);
       const errorData = utf8(JSON.stringify({
         message: error instanceof Error ? error.message : String(error),

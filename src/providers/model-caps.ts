@@ -1,4 +1,5 @@
 import { isOpenAIReasoningModel } from './openai-models.js';
+import { mediaKind, normalizeMediaType, type MediaKind, type MediaProvider } from './media.js';
 
 /**
  * What a model accepts, decided from its id. Mirrors `lm::model_caps` in
@@ -57,4 +58,114 @@ export function claudeDefaultMaxTokens(model: string): number {
 /** Whether `model` rejects `temperature`/`top_p` (OpenAI reasoning models, new Claude). */
 export function rejectsSamplingParams(model: string): boolean {
   return isOpenAIReasoningModel(bareModel(model)) || claudeRejectsSamplingParams(model);
+}
+
+/** Whether a model accepts a file of a media type in a user message. */
+export type MediaSupport = 'yes' | 'no' | 'unknown';
+
+/** The media types every provider that takes files documents. */
+const DOCUMENTED_MEDIA_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'application/pdf',
+  'audio/wav',
+  'audio/mpeg',
+]);
+
+/**
+ * What a model accepts as file input, by provider and model family. Mirrors
+ * `accepts_media` in sdk-core's `lm::model_caps`, for the edge providers;
+ * `test-fixtures/lm/media_caps.json` keeps the two in step. `unknown` lets
+ * the call through and the provider decides, so a model or media type the
+ * rules don't list isn't blocked on an SDK release.
+ */
+export function acceptsMedia(
+  provider: MediaProvider,
+  model: string,
+  mediaType: string,
+): MediaSupport {
+  const normalized = normalizeMediaType(mediaType);
+  const kind = mediaKind(normalized);
+  const name = bareModel(model);
+  let support: MediaSupport;
+  switch (provider) {
+    case 'unsupported': support = 'no'; break;
+    case 'anthropic': support = claudeAcceptsMedia(name, kind); break;
+    case 'google': support = name.startsWith('gemini-') ? 'yes' : 'unknown'; break;
+    default: support = openAIAcceptsMedia(provider, name, kind, normalized);
+  }
+  // The rules only vouch for the media types providers document. Any other
+  // type on a model that takes files goes to the provider, which decides.
+  return support === 'yes' && !DOCUMENTED_MEDIA_TYPES.has(normalized) ? 'unknown' : support;
+}
+
+function claudeAcceptsMedia(name: string, kind: MediaKind): MediaSupport {
+  // Claude takes no audio, whatever the model.
+  if (kind === 'audio') return 'no';
+  if (!name.startsWith('claude-')) return 'unknown';
+  if (name.startsWith('claude-2') || name.startsWith('claude-instant')) return 'no';
+  const version = claudeVersion(name);
+  if (!version) return 'unknown';
+  // Documents beyond images arrived with Claude 3.5.
+  const needs: [number, number] = kind === 'pdf' || kind === 'other' ? [3, 5] : [3, 0];
+  const atLeast = version[0] > needs[0] || (version[0] === needs[0] && version[1] >= needs[1]);
+  return atLeast ? 'yes' : 'no';
+}
+
+/**
+ * The (major, minor) version in a Claude id: claude-3-5-sonnet-20241022 is
+ * 3.5, claude-3-opus-20240229 is 3.0, claude-sonnet-4-6 is 4.6.
+ */
+function claudeVersion(name: string): [number, number] | undefined {
+  const numbers: number[] = [];
+  for (const token of name.slice('claude-'.length).split('-')) {
+    if (/^\d{1,2}$/.test(token)) {
+      numbers.push(Number(token));
+      if (numbers.length === 2) break;
+    } else if (numbers.length > 0) {
+      break;
+    }
+  }
+  if (numbers.length === 0) return undefined;
+  return [numbers[0], numbers[1] ?? 0];
+}
+
+function openAIAcceptsMedia(
+  provider: MediaProvider,
+  name: string,
+  kind: MediaKind,
+  mediaType: string,
+): MediaSupport {
+  if (kind === 'audio') {
+    // Chat's input_audio part names its format, and takes only these two.
+    if (mediaType !== 'audio/wav' && mediaType !== 'audio/mpeg') return 'no';
+    // Audio input goes only to the audio models, on Chat Completions.
+    if (provider === 'openai_chat' && name.includes('-audio')) return 'yes';
+    if (name.startsWith('gpt-') || /^o\d+(-|$)/.test(name)) return 'no';
+    return provider === 'openai_responses' ? 'no' : 'unknown';
+  }
+  const textOnly = name.startsWith('gpt-3.5')
+    || name === 'gpt-4'
+    || name.startsWith('gpt-4-0')
+    || name.startsWith('o1-mini')
+    || name.startsWith('o3-mini')
+    || name.includes('-audio');
+  if (textOnly) return 'no';
+  const vision = name.startsWith('gpt-4o')
+    || name.startsWith('gpt-4.1')
+    || name.startsWith('gpt-4-turbo')
+    || isNumberedGptFiveOrLater(name)
+    || name === 'o1'
+    || name.startsWith('o1-2')
+    || name.startsWith('o3')
+    || name.startsWith('o4');
+  return vision ? 'yes' : 'unknown';
+}
+
+/** gpt-5 and every later numbered gpt, as sdk-core's reasoning-model rule reads them. */
+function isNumberedGptFiveOrLater(name: string): boolean {
+  const match = /^gpt-(\d+)/.exec(name);
+  return match !== null && Number(match[1]) >= 5;
 }

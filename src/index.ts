@@ -44,13 +44,22 @@ export {
   TimeoutError,
   ValidationError,
   AuthorizationError,
+  InvalidDataContentError,
+  UnsupportedFunctionalityError,
+  FileTooLargeError,
   isAGNT5Error,
   isWaitingForUserInput,
   isSuspensionRequested,
   getErrorMessage,
   createErrorFromResponse,
 } from './errors.js';
-export type { ActivationErrorCode as ActivationErrorCodeType, HITLInputType, HITLOption } from './errors.js';
+export type {
+  ActivationErrorCode as ActivationErrorCodeType,
+  AGNT5ErrorOptions,
+  FileSizeLimit,
+  HITLInputType,
+  HITLOption,
+} from './errors.js';
 export {
   ActivationClient,
   ActivationKind,
@@ -335,6 +344,7 @@ export { EventEmitter } from './event-emitter.js';
 
 // Language Model exports
 export { LM, systemMessage, userMessage, assistantMessage, createTool, parseToolArguments, jsonSchemaFormat } from './lm.js';
+export type { TextPart, FilePart, ContentPart, Content } from './content.js';
 export type {
   Message as LMMessage,
   MessageRole as LMMessageRole,

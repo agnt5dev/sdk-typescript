@@ -1,4 +1,13 @@
+import { contentText, type Content, type ContentPart } from '../content.js';
 import { claudeDefaultMaxTokens, claudeRejectsSamplingParams } from './model-caps.js';
+import {
+  checkMedia,
+  dataUrl,
+  defaultFilename,
+  type CheckedFiles,
+  type MediaProvider,
+  type WireFile,
+} from './media.js';
 import { isOpenAIReasoningModel } from './openai-models.js';
 import type {
   AnthropicConfig,
@@ -188,10 +197,15 @@ function responseFormatForChat(request: GenerateRequest): JsonObject | undefined
   };
 }
 
-function chatPayload(request: GenerateRequest, model: string, stream: boolean): JsonObject {
+function chatPayload(
+  request: GenerateRequest,
+  model: string,
+  stream: boolean,
+  files: CheckedFiles = new Map(),
+): JsonObject {
   const messages = [
     ...(request.systemPrompt ? [{ role: 'system', content: request.systemPrompt }] : []),
-    ...chatMessages(request.messages ?? []),
+    ...chatMessages(request.messages ?? [], files),
   ];
   const reasoningModel = isOpenAIReasoningModel(model);
   const tools = request.tools?.map(tool => ({
@@ -223,19 +237,47 @@ function chatPayload(request: GenerateRequest, model: string, stream: boolean): 
   });
 }
 
-function chatMessages(messages: NonNullable<GenerateRequest['messages']>): JsonObject[] {
+/** Chat Completions content parts, as sdk-core's `chat_parts` writes them. */
+function chatPart(part: { text: string } | { file: WireFile }): JsonObject {
+  if ('text' in part) return { type: 'text', text: part.text };
+  const { file } = part;
+  if (file.kind === 'image') return { type: 'image_url', image_url: { url: dataUrl(file) } };
+  if (file.kind === 'audio') {
+    return {
+      type: 'input_audio',
+      input_audio: { data: file.base64, format: file.mediaType === 'audio/wav' ? 'wav' : 'mp3' },
+    };
+  }
+  return { type: 'file', file: { filename: defaultFilename(file), file_data: dataUrl(file) } };
+}
+
+function chatMessages(
+  messages: NonNullable<GenerateRequest['messages']>,
+  files: CheckedFiles,
+): JsonObject[] {
   return messages.map(message => {
     if (message.toolCallId) {
       return compact({
         role: 'tool',
-        content: message.content,
+        content: plainContent(message.content),
         tool_call_id: message.toolCallId,
         name: message.name,
       });
     }
+    if (message.toolCalls?.length) {
+      return compact({
+        role: message.role,
+        content: plainContent(message.content),
+        tool_calls: message.toolCalls.map(call => ({
+          id: call.id,
+          type: 'function',
+          function: { name: call.name, arguments: call.arguments },
+        })),
+      });
+    }
     return compact({
       role: message.role,
-      content: message.content,
+      content: mapParts(message.content, files, chatPart) ?? plainContent(message.content),
       tool_calls: message.toolCalls?.map(call => ({
         id: call.id,
         type: 'function',
@@ -251,6 +293,36 @@ function nonZero(value: number | undefined): number | undefined {
 
 function compact(value: JsonObject): JsonObject {
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
+}
+
+/**
+ * A message's content as plain text: a part list's text parts joined by
+ * newlines, as sdk-core folds a message that holds no file. Anything that
+ * isn't a list passes through as it always did.
+ */
+function plainContent(content: Content): string {
+  return Array.isArray(content) ? contentText(content) : content;
+}
+
+/**
+ * Maps a message's parts with `map` when they hold a file, or returns
+ * undefined, so string messages keep the exact request they sent before and
+ * text-only parts go as plain text, as sdk-core sends them. Every file part
+ * was read by `checkMedia`, which already refused anything the provider
+ * can't take.
+ */
+function mapParts(
+  content: Content,
+  files: CheckedFiles,
+  map: (part: { text: string } | { file: WireFile }) => JsonObject,
+): JsonObject[] | undefined {
+  if (!Array.isArray(content) || !content.some(part => part?.type === 'file')) return undefined;
+  return content.map((part: ContentPart) => {
+    if (part.type === 'text') return map({ text: part.text });
+    const file = files.get(part);
+    if (!file) throw new Error('file part was not checked before its request was built');
+    return map({ file });
+  });
 }
 
 async function apiError(response: Response, provider: string): Promise<Error> {
@@ -417,6 +489,41 @@ async function streamChatResponse(
   });
 }
 
+/** Backends behind an OpenAI-compatible base URL, by host, as sdk-core and Go name them. */
+const CHAT_PROVIDER_HOSTS: Array<[string, string]> = [
+  ['api.openai.com', 'openai'],
+  ['azure.com', 'azure-openai'],
+  ['openrouter.ai', 'openrouter'],
+  ['groq.com', 'groq'],
+  ['deepseek.com', 'deepseek'],
+  ['mistral.ai', 'mistral'],
+  ['together.xyz', 'together'],
+  ['api.x.ai', 'xai'],
+  ['moonshot.ai', 'moonshot'],
+  ['fireworks.ai', 'fireworks'],
+  ['baseten.co', 'baseten'],
+  ['huggingface.co', 'huggingface'],
+  ['lepton.ai', 'lepton'],
+  ['localhost:11434', 'ollama'],
+];
+
+/**
+ * The short id errors give a Chat Completions backend, matching sdk-core's
+ * `provider_id`: the host (with its port, when it has one) or a parent
+ * domain of it, else `openai-compatible`.
+ */
+export function chatProviderId(baseUrl: string): string {
+  let host = '';
+  try {
+    const url = new URL(baseUrl);
+    host = url.hostname.toLowerCase() + (url.port ? `:${url.port}` : '');
+  } catch {
+    return 'openai-compatible';
+  }
+  const match = CHAT_PROVIDER_HOSTS.find(([suffix]) => host === suffix || host.endsWith(`.${suffix}`));
+  return match ? match[1] : 'openai-compatible';
+}
+
 class ChatCompletionsEdgeProvider implements EdgeLanguageModel {
   constructor(
     private readonly provider: Exclude<
@@ -433,10 +540,11 @@ class ChatCompletionsEdgeProvider implements EdgeLanguageModel {
   ) {}
 
   async generate(request: GenerateRequest): Promise<GenerateResponse> {
+    const files = checkMedia(request, this.mediaProvider(), chatProviderId(this.mediaBaseUrl()));
     const response = await postJson(
       this.url(),
       this.headers(),
-      chatPayload(request, this.model(request.model), false),
+      chatPayload(request, this.model(request.model), false, files),
       this.provider,
       request.signal,
     );
@@ -444,14 +552,28 @@ class ChatCompletionsEdgeProvider implements EdgeLanguageModel {
   }
 
   async stream(request: GenerateRequest, callback: (chunk: StreamChunk) => void): Promise<void> {
+    const files = checkMedia(request, this.mediaProvider(), chatProviderId(this.mediaBaseUrl()));
     const response = await postJson(
       this.url(),
       this.headers(),
-      chatPayload(request, this.model(request.model), true),
+      chatPayload(request, this.model(request.model), true, files),
       this.provider,
       request.signal,
     );
     await streamChatResponse(response, callback);
+  }
+
+  /**
+   * Only OpenAI's own API takes file parts here, as in sdk-core: compatible
+   * backends differ too much to send them blind.
+   */
+  private mediaProvider(): MediaProvider {
+    return chatProviderId(this.mediaBaseUrl()) === 'openai' ? 'openai_chat' : 'unsupported';
+  }
+
+  /** The base URL without `url()`'s required-check, so a check never fails on it first. */
+  private mediaBaseUrl(): string {
+    return stringValue(this.config.baseUrl) ?? env(`${this.provider.toUpperCase()}_BASE_URL`) ?? this.defaults.baseUrl;
   }
 
   private url(): string {
@@ -480,6 +602,7 @@ class AzureEdgeProvider implements EdgeLanguageModel {
   constructor(private readonly config: LooseConfig) {}
 
   async generate(request: GenerateRequest): Promise<GenerateResponse> {
+    checkMedia(request, 'unsupported', 'azure-openai');
     const response = await postJson(this.url(request.model), this.headers(), chatPayload(
       request,
       modelWithoutProvider(request.model, 'azure'),
@@ -489,6 +612,7 @@ class AzureEdgeProvider implements EdgeLanguageModel {
   }
 
   async stream(request: GenerateRequest, callback: (chunk: StreamChunk) => void): Promise<void> {
+    checkMedia(request, 'unsupported', 'azure-openai');
     const response = await postJson(
       this.url(request.model),
       this.headers(),
@@ -527,12 +651,14 @@ class OpenAIResponsesEdgeProvider implements EdgeLanguageModel {
   constructor(private readonly config: LooseConfig) {}
 
   async generate(request: GenerateRequest): Promise<GenerateResponse> {
-    const response = await postJson(this.url(), this.headers(), this.payload(request, false), 'openai', request.signal);
+    const files = checkMedia(request, 'openai_responses', 'openai');
+    const response = await postJson(this.url(), this.headers(), this.payload(request, false, files), 'openai', request.signal);
     return responseFromOpenAI(await response.json() as JsonObject);
   }
 
   async stream(request: GenerateRequest, callback: (chunk: StreamChunk) => void): Promise<void> {
-    const response = await postJson(this.url(), this.headers(), this.payload(request, true), 'openai', request.signal);
+    const files = checkMedia(request, 'openai_responses', 'openai');
+    const response = await postJson(this.url(), this.headers(), this.payload(request, true, files), 'openai', request.signal);
     let terminal: JsonObject | undefined;
     let text = '';
     let id = '';
@@ -603,7 +729,7 @@ class OpenAIResponsesEdgeProvider implements EdgeLanguageModel {
     return headers;
   }
 
-  private payload(request: GenerateRequest, stream: boolean): JsonObject {
+  private payload(request: GenerateRequest, stream: boolean, files: CheckedFiles): JsonObject {
     const model = modelWithoutProvider(request.model, 'openai');
     const reasoningModel = isOpenAIReasoningModel(model);
     const tools = [
@@ -643,7 +769,7 @@ class OpenAIResponsesEdgeProvider implements EdgeLanguageModel {
     );
     const cache = cacheConfig(request);
     const input = request.messages?.length
-      ? openAIResponsesInput(request.messages)
+      ? openAIResponsesInput(request.messages, files)
       : request.systemPrompt ?? '';
     return compact({
       model,
@@ -667,20 +793,33 @@ class OpenAIResponsesEdgeProvider implements EdgeLanguageModel {
   }
 }
 
-function openAIResponsesInput(messages: NonNullable<GenerateRequest['messages']>): JsonObject[] {
+/** Responses API input parts, as sdk-core's `input_parts` writes them. */
+function openAIResponsesPart(part: { text: string } | { file: WireFile }): JsonObject {
+  if ('text' in part) return { type: 'input_text', text: part.text };
+  const { file } = part;
+  if (file.kind === 'image') return { type: 'input_image', image_url: dataUrl(file) };
+  // PDFs and any other document go as files; the API decides which types it reads.
+  return { type: 'input_file', filename: defaultFilename(file), file_data: dataUrl(file) };
+}
+
+function openAIResponsesInput(
+  messages: NonNullable<GenerateRequest['messages']>,
+  files: CheckedFiles,
+): JsonObject[] {
   const input: JsonObject[] = [];
   for (const message of messages) {
     if (message.toolCallId) {
       input.push({
         type: 'function_call_output',
         call_id: message.toolCallId,
-        output: message.content,
+        output: plainContent(message.content),
       });
       continue;
     }
     if (message.toolCalls?.length) {
-      if (message.content) {
-        input.push({ type: 'message', role: 'assistant', content: message.content });
+      const text = plainContent(message.content);
+      if (text) {
+        input.push({ type: 'message', role: 'assistant', content: text });
       }
       input.push(...message.toolCalls.map(call => ({
         type: 'function_call',
@@ -690,7 +829,11 @@ function openAIResponsesInput(messages: NonNullable<GenerateRequest['messages']>
       })));
       continue;
     }
-    input.push({ type: 'message', role: message.role, content: message.content });
+    input.push({
+      type: 'message',
+      role: message.role,
+      content: mapParts(message.content, files, openAIResponsesPart) ?? plainContent(message.content),
+    });
   }
   return input;
 }
@@ -780,12 +923,14 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
   constructor(private readonly config: LooseConfig) {}
 
   async generate(request: GenerateRequest): Promise<GenerateResponse> {
-    const response = await postJson(this.url(), this.headers(), this.payload(request, false), 'anthropic', request.signal);
+    const files = checkMedia(request, 'anthropic', 'anthropic');
+    const response = await postJson(this.url(), this.headers(), this.payload(request, false, files), 'anthropic', request.signal);
     return responseFromAnthropic(await response.json() as JsonObject);
   }
 
   async stream(request: GenerateRequest, callback: (chunk: StreamChunk) => void): Promise<void> {
-    const response = await postJson(this.url(), this.headers(), this.payload(request, true), 'anthropic', request.signal);
+    const files = checkMedia(request, 'anthropic', 'anthropic');
+    const response = await postJson(this.url(), this.headers(), this.payload(request, true, files), 'anthropic', request.signal);
     const state = {
       id: '', model: modelWithoutProvider(request.model, 'anthropic'), text: '',
       finishReason: undefined as string | undefined,
@@ -867,7 +1012,7 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
     };
   }
 
-  private payload(request: GenerateRequest, stream: boolean): JsonObject {
+  private payload(request: GenerateRequest, stream: boolean, files: CheckedFiles): JsonObject {
     const cache = cacheConfig(request);
     const system = request.systemPrompt && cache?.enabled
       ? [{
@@ -903,7 +1048,7 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
     return compact({
       model: modelWithoutProvider(request.model, 'anthropic'),
       system,
-      messages: anthropicMessages(request.messages ?? []),
+      messages: anthropicMessages(request.messages ?? [], files),
       max_tokens: request.config?.maxOutputTokens ?? claudeDefaultMaxTokens(request.model),
       // Claude after Opus 4.6 / Sonnet 4.6 rejects sampling parameters (AGNT5-1403).
       temperature: rejectsSampling ? undefined : request.config?.temperature,
@@ -915,7 +1060,19 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
   }
 }
 
-function anthropicMessages(messages: NonNullable<GenerateRequest['messages']>): JsonObject[] {
+/** Anthropic content blocks, as sdk-core's `ContentBlock::from_part` writes them. */
+function anthropicBlock(part: { text: string } | { file: WireFile }): JsonObject {
+  if ('text' in part) return { type: 'text', text: part.text };
+  const { file } = part;
+  const source = { type: 'base64', media_type: file.mediaType, data: file.base64 };
+  // PDFs and other documents; Anthropic decides which types it reads.
+  return { type: file.kind === 'image' ? 'image' : 'document', source };
+}
+
+function anthropicMessages(
+  messages: NonNullable<GenerateRequest['messages']>,
+  files: CheckedFiles,
+): JsonObject[] {
   return messages.map(message => {
     if (message.toolCallId) {
       return {
@@ -923,15 +1080,16 @@ function anthropicMessages(messages: NonNullable<GenerateRequest['messages']>): 
         content: [{
           type: 'tool_result',
           tool_use_id: message.toolCallId,
-          content: message.content,
+          content: plainContent(message.content),
         }],
       };
     }
     if (message.toolCalls?.length) {
+      const text = plainContent(message.content);
       return {
         role: 'assistant',
         content: [
-          ...(message.content ? [{ type: 'text', text: message.content }] : []),
+          ...(text ? [{ type: 'text', text }] : []),
           ...message.toolCalls.map(call => ({
             type: 'tool_use',
             id: call.id,
@@ -941,7 +1099,15 @@ function anthropicMessages(messages: NonNullable<GenerateRequest['messages']>): 
         ],
       };
     }
-    return { role: message.role, content: message.content };
+    return {
+      role: message.role,
+      // sdk-core sends folded text parts as one text block, as it sends
+      // every string; a string here keeps the plain string it always sent.
+      content: mapParts(message.content, files, anthropicBlock)
+        ?? (Array.isArray(message.content)
+          ? [{ type: 'text', text: plainContent(message.content) }]
+          : message.content),
+    };
   });
 }
 
@@ -987,14 +1153,16 @@ class GoogleEdgeProvider implements EdgeLanguageModel {
   constructor(private readonly config: LooseConfig) {}
 
   async generate(request: GenerateRequest): Promise<GenerateResponse> {
+    const files = checkMedia(request, 'google', 'google');
     const model = modelWithoutProvider(modelWithoutProvider(request.model, 'gemini'), 'google');
-    const response = await postJson(this.modelUrl(model, 'generateContent'), {}, this.payload(request), 'google', request.signal);
+    const response = await postJson(this.modelUrl(model, 'generateContent'), {}, this.payload(request, files), 'google', request.signal);
     return responseFromGoogle(await response.json() as JsonObject, model);
   }
 
   async stream(request: GenerateRequest, callback: (chunk: StreamChunk) => void): Promise<void> {
+    const files = checkMedia(request, 'google', 'google');
     const model = modelWithoutProvider(modelWithoutProvider(request.model, 'gemini'), 'google');
-    const response = await postJson(this.modelUrl(model, 'streamGenerateContent', true), {}, this.payload(request), 'google', request.signal);
+    const response = await postJson(this.modelUrl(model, 'streamGenerateContent', true), {}, this.payload(request, files), 'google', request.signal);
     let text = '';
     let finishReason: string | undefined;
     let usage: JsonObject | undefined;
@@ -1063,7 +1231,7 @@ class GoogleEdgeProvider implements EdgeLanguageModel {
     if (!response.ok) throw await apiError(response, 'google');
   }
 
-  private payload(request: GenerateRequest): JsonObject {
+  private payload(request: GenerateRequest, files: CheckedFiles): JsonObject {
     const tools = request.tools?.map(tool => compact({
       name: tool.name,
       description: tool.description,
@@ -1093,7 +1261,7 @@ class GoogleEdgeProvider implements EdgeLanguageModel {
     const cache = cacheConfig(request);
     return compact({
       systemInstruction: request.systemPrompt ? { parts: [{ text: request.systemPrompt }] } : undefined,
-      contents: googleContents(request.messages ?? []),
+      contents: googleContents(request.messages ?? [], files),
       tools: tools?.length || request.config?.builtInTools?.includes('web_search')
         ? [
             ...(tools?.length ? [{ functionDeclarations: tools }] : []),
@@ -1160,7 +1328,19 @@ function responseFromGoogle(value: JsonObject, model: string): GenerateResponse 
   }) as GenerateResponse;
 }
 
-function googleContents(messages: NonNullable<GenerateRequest['messages']>): JsonObject[] {
+/**
+ * Gemini parts, as sdk-core's `GeminiPart::from_content_part` writes them.
+ * Gemini's `fileData` takes only Google-hosted URIs, so files go inline.
+ */
+function googlePart(part: { text: string } | { file: WireFile }): JsonObject {
+  if ('text' in part) return { text: part.text };
+  return { inlineData: { mimeType: part.file.mediaType, data: part.file.base64 } };
+}
+
+function googleContents(
+  messages: NonNullable<GenerateRequest['messages']>,
+  files: CheckedFiles,
+): JsonObject[] {
   const toolCallNames = new Map<string, string>();
   return messages.map(message => {
     if (message.toolCallId) {
@@ -1169,7 +1349,7 @@ function googleContents(messages: NonNullable<GenerateRequest['messages']>): Jso
         parts: [{
           functionResponse: {
             name: message.name ?? toolCallNames.get(message.toolCallId) ?? message.toolCallId,
-            response: googleFunctionResponse(message.content),
+            response: googleFunctionResponse(plainContent(message.content)),
             id: message.toolCallId,
           },
         }],
@@ -1177,7 +1357,8 @@ function googleContents(messages: NonNullable<GenerateRequest['messages']>): Jso
     }
 
     if (message.toolCalls?.length) {
-      const parts: JsonObject[] = message.content ? [{ text: message.content }] : [];
+      const text = plainContent(message.content);
+      const parts: JsonObject[] = text ? [{ text }] : [];
       for (const call of message.toolCalls) {
         toolCallNames.set(call.id, call.name);
         const providerData = typeof call.providerData === 'string'
@@ -1198,7 +1379,7 @@ function googleContents(messages: NonNullable<GenerateRequest['messages']>): Jso
 
     return {
       role: message.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: message.content }],
+      parts: mapParts(message.content, files, googlePart) ?? [{ text: plainContent(message.content) }],
     };
   });
 }
@@ -1237,6 +1418,7 @@ class BedrockEdgeProvider implements EdgeLanguageModel {
   constructor(private readonly config: LooseConfig) {}
 
   async generate(request: GenerateRequest): Promise<GenerateResponse> {
+    checkMedia(request, 'unsupported', 'bedrock');
     const { region, model } = this.target(request.model);
     const body = compact({
       system: request.systemPrompt ? [{ text: request.systemPrompt }] : undefined,
@@ -1348,7 +1530,7 @@ function bedrockMessages(messages: NonNullable<GenerateRequest['messages']>): Js
         content: [{
           toolResult: {
             toolUseId: message.toolCallId,
-            content: [{ json: googleFunctionResponse(message.content) }],
+            content: [{ json: googleFunctionResponse(plainContent(message.content)) }],
           },
         }],
       };
@@ -1357,7 +1539,7 @@ function bedrockMessages(messages: NonNullable<GenerateRequest['messages']>): Js
       return {
         role: 'assistant',
         content: [
-          ...(message.content ? [{ text: message.content }] : []),
+          ...(plainContent(message.content) ? [{ text: plainContent(message.content) }] : []),
           ...message.toolCalls.map(call => ({
             toolUse: {
               toolUseId: call.id,
@@ -1370,7 +1552,7 @@ function bedrockMessages(messages: NonNullable<GenerateRequest['messages']>): Js
     }
     return {
       role: message.role === 'assistant' ? 'assistant' : 'user',
-      content: [{ text: message.content }],
+      content: [{ text: plainContent(message.content) }],
     };
   });
 }

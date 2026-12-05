@@ -22,7 +22,16 @@
  * - OpenAI Chat (custom OpenAI-compatible APIs)
  */
 
-import { ActivationError, ActivationErrorCode, ConfigurationError } from './errors.js';
+import {
+  ActivationError,
+  ActivationErrorCode,
+  ConfigurationError,
+  FileTooLargeError,
+  InvalidDataContentError,
+  UnsupportedFunctionalityError,
+} from './errors.js';
+import { checkContentParts, contentText, type Content, type ContentPart, type FilePart } from './content.js';
+import { normalizeMediaType, readFilePart } from './providers/media.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { abortable, combineSignals, throwIfAborted } from './cancellation.js';
 import type { Context, JSONSchema, RecoveryPolicy } from './types.js';
@@ -58,7 +67,11 @@ export type MessageRole = 'system' | 'user' | 'assistant';
 
 export interface Message {
   role: MessageRole;
-  content: string;
+  /**
+   * A string, or an ordered list of text and file parts. File parts go in
+   * user messages; a system message holds text only.
+   */
+  content: Content;
   /** Tool calls made by an assistant turn. Preserve providerData unchanged. */
   toolCalls?: ToolCall[];
   /** ID of the assistant tool call answered by this user-role tool result. */
@@ -516,6 +529,8 @@ function modelRecoveryPolicy(value: RecoveryPolicy | undefined): ActivationRecov
 }
 
 function withoutUndefined(value: unknown): unknown {
+  // A file part's bytes stay bytes, not an object with a key per byte.
+  if (value instanceof Uint8Array) return value;
   if (Array.isArray(value)) return value.map(withoutUndefined);
   if (value && typeof value === 'object') {
     return Object.fromEntries(
@@ -527,9 +542,58 @@ function withoutUndefined(value: unknown): unknown {
   return value;
 }
 
-function messagesForNative(messages: Message[] | undefined): Message[] {
+/** A content part as the native binding takes it (`JsContentPart`). */
+interface NativeContentPart {
+  type: 'text' | 'file';
+  text?: string;
+  /** String data: base64, a base64 data URL or an http(s) URL. */
+  data?: string;
+  /** Bytes, passed as-is so a large file isn't base64-encoded on the way. */
+  bytes?: Uint8Array;
+  mediaType?: string;
+  filename?: string;
+}
+
+/**
+ * A message's content for the native binding. String data is read here, as
+ * the edge providers read it, so undecodable data fails with the value on
+ * the error, before a durable activation begins; bytes cross as bytes and
+ * only a URL crosses as a string. sdk-core runs the rest of the checks.
+ * sdk-core keeps a message's text in `content` and its parts beside it, so
+ * a list with no file goes as plain text, its text parts joined by
+ * newlines, as sdk-core and the edge providers send it. Content that isn't
+ * a list passes through as it always did.
+ */
+function nativeContent(content: Content): { content: Content; parts?: NativeContentPart[] } {
+  if (!Array.isArray(content)) return { content };
+  checkContentParts(content);
+  if (!content.some(part => part.type === 'file')) return { content: contentText(content) };
+  return {
+    content: '',
+    parts: content.map((part: ContentPart): NativeContentPart => {
+      if (part.type === 'text') return { type: 'text', text: part.text };
+      const read = readFilePart(part);
+      return {
+        type: 'file',
+        mediaType: read.mediaType,
+        ...(part.filename !== undefined ? { filename: part.filename } : {}),
+        ...('url' in read.data ? { data: read.data.url } : { bytes: read.data.bytes }),
+      };
+    }),
+  };
+}
+
+/**
+ * Messages for the model. The native binding takes parts beside an empty
+ * `content`; the edge providers take `content` as given.
+ */
+function messagesForNative(messages: Message[] | undefined, nativeParts: boolean): Array<Omit<Message, 'content'> & {
+  content: Content;
+  parts?: NativeContentPart[];
+}> {
   return (messages ?? []).map(message => ({
     ...message,
+    ...(nativeParts ? nativeContent(message.content) : {}),
     toolCalls: message.toolCalls?.map(call => ({
       ...call,
       providerData: call.providerData === undefined || typeof call.providerData === 'string'
@@ -537,6 +601,78 @@ function messagesForNative(messages: Message[] | undefined): Message[] {
         : JSON.stringify(call.providerData),
     })),
   }));
+}
+
+/** Matches `LM_ERROR_PREFIX` in the native binding's `lm.rs`. */
+const NATIVE_LM_ERROR_PREFIX = 'AGNT5_LM_ERROR:';
+
+/**
+ * Turns a typed error from sdk-core's model call into its error class. The
+ * native binding sends it as JSON after a prefix, so its fields survive the
+ * boundary; anything else is returned unchanged.
+ */
+function nativeLmError(error: unknown): unknown {
+  if (!(error instanceof Error)) return error;
+  const marker = error.message.indexOf(NATIVE_LM_ERROR_PREFIX);
+  if (marker < 0) return error;
+  let detail: Record<string, unknown>;
+  try {
+    detail = JSON.parse(error.message.slice(marker + NATIVE_LM_ERROR_PREFIX.length));
+  } catch {
+    return error;
+  }
+  const text = (value: unknown) => (typeof value === 'string' ? value : undefined);
+  const options = { cause: error };
+  switch (detail.code) {
+    case 'invalid_data_content':
+      return new InvalidDataContentError(text(detail.message) ?? 'Invalid data content', options);
+    case 'unsupported_functionality': {
+      const model = text(detail.model);
+      const toolName = text(detail.toolName);
+      return new UnsupportedFunctionalityError({
+        functionality: text(detail.functionality) ?? '',
+        provider: text(detail.provider) ?? '',
+        ...(model !== undefined ? { model } : {}),
+        ...(toolName !== undefined ? { toolName } : {}),
+      }, options);
+    }
+    case 'file_too_large':
+      return new FileTooLargeError({
+        limit: detail.limit === 'per-call' ? 'per-call' : 'per-file',
+        limitBytes: Number(detail.limitBytes),
+        sizeBytes: Number(detail.sizeBytes),
+      }, options);
+    default:
+      return error;
+  }
+}
+
+/**
+ * A message as the journal's plaintext record shows it. A file part keeps
+ * its media type, filename and size but not its bytes, which would render
+ * as one JSON key per byte and crowd out the rest of the record.
+ */
+function messageForRecord(message: Message): unknown {
+  if (!Array.isArray(message.content)) return message;
+  return {
+    ...message,
+    content: message.content.map(part => {
+      if (!part || typeof part !== 'object' || part.type !== 'file') return part;
+      const { data: _data, ...rest } = part;
+      return withoutUndefined({ ...rest, sizeBytes: recordedFileSize(part) });
+    }),
+  };
+}
+
+/** A file's size in bytes, read from any data form; none for a URL. */
+function recordedFileSize(part: FilePart): number | undefined {
+  try {
+    const read = readFilePart(part);
+    return 'bytes' in read.data ? read.data.bytes.byteLength : undefined;
+  } catch {
+    // The digest has already refused bad data; the record only reports it.
+    return undefined;
+  }
 }
 
 function parseJsonIfPossible(value: unknown): unknown {
@@ -628,7 +764,7 @@ function durableModelRecordInput(request: GenerateRequest, provider: string): un
   return withoutUndefined({
     model: request.model,
     provider,
-    messages: request.messages ?? [],
+    messages: (request.messages ?? []).map(messageForRecord),
     system_prompt: request.systemPrompt,
     tools_count: request.tools?.length ?? 0,
     temperature: config?.temperature,
@@ -636,11 +772,42 @@ function durableModelRecordInput(request: GenerateRequest, provider: string): un
   });
 }
 
-function durableModelInput(request: GenerateRequest): unknown {
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * A message as the model activation's input digest reads it. String
+ * content is left exactly as it was, so text-only calls keep their digests.
+ * A part list takes the canonical form every SDK digests: a text part as
+ * `{type, text}`, a file as `{type, mediaType, sha256, size}` plus its
+ * `filename` when set, never its bytes, and a URL as `{type, mediaType,
+ * url}`. The same bytes give the same digest in any data form.
+ */
+async function messageForDigest(message: Message): Promise<unknown> {
+  if (!Array.isArray(message.content)) return message;
+  checkContentParts(message.content);
+  const content = await Promise.all(message.content.map(async (part: ContentPart) => {
+    if (part.type === 'text') return { type: 'text', text: part.text };
+    const read = readFilePart(part);
+    const mediaType = normalizeMediaType(read.mediaType);
+    if ('url' in read.data) return { type: 'file', mediaType, url: read.data.url };
+    return {
+      type: 'file',
+      mediaType,
+      sha256: hex(await sha256(read.data.bytes)),
+      size: read.data.bytes.byteLength,
+      ...(part.filename !== undefined ? { filename: part.filename } : {}),
+    };
+  }));
+  return { ...message, content };
+}
+
+async function durableModelInput(request: GenerateRequest): Promise<unknown> {
   return withoutUndefined({
     model: request.model,
     systemPrompt: request.systemPrompt,
-    messages: request.messages ?? [],
+    messages: await Promise.all((request.messages ?? []).map(messageForDigest)),
     tools: request.tools ?? [],
     toolChoice: request.toolChoice,
     userId: request.userId,
@@ -648,6 +815,17 @@ function durableModelInput(request: GenerateRequest): unknown {
       ? { ...request.config, recoveryPolicy: undefined }
       : undefined,
   });
+}
+
+/**
+ * Whether a failed model call may be retried under its recovery policy. An
+ * error that says it isn't retryable, such as a file the model can't take,
+ * fails the same way on every attempt, whatever the policy allows.
+ */
+function modelFailureRetryable(policy: ActivationRecoveryPolicy, error: unknown): boolean {
+  const policyRetries = policy === ActivationRecoveryPolicy.IdempotentRetry ||
+    policy === ActivationRecoveryPolicy.DurableSteps;
+  return policyRetries && (error as { retryable?: unknown } | null)?.retryable !== false;
 }
 
 function encodeDurableModelResponse(response: GenerateResponse): Uint8Array {
@@ -721,16 +899,19 @@ function nativeSpanParent(): {
 export class LM {
   private model: any; // Native LanguageModel instance
   readonly providerName: string;
+  /** Whether `model` is one of the TypeScript edge providers rather than the native binding. */
+  private readonly edge: boolean;
 
-  private constructor(model: any, providerName: string) {
+  private constructor(model: any, providerName: string, edge = false) {
     this.model = model;
     this.providerName = providerName;
+    this.edge = edge;
   }
 
   private static provider(providerName: EdgeProviderName, config: EdgeProviderConfig): LM {
     const bindings = tryLoadNativeBindings();
     if (!bindings) {
-      return new LM(createEdgeLanguageModel(providerName, config), providerName);
+      return new LM(createEdgeLanguageModel(providerName, config), providerName, true);
     }
     const nativeFactoryName = providerName === 'openai_chat' ? 'openaiChat' : providerName;
     const nativeFactory = bindings.LanguageModel?.[nativeFactoryName];
@@ -941,13 +1122,13 @@ export class LM {
       ...nativeRequest,
       ...nativeSpanParent(),
       prompt: undefined,
-      messages: messagesForNative(request.messages),
+      messages: messagesForNative(request.messages, !this.edge),
       promptRef: undefined,
       config: normalizeGenerationConfigForNative(request.config, this.providerName),
       model,
       signal: cancellationId ? undefined : request.signal,
       cancellationId,
-    }));
+    })).catch(error => { throw nativeLmError(error); });
     return normalizeNativeResponse(response, request.config?.responseFormat);
   }
 
@@ -981,7 +1162,7 @@ export class LM {
     const activationRequest = await activationRequestFromContext(context, {
       kind: ActivationKind.Model,
       stableKey: context.allocateActivationKey('model', model),
-      input: durableModelInput({ ...request, model }),
+      input: await durableModelInput({ ...request, model }),
       recoveryPolicy: policy,
       displayName: model,
       inputData: durableModelRecordInput({ ...request, model }, this.providerName),
@@ -1002,8 +1183,7 @@ export class LM {
       latencyMs: () => Date.now() - started,
       onAdmitted: admitted => { decision = admitted; },
       failureErrorCode: 'MODEL_FAILED',
-      failureRetryable: policy === ActivationRecoveryPolicy.IdempotentRetry ||
-        policy === ActivationRecoveryPolicy.DurableSteps,
+      failureRetryable: error => modelFailureRetryable(policy, error),
       failureExternalOutcomeCertainty: 'UNKNOWN',
       completionUsage: result => ({
         tokensIn: result.usage?.promptTokens ?? 0,
@@ -1110,7 +1290,7 @@ export class LM {
       ...nativeRequest,
       ...nativeSpanParent(),
       prompt: undefined,
-      messages: messagesForNative(request.messages),
+      messages: messagesForNative(request.messages, !this.edge),
       promptRef: undefined,
       config: normalizeGenerationConfigForNative(request.config, this.providerName),
       model,
@@ -1118,7 +1298,7 @@ export class LM {
       cancellationId,
     }, (chunk: StreamChunk) => callback(chunk.chunkType === 'completed' && chunk.response
       ? { ...chunk, response: normalizeNativeResponse(chunk.response, request.config?.responseFormat) }
-      : chunk)));
+      : chunk)).catch((error: unknown) => { throw nativeLmError(error); }));
   }
 
   private async streamDurable(
@@ -1138,7 +1318,7 @@ export class LM {
     const activationRequest = await activationRequestFromContext(context, {
       kind: ActivationKind.Model,
       stableKey: context.allocateActivationKey('model', model),
-      input: durableModelInput({ ...request, model }),
+      input: await durableModelInput({ ...request, model }),
       recoveryPolicy: policy,
       displayName: model,
       inputData: durableModelRecordInput({ ...request, model }, this.providerName),
@@ -1200,8 +1380,7 @@ export class LM {
           message: error instanceof Error ? error.message : String(error),
           type: error instanceof Error ? error.constructor.name : typeof error,
         })),
-        retryable: policy === ActivationRecoveryPolicy.IdempotentRetry ||
-          policy === ActivationRecoveryPolicy.DurableSteps,
+        retryable: modelFailureRetryable(policy, error),
         externalOutcomeCertainty: 'UNKNOWN',
         evidence,
         latencyMs: Date.now() - started,
@@ -1447,14 +1626,14 @@ export function systemMessage(content: string): Message {
 /**
  * Create a user message
  */
-export function userMessage(content: string): Message {
+export function userMessage(content: Content): Message {
   return { role: 'user', content };
 }
 
 /**
  * Create an assistant message
  */
-export function assistantMessage(content: string): Message {
+export function assistantMessage(content: Content): Message {
   return { role: 'assistant', content };
 }
 

@@ -6,12 +6,30 @@
  */
 
 /**
+ * Options every AGNT5 error accepts: the standard `cause`, as in
+ * `ErrorOptions`, spelled out here because the SDK compiles against ES2021.
+ */
+export interface AGNT5ErrorOptions {
+  cause?: unknown;
+}
+
+/**
  * Base class for all AGNT5 errors
  */
 export class AGNT5Error extends Error {
-  constructor(message: string) {
+  constructor(message: string, options?: AGNT5ErrorOptions) {
     super(message);
     this.name = 'AGNT5Error';
+    // Set by hand, as ES2022's Error constructor would, so `cause` works on
+    // the ES2021 target this package compiles for.
+    if (options && 'cause' in options) {
+      Object.defineProperty(this, 'cause', {
+        value: options.cause,
+        enumerable: false,
+        writable: true,
+        configurable: true,
+      });
+    }
     Error.captureStackTrace?.(this, this.constructor);
   }
 }
@@ -431,5 +449,85 @@ export class HandoffDepthExceededError extends ExecutionError {
   constructor(public readonly maxHandoffDepth: number) {
     super(`Agent handoff depth exceeded ${maxHandoffDepth}`);
     this.name = 'HandoffDepthExceededError';
+  }
+}
+
+/**
+ * A file part's media type or data can't be read: the media type is missing
+ * or malformed, or the data isn't valid base64. Raised by `generate` and
+ * `stream` before any provider call, and never retryable, since the same
+ * request fails the same way every time.
+ */
+export class InvalidDataContentError extends AGNT5Error {
+  readonly code = 'invalid_data_content' as const;
+  readonly retryable = false;
+  /** The data that couldn't be read, when the SDK has it. */
+  readonly content: unknown;
+
+  constructor(message: string, options?: AGNT5ErrorOptions & { content?: unknown }) {
+    super(message, options);
+    this.name = 'InvalidDataContentError';
+    this.content = options?.content;
+  }
+}
+
+/**
+ * The provider, model or message role can't take what the request holds,
+ * such as an image on a text-only model, a file in a system message, or any
+ * file on a provider without file support. Raised before any provider call,
+ * so a file is never dropped silently. Not retryable.
+ */
+export class UnsupportedFunctionalityError extends AGNT5Error {
+  readonly code = 'unsupported_functionality' as const;
+  readonly retryable = false;
+  /** What isn't supported, such as `audio/wav input` or `file parts in system messages`. */
+  readonly functionality: string;
+  /** The provider that refused it. */
+  readonly provider: string;
+  /** The model, when the model is the reason; unset when the provider or message role is. */
+  readonly model?: string;
+  /** The tool whose output held the file, when a tool's output is the reason. */
+  readonly toolName?: string;
+
+  constructor(
+    details: { functionality: string; provider: string; model?: string; toolName?: string },
+    options?: AGNT5ErrorOptions,
+  ) {
+    const target = details.model ? `${details.model} on ${details.provider}` : details.provider;
+    super(`Unsupported functionality: ${details.functionality} is not supported by ${target}`, options);
+    this.name = 'UnsupportedFunctionalityError';
+    this.functionality = details.functionality;
+    this.provider = details.provider;
+    if (details.model !== undefined) this.model = details.model;
+    if (details.toolName !== undefined) this.toolName = details.toolName;
+  }
+}
+
+/** Which of AGNT5's file size limits a request went over. */
+export type FileSizeLimit = 'per-file' | 'per-call';
+
+/**
+ * A file part over 20 MiB, or the file parts of one model call over 50 MiB
+ * together. Raised before any provider call. Not retryable.
+ */
+export class FileTooLargeError extends AGNT5Error {
+  readonly code = 'file_too_large' as const;
+  readonly retryable = false;
+  readonly limit: FileSizeLimit;
+  readonly limitBytes: number;
+  readonly sizeBytes: number;
+
+  constructor(
+    details: { limit: FileSizeLimit; limitBytes: number; sizeBytes: number },
+    options?: AGNT5ErrorOptions,
+  ) {
+    super(
+      `File too large: ${details.sizeBytes} bytes is over the ${details.limit} limit of ${details.limitBytes} bytes`,
+      options,
+    );
+    this.name = 'FileTooLargeError';
+    this.limit = details.limit;
+    this.limitBytes = details.limitBytes;
+    this.sizeBytes = details.sizeBytes;
   }
 }
