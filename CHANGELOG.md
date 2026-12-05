@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-05
+
 ### Added
 
 - Images, PDFs and audio in model calls. A message's `content` can be a string or a list of `TextPart` and `FilePart` objects, in the Vercel AI SDK's shapes: `{ type: 'text', text }` and `{ type: 'file', data, mediaType, filename? }`, where `data` is a `Uint8Array` (or `Buffer`), an `ArrayBuffer`, a base64 string or a base64 data URL. The parts reach the provider in the order given. `userMessage` and `assistantMessage` take the same content; `systemMessage` stays text only. `TextPart`, `FilePart`, `ContentPart` and `Content` are exported.
