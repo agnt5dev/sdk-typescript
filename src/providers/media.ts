@@ -40,7 +40,7 @@ export type MediaProvider =
 export type MediaKind = 'image' | 'pdf' | 'audio' | 'other';
 
 /** A file part's data once read: its bytes, or a URL to them. */
-type FileData = { bytes: Uint8Array } | { url: string };
+export type FileData = { bytes: Uint8Array } | { url: string };
 
 /** A file part read and ready for a provider. */
 export interface WireFile {
@@ -54,12 +54,21 @@ export interface WireFile {
 }
 
 /**
+ * Trims whitespace as Rust's `str::trim` does, which sdk-core uses. Unlike
+ * JavaScript's `trim`, it keeps a byte order mark (U+FEFF), so data that
+ * starts with one is refused on both paths alike.
+ */
+function rustTrim(value: string): string {
+  return value.replace(/^[^\S\uFEFF]+|[^\S\uFEFF]+$/g, '');
+}
+
+/**
  * Lower-cases a media type, drops parameters such as `; charset=utf-8`, and
  * maps aliases some tools write to the names providers accept: Anthropic,
  * for one, refuses `image/jpg`.
  */
 export function normalizeMediaType(mediaType: string): string {
-  const bare = mediaType.split(';')[0].trim().toLowerCase();
+  const bare = rustTrim(mediaType.split(';')[0]).toLowerCase();
   switch (bare) {
     case 'image/jpg':
     case 'image/pjpeg':
@@ -93,50 +102,36 @@ function invalidData(message: string, content?: unknown): InvalidDataContentErro
  * Media types are `type/subtype`, both IANA tokens, with optional
  * parameters after a `;`.
  */
-function checkMediaType(mediaType: unknown): void {
+export function checkMediaType(mediaType: unknown): void {
   if (typeof mediaType !== 'string' || mediaType === '') {
     throw invalidData('a file part has no media type');
   }
   const token = /^[A-Za-z0-9!#$&\-^_.+]+$/;
-  const bare = mediaType.split(';')[0].trim();
+  const bare = rustTrim(mediaType.split(';')[0]);
   const slash = bare.indexOf('/');
   if (slash < 0 || !token.test(bare.slice(0, slash)) || !token.test(bare.slice(slash + 1))) {
     throw invalidData(`'${mediaType}' is not a media type such as image/png`);
   }
 }
 
-const STANDARD_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const DECODE_TABLE = (() => {
-  const table = new Int16Array(128).fill(-1);
-  for (let i = 0; i < STANDARD_ALPHABET.length; i += 1) table[STANDARD_ALPHABET.charCodeAt(i)] = i;
-  return table;
-})();
-
 /** Standard base64 with padding, as sdk-core and the providers write it. */
 export function encodeBase64(bytes: Uint8Array): string {
-  let out = '';
-  let i = 0;
-  for (; i + 2 < bytes.length; i += 3) {
-    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-    out += STANDARD_ALPHABET[n >> 18] + STANDARD_ALPHABET[(n >> 12) & 63]
-      + STANDARD_ALPHABET[(n >> 6) & 63] + STANDARD_ALPHABET[n & 63];
+  // btoa over binary-string chunks: fast on every runtime, and no Buffer,
+  // which workerd doesn't have. Chunks keep fromCharCode's argument list
+  // under the engine's limit.
+  const chunk = 0x8000;
+  const pieces: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunk) {
+    pieces.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk) as unknown as number[]));
   }
-  const rest = bytes.length - i;
-  if (rest === 1) {
-    const n = bytes[i] << 16;
-    out += STANDARD_ALPHABET[n >> 18] + STANDARD_ALPHABET[(n >> 12) & 63] + '==';
-  } else if (rest === 2) {
-    const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
-    out += STANDARD_ALPHABET[n >> 18] + STANDARD_ALPHABET[(n >> 12) & 63]
-      + STANDARD_ALPHABET[(n >> 6) & 63] + '=';
-  }
-  return out;
+  return btoa(pieces.join(''));
 }
 
 /**
- * Decodes base64 as strictly as sdk-core does: whitespace is ignored,
- * padding is required, and the URL-safe alphabet is accepted in place of
- * the standard one. Returns undefined for anything else.
+ * Decodes base64 as strictly as sdk-core does: ASCII whitespace is ignored,
+ * padding is required, leftover bits must be zero, and the URL-safe
+ * alphabet is accepted in place of the standard one. Returns undefined for
+ * anything else.
  */
 function decodeBase64(value: string): Uint8Array | undefined {
   let compact = value.replace(/[\t\n\f\r ]/g, '');
@@ -145,23 +140,17 @@ function decodeBase64(value: string): Uint8Array | undefined {
     compact = compact.replace(/-/g, '+').replace(/_/g, '/');
   }
   if (compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) return undefined;
-  const padding = compact.endsWith('==') ? 2 : compact.endsWith('=') ? 1 : 0;
-  const out = new Uint8Array((compact.length / 4) * 3 - padding);
-  let o = 0;
-  for (let i = 0; i < compact.length; i += 4) {
-    const a = DECODE_TABLE[compact.charCodeAt(i)];
-    const b = DECODE_TABLE[compact.charCodeAt(i + 1)];
-    const c = compact[i + 2] === '=' ? 0 : DECODE_TABLE[compact.charCodeAt(i + 2)];
-    const d = compact[i + 3] === '=' ? 0 : DECODE_TABLE[compact.charCodeAt(i + 3)];
-    const n = (a << 18) | (b << 12) | (c << 6) | d;
-    // Leftover bits under the padding must be zero, or two strings would
-    // decode to the same bytes.
-    if (compact[i + 2] === '=' && (b & 15) !== 0) return undefined;
-    if (compact[i + 3] === '=' && compact[i + 2] !== '=' && (c & 3) !== 0) return undefined;
-    out[o++] = n >> 16;
-    if (o < out.length) out[o++] = (n >> 8) & 255;
-    if (o < out.length) out[o++] = n & 255;
+  // Leftover bits under the padding must be zero, or two strings would
+  // decode to the same bytes; atob alone accepts them.
+  const index = (char: string) =>
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'.indexOf(char);
+  if (compact.endsWith('==') && (index(compact[compact.length - 3]) & 15) !== 0) return undefined;
+  if (!compact.endsWith('==') && compact.endsWith('=') && (index(compact[compact.length - 2]) & 3) !== 0) {
+    return undefined;
   }
+  const binary = atob(compact);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
   return out;
 }
 
@@ -171,7 +160,7 @@ function decodeBase64(value: string): Uint8Array | undefined {
  */
 function readStringData(value: string): { data: FileData; dataUrlType?: string } {
   const fail = (message: string) => invalidData(message, value);
-  const trimmed = value.trim();
+  const trimmed = rustTrim(value);
   const prefix = trimmed.slice(0, 8).toLowerCase();
   if (prefix.startsWith('http://') || prefix.startsWith('https://')) {
     return { data: { url: trimmed } };
@@ -192,13 +181,44 @@ function readStringData(value: string): { data: FileData; dataUrlType?: string }
   return { data: { bytes } };
 }
 
+/** A file part's data and media type once read. */
+export interface ReadFile {
+  data: FileData;
+  /** The declared media type, or a data URL's when none was declared. */
+  mediaType: string;
+}
+
+/**
+ * The last read of each part, so the durable digest, the checks and the
+ * request don't decode a large file more than once. Reused only while the
+ * part still holds the same data and media type.
+ */
+const lastRead = new WeakMap<object, { data: unknown; mediaType: unknown; read: ReadFile }>();
+
 /**
  * Reads a file part's data and media type. A data URL's media type fills an
  * empty `mediaType`, and one that names a different type is refused rather
- * than guessed at, as sdk-core's `FilePart::from_string` does.
+ * than guessed at, as sdk-core's `FilePart::from_string` does. Throws
+ * `InvalidDataContentError` for data or fields it can't read.
  */
-function readFilePart(part: FilePart): { data: FileData; mediaType: string } {
-  const declared = typeof part.mediaType === 'string' ? part.mediaType : '';
+export function readFilePart(part: FilePart): ReadFile {
+  const cached = lastRead.get(part);
+  if (cached && cached.data === part.data && cached.mediaType === part.mediaType) return cached.read;
+  const read = readUncached(part);
+  lastRead.set(part, { data: part.data, mediaType: part.mediaType, read });
+  return read;
+}
+
+function readUncached(part: FilePart): ReadFile {
+  const raw: unknown = part.mediaType;
+  if (raw !== undefined && raw !== null && typeof raw !== 'string') {
+    throw invalidData(`a file part's mediaType must be a string, not a ${typeof raw}`, part);
+  }
+  const filename: unknown = part.filename;
+  if (filename !== undefined && typeof filename !== 'string') {
+    throw invalidData(`a file part's filename must be a string, not a ${typeof filename}`, part);
+  }
+  const declared = typeof raw === 'string' ? raw : '';
   const { data } = part;
   if (data instanceof Uint8Array) return { data: { bytes: data }, mediaType: declared };
   if (data instanceof ArrayBuffer) return { data: { bytes: new Uint8Array(data) }, mediaType: declared };
@@ -208,7 +228,7 @@ function readFilePart(part: FilePart): { data: FileData; mediaType: string } {
   }
   const read = readStringData(data);
   const fromUrl = read.dataUrlType;
-  if (fromUrl !== undefined && declared.trim() === '') return { data: read.data, mediaType: fromUrl };
+  if (fromUrl !== undefined && rustTrim(declared) === '') return { data: read.data, mediaType: fromUrl };
   if (fromUrl !== undefined && normalizeMediaType(fromUrl) !== normalizeMediaType(declared)) {
     throw invalidData(`the data URL says '${fromUrl}' but the part says '${declared}'`, data);
   }
@@ -254,7 +274,7 @@ export function checkMedia(
 
   // Every part's data is read first, as the native binding does when it
   // converts the request, so undecodable data fails before the rules run.
-  const read = new Map<FilePart, { data: FileData; mediaType: string }>();
+  const read = new Map<FilePart, ReadFile>();
   for (const message of messages) {
     for (const part of partsOf(message) ?? []) {
       if (part.type === 'file') read.set(part, readFilePart(part));
@@ -278,6 +298,8 @@ export function checkMedia(
       checkMediaType(mediaType);
       if ('url' in data) throw unsupported('file parts with URL data');
       const size = data.bytes.byteLength;
+      // An empty file is a mistake upstream, not something to send a provider.
+      if (size === 0) throw invalidData('a file part has no data', part.data);
       if (size > MAX_FILE_BYTES) {
         throw new FileTooLargeError({ limit: 'per-file', limitBytes: MAX_FILE_BYTES, sizeBytes: size });
       }

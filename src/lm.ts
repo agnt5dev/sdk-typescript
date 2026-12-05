@@ -30,7 +30,8 @@ import {
   InvalidDataContentError,
   UnsupportedFunctionalityError,
 } from './errors.js';
-import { checkContentParts, type Content, type ContentPart, type FilePart } from './content.js';
+import { checkContentParts, contentText, type Content, type ContentPart, type FilePart } from './content.js';
+import { normalizeMediaType, readFilePart } from './providers/media.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { abortable, combineSignals, throwIfAborted } from './cancellation.js';
 import type { Context, JSONSchema, RecoveryPolicy } from './types.js';
@@ -553,36 +554,32 @@ interface NativeContentPart {
   filename?: string;
 }
 
-function nativeFileData(part: FilePart): Pick<NativeContentPart, 'data' | 'bytes'> {
-  const { data } = part;
-  if (data instanceof Uint8Array) return { bytes: data };
-  if (data instanceof ArrayBuffer) return { bytes: new Uint8Array(data) };
-  if (typeof URL !== 'undefined' && data instanceof URL) return { data: data.href };
-  if (typeof data === 'string') return { data };
-  throw new InvalidDataContentError(
-    'Invalid data content: file data must be bytes, a base64 string, a data URL or an http(s) URL',
-    { content: data },
-  );
-}
-
 /**
- * A message's parts for the native binding. sdk-core reads the data and
- * runs every file check; this only reshapes the parts. A message holds
- * either text or parts there, so `content` goes empty when parts are set.
+ * A message's content for the native binding. String data is read here, as
+ * the edge providers read it, so undecodable data fails with the value on
+ * the error, before a durable activation begins; bytes cross as bytes and
+ * only a URL crosses as a string. sdk-core runs the rest of the checks.
+ * sdk-core keeps a message's text in `content` and its parts beside it, so
+ * a list with no file goes as plain text, its text parts joined by
+ * newlines, as sdk-core and the edge providers send it. Content that isn't
+ * a list passes through as it always did.
  */
-function nativeContent(content: Content): { content: string; parts?: NativeContentPart[] } {
-  if (typeof content === 'string') return { content };
+function nativeContent(content: Content): { content: Content; parts?: NativeContentPart[] } {
+  if (!Array.isArray(content)) return { content };
   checkContentParts(content);
+  if (!content.some(part => part.type === 'file')) return { content: contentText(content) };
   return {
     content: '',
-    parts: content.map((part: ContentPart): NativeContentPart => part.type === 'text'
-      ? { type: 'text', text: part.text }
-      : {
-          type: 'file',
-          mediaType: part.mediaType,
-          ...(part.filename !== undefined ? { filename: part.filename } : {}),
-          ...nativeFileData(part),
-        }),
+    parts: content.map((part: ContentPart): NativeContentPart => {
+      if (part.type === 'text') return { type: 'text', text: part.text };
+      const read = readFilePart(part);
+      return {
+        type: 'file',
+        mediaType: read.mediaType,
+        ...(part.filename !== undefined ? { filename: part.filename } : {}),
+        ...('url' in read.data ? { data: read.data.url } : { bytes: read.data.bytes }),
+      };
+    }),
   };
 }
 
@@ -656,18 +653,26 @@ function nativeLmError(error: unknown): unknown {
  * as one JSON key per byte and crowd out the rest of the record.
  */
 function messageForRecord(message: Message): unknown {
-  if (typeof message.content === 'string') return message;
+  if (!Array.isArray(message.content)) return message;
   return {
     ...message,
     content: message.content.map(part => {
       if (!part || typeof part !== 'object' || part.type !== 'file') return part;
-      const { data, ...rest } = part;
-      const sizeBytes = data instanceof Uint8Array || data instanceof ArrayBuffer
-        ? data.byteLength
-        : undefined;
-      return withoutUndefined({ ...rest, sizeBytes });
+      const { data: _data, ...rest } = part;
+      return withoutUndefined({ ...rest, sizeBytes: recordedFileSize(part) });
     }),
   };
+}
+
+/** A file's size in bytes, read from any data form; none for a URL. */
+function recordedFileSize(part: FilePart): number | undefined {
+  try {
+    const read = readFilePart(part);
+    return 'bytes' in read.data ? read.data.bytes.byteLength : undefined;
+  } catch {
+    // The digest has already refused bad data; the record only reports it.
+    return undefined;
+  }
 }
 
 function parseJsonIfPossible(value: unknown): unknown {
@@ -767,30 +772,42 @@ function durableModelRecordInput(request: GenerateRequest, provider: string): un
   });
 }
 
-/**
- * A message as the model activation's input digest reads it. File data the
- * canonical encoding can't take is turned into a form it can: an
- * `ArrayBuffer` into bytes, a `URL` into its string. String content is left
- * as it was, so digests of text-only calls don't change.
- */
-function messageForDigest(message: Message): Message {
-  if (typeof message.content === 'string') return message;
-  return {
-    ...message,
-    content: message.content.map(part => {
-      if (!part || typeof part !== 'object' || part.type !== 'file') return part;
-      if (part.data instanceof ArrayBuffer) return { ...part, data: new Uint8Array(part.data) };
-      if (typeof URL !== 'undefined' && part.data instanceof URL) return { ...part, data: part.data.href };
-      return part;
-    }),
-  };
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function durableModelInput(request: GenerateRequest): unknown {
+/**
+ * A message as the model activation's input digest reads it. String
+ * content is left exactly as it was, so text-only calls keep their digests.
+ * A part list takes the canonical form every SDK digests: a text part as
+ * `{type, text}`, a file as `{type, mediaType, sha256, size}` plus its
+ * `filename` when set, never its bytes, and a URL as `{type, mediaType,
+ * url}`. The same bytes give the same digest in any data form.
+ */
+async function messageForDigest(message: Message): Promise<unknown> {
+  if (!Array.isArray(message.content)) return message;
+  checkContentParts(message.content);
+  const content = await Promise.all(message.content.map(async (part: ContentPart) => {
+    if (part.type === 'text') return { type: 'text', text: part.text };
+    const read = readFilePart(part);
+    const mediaType = normalizeMediaType(read.mediaType);
+    if ('url' in read.data) return { type: 'file', mediaType, url: read.data.url };
+    return {
+      type: 'file',
+      mediaType,
+      sha256: hex(await sha256(read.data.bytes)),
+      size: read.data.bytes.byteLength,
+      ...(part.filename !== undefined ? { filename: part.filename } : {}),
+    };
+  }));
+  return { ...message, content };
+}
+
+async function durableModelInput(request: GenerateRequest): Promise<unknown> {
   return withoutUndefined({
     model: request.model,
     systemPrompt: request.systemPrompt,
-    messages: (request.messages ?? []).map(messageForDigest),
+    messages: await Promise.all((request.messages ?? []).map(messageForDigest)),
     tools: request.tools ?? [],
     toolChoice: request.toolChoice,
     userId: request.userId,
@@ -798,6 +815,17 @@ function durableModelInput(request: GenerateRequest): unknown {
       ? { ...request.config, recoveryPolicy: undefined }
       : undefined,
   });
+}
+
+/**
+ * Whether a failed model call may be retried under its recovery policy. An
+ * error that says it isn't retryable, such as a file the model can't take,
+ * fails the same way on every attempt, whatever the policy allows.
+ */
+function modelFailureRetryable(policy: ActivationRecoveryPolicy, error: unknown): boolean {
+  const policyRetries = policy === ActivationRecoveryPolicy.IdempotentRetry ||
+    policy === ActivationRecoveryPolicy.DurableSteps;
+  return policyRetries && (error as { retryable?: unknown } | null)?.retryable !== false;
 }
 
 function encodeDurableModelResponse(response: GenerateResponse): Uint8Array {
@@ -1134,7 +1162,7 @@ export class LM {
     const activationRequest = await activationRequestFromContext(context, {
       kind: ActivationKind.Model,
       stableKey: context.allocateActivationKey('model', model),
-      input: durableModelInput({ ...request, model }),
+      input: await durableModelInput({ ...request, model }),
       recoveryPolicy: policy,
       displayName: model,
       inputData: durableModelRecordInput({ ...request, model }, this.providerName),
@@ -1155,8 +1183,7 @@ export class LM {
       latencyMs: () => Date.now() - started,
       onAdmitted: admitted => { decision = admitted; },
       failureErrorCode: 'MODEL_FAILED',
-      failureRetryable: policy === ActivationRecoveryPolicy.IdempotentRetry ||
-        policy === ActivationRecoveryPolicy.DurableSteps,
+      failureRetryable: error => modelFailureRetryable(policy, error),
       failureExternalOutcomeCertainty: 'UNKNOWN',
       completionUsage: result => ({
         tokensIn: result.usage?.promptTokens ?? 0,
@@ -1291,7 +1318,7 @@ export class LM {
     const activationRequest = await activationRequestFromContext(context, {
       kind: ActivationKind.Model,
       stableKey: context.allocateActivationKey('model', model),
-      input: durableModelInput({ ...request, model }),
+      input: await durableModelInput({ ...request, model }),
       recoveryPolicy: policy,
       displayName: model,
       inputData: durableModelRecordInput({ ...request, model }, this.providerName),
@@ -1353,8 +1380,7 @@ export class LM {
           message: error instanceof Error ? error.message : String(error),
           type: error instanceof Error ? error.constructor.name : typeof error,
         })),
-        retryable: policy === ActivationRecoveryPolicy.IdempotentRetry ||
-          policy === ActivationRecoveryPolicy.DurableSteps,
+        retryable: modelFailureRetryable(policy, error),
         externalOutcomeCertainty: 'UNKNOWN',
         evidence,
         latencyMs: Date.now() - started,

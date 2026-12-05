@@ -153,7 +153,7 @@ describe.skipIf(!native)('native file parts match the shared request fixture', (
     expect(unsupported).toBeInstanceOf(UnsupportedFunctionalityError);
     expect(unsupported).toMatchObject({
       functionality: 'audio/wav input',
-      provider: 'Anthropic',
+      provider: 'anthropic',
       model: 'anthropic/claude-sonnet-4-6',
     });
 

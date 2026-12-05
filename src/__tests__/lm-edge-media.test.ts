@@ -24,7 +24,8 @@ import {
 } from '../errors.js';
 import { LM, userMessage, type Message, type MessageRole } from '../lm.js';
 import { acceptsMedia } from '../providers/model-caps.js';
-import type { MediaProvider } from '../providers/media.js';
+import { chatProviderId } from '../providers/edge.js';
+import { encodeBase64, type MediaProvider } from '../providers/media.js';
 
 interface FixturePart {
   type: 'text' | 'file';
@@ -209,12 +210,12 @@ describe('edge file parts', () => {
     expect(error).toMatchObject({
       code: 'unsupported_functionality',
       functionality: 'audio/wav input',
-      provider: 'Anthropic',
+      provider: 'anthropic',
       model: 'anthropic/claude-sonnet-4-6',
       retryable: false,
     });
     expect(error.message).toBe(
-      'Unsupported functionality: audio/wav input is not supported by anthropic/claude-sonnet-4-6 on Anthropic',
+      'Unsupported functionality: audio/wav input is not supported by anthropic/claude-sonnet-4-6 on anthropic',
     );
   });
 
@@ -237,9 +238,12 @@ describe('edge file parts', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('sends text-only parts to a provider without file support', async () => {
-    const sent = await send('unsupported', 'mistral-large', [userMessage([{ type: 'text', text: 'Hi' }])]);
-    expect(sent).toEqual({ role: 'user', content: [{ type: 'text', text: 'Hi' }] });
+  it('sends text-only parts to a provider without file support as plain text', async () => {
+    const sent = await send('unsupported', 'mistral-large', [userMessage([
+      { type: 'text', text: 'Hi' },
+      { type: 'text', text: 'there' },
+    ])]);
+    expect(sent).toEqual({ role: 'user', content: 'Hi\nthere' });
   });
 
   it('refuses a file over 20 MiB, and files over 50 MiB in one call', async () => {
@@ -294,5 +298,119 @@ describe('edge file parts', () => {
     expect(error).toBeInstanceOf(UnsupportedFunctionalityError);
     expect(error.functionality).toBe('file parts in system messages');
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+const TEXT_PARTS: ContentPart[] = [{ type: 'text', text: 'Hi' }, { type: 'text', text: 'there' }];
+const TOOL_CALL = { id: 'call_1', name: 'lookup', arguments: '{"q":"x"}' };
+
+describe('edge text-only part lists', () => {
+  it('send a tool result as plain text on every provider', async () => {
+    const result: Message = { role: 'user', content: TEXT_PARTS, toolCallId: 'call_1', name: 'lookup' };
+    expect(await send('anthropic', 'claude-sonnet-4-6', [result])).toEqual({
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'Hi\nthere' }],
+    });
+    expect((await send('google', 'gemini-3-pro', [result])).parts[0].functionResponse)
+      .toMatchObject({ name: 'lookup', id: 'call_1', response: { result: 'Hi\nthere' } });
+    expect(await send('openai_responses', 'gpt-5', [result]))
+      .toEqual({ type: 'function_call_output', call_id: 'call_1', output: 'Hi\nthere' });
+    expect(await send('openai_chat', 'gpt-4o', [result]))
+      .toEqual({ role: 'tool', content: 'Hi\nthere', tool_call_id: 'call_1', name: 'lookup' });
+  });
+
+  it('send an assistant tool call text as plain text on every provider', async () => {
+    const call: Message = { role: 'assistant', content: TEXT_PARTS, toolCalls: [TOOL_CALL] };
+    expect((await send('anthropic', 'claude-sonnet-4-6', [call])).content[0])
+      .toEqual({ type: 'text', text: 'Hi\nthere' });
+    expect((await send('google', 'gemini-3-pro', [call])).parts[0]).toEqual({ text: 'Hi\nthere' });
+    expect(await send('openai_responses', 'gpt-5', [call]))
+      .toEqual({ type: 'message', role: 'assistant', content: 'Hi\nthere' });
+    expect((await send('openai_chat', 'gpt-4o', [call])).content).toBe('Hi\nthere');
+  });
+
+  it('send text parts to Bedrock as one text block', async () => {
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({
+      output: { message: { role: 'assistant', content: [{ text: 'ok' }] } },
+      stopReason: 'end_turn',
+    }), { status: 200 }));
+    await LM.bedrock({ region: 'us-east-1', accessKeyId: 'a', secretAccessKey: 'b' }).generate({
+      model: 'bedrock/anthropic.claude-sonnet-4-6',
+      messages: [userMessage(TEXT_PARTS)],
+    });
+    expect(sentBody().messages[0]).toEqual({ role: 'user', content: [{ text: 'Hi\nthere' }] });
+  });
+
+  it('pass content that is neither a string nor a list through', async () => {
+    const sent = await send('openai_chat', 'gpt-4o', [
+      { role: 'assistant', content: null as unknown as string },
+    ]);
+    expect(sent).toEqual({ role: 'assistant', content: null });
+  });
+});
+
+describe('edge media checks match sdk-core', () => {
+  it('match model ids in any case', async () => {
+    const t = target('anthropic', 'Claude-Sonnet-4-6');
+    const error = await t.lm.generate({
+      model: t.model,
+      messages: [userMessage([{ type: 'file', data: 'UklGRg==', mediaType: 'audio/wav' }])],
+    }).catch(e => e);
+    expect(error).toBeInstanceOf(UnsupportedFunctionalityError);
+    expect((await send('anthropic', 'Claude-Sonnet-4-6', [userMessage([png(PNG_BYTES)])])).content[0].type)
+      .toBe('image');
+  });
+
+  it('refuse base64 with a leading byte order mark', async () => {
+    const t = target('openai_responses', 'gpt-5');
+    const error = await t.lm.generate({
+      model: t.model,
+      messages: [userMessage([png(`\uFEFF${PNG_BASE64}`)])],
+    }).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidDataContentError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuse a media type that is not a string', async () => {
+    const t = target('openai_responses', 'gpt-5');
+    const error = await t.lm.generate({
+      model: t.model,
+      messages: [userMessage([{ type: 'file', data: PNG_BYTES, mediaType: 42 as unknown as string }])],
+    }).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidDataContentError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('name the provider with its short id', async () => {
+    const cases: Array<[LM, string, string]> = [
+      [LM.azure({ apiKey: 'test', endpoint: 'https://example.openai.azure.com' }), 'azure/gpt-4o', 'azure-openai'],
+      [LM.bedrock({ region: 'us-east-1', accessKeyId: 'a', secretAccessKey: 'b' }), 'bedrock/anthropic.claude-sonnet-4-6', 'bedrock'],
+      [LM.groq({ apiKey: 'test' }), 'groq/llama-4', 'groq'],
+      [LM.ollama(), 'ollama/llama3', 'ollama'],
+      [LM.openaiChat({ apiKey: 'test', baseUrl: 'https://llm.example.com/v1' }), 'openai_chat/gpt-4o', 'openai-compatible'],
+    ];
+    for (const [lm, model, id] of cases) {
+      const error = await lm.generate({ model, messages: [userMessage([png(PNG_BYTES)])] }).catch(e => e);
+      expect(error, model).toBeInstanceOf(UnsupportedFunctionalityError);
+      expect(error.provider, model).toBe(id);
+    }
+  });
+
+  it('read the provider id from an OpenAI-compatible host', () => {
+    expect(chatProviderId('https://api.openai.com/v1')).toBe('openai');
+    expect(chatProviderId('https://my.openai.azure.com/openai')).toBe('azure-openai');
+    expect(chatProviderId('https://openrouter.ai/api/v1')).toBe('openrouter');
+    expect(chatProviderId('https://api.groq.com/openai/v1')).toBe('groq');
+    expect(chatProviderId('http://localhost:11434/v1')).toBe('ollama');
+    expect(chatProviderId('http://localhost:8080/v1')).toBe('openai-compatible');
+    expect(chatProviderId('https://evil-openai.com/v1')).toBe('openai-compatible');
+    expect(chatProviderId('not a url')).toBe('openai-compatible');
+  });
+
+  it('encode base64 the same as Node for any length', () => {
+    for (const length of [0, 1, 2, 3, 0x7fff, 0x8000, 0x8001, 100_000]) {
+      const bytes = Uint8Array.from({ length }, (_, i) => (i * 31 + length) & 0xff);
+      expect(encodeBase64(bytes)).toBe(Buffer.from(bytes).toString('base64'));
+    }
   });
 });

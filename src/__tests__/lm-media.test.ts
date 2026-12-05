@@ -11,6 +11,7 @@ vi.mock('#native-loader', () => {
   const bindings = {
     LanguageModel: {
       anthropic: () => ({ generate, stream }),
+      bedrock: () => ({ generate, stream }),
     },
   };
   return {
@@ -66,7 +67,8 @@ describe('native file parts', () => {
         { type: 'text', text: 'Compare these.' },
         { type: 'file', mediaType: 'image/png', bytes: png },
         { type: 'file', mediaType: 'image/png', bytes: png },
-        { type: 'file', mediaType: 'application/pdf', filename: 'spec.pdf', data: 'JVBERi0=' },
+        // String data is read on the TypeScript side and crosses as bytes.
+        { type: 'file', mediaType: 'application/pdf', filename: 'spec.pdf', bytes: Uint8Array.from([0x25, 0x50, 0x44, 0x46, 0x2d]) },
         { type: 'file', mediaType: 'image/png', data: 'https://example.com/a.png' },
       ],
     });
@@ -90,9 +92,9 @@ describe('native file parts', () => {
   it('raises the binding’s unsupported-functionality error with its fields', async () => {
     const cause = nativeError({
       code: 'unsupported_functionality',
-      message: 'Unsupported functionality: audio/wav input is not supported by anthropic/claude-sonnet-4-6 on Anthropic',
+      message: 'Unsupported functionality: audio/wav input is not supported by anthropic/claude-sonnet-4-6 on anthropic',
       functionality: 'audio/wav input',
-      provider: 'Anthropic',
+      provider: 'anthropic',
       model,
       toolName: null,
     });
@@ -106,13 +108,13 @@ describe('native file parts', () => {
       name: 'UnsupportedFunctionalityError',
       code: 'unsupported_functionality',
       functionality: 'audio/wav input',
-      provider: 'Anthropic',
+      provider: 'anthropic',
       model,
       retryable: false,
     });
     expect(error.toolName).toBeUndefined();
     expect(error.message).toBe(
-      'Unsupported functionality: audio/wav input is not supported by anthropic/claude-sonnet-4-6 on Anthropic',
+      'Unsupported functionality: audio/wav input is not supported by anthropic/claude-sonnet-4-6 on anthropic',
     );
     expect(error.cause).toBe(cause);
   });
@@ -149,7 +151,7 @@ describe('native file parts', () => {
       code: 'unsupported_functionality',
       message: 'm',
       functionality: 'file parts in system messages',
-      provider: 'Anthropic',
+      provider: 'anthropic',
       model: null,
     }));
     const error = await LM.anthropic({ apiKey: 'k' })
@@ -162,5 +164,75 @@ describe('native file parts', () => {
     generate.mockRejectedValueOnce(plain);
     await expect(LM.anthropic({ apiKey: 'k' }).generate({ model, messages: [userMessage('x')] }))
       .rejects.toBe(plain);
+  });
+});
+
+describe('native text-only part lists', () => {
+  const parts: ContentPart[] = [{ type: 'text', text: 'Hi' }, { type: 'text', text: 'there' }];
+
+  beforeEach(() => {
+    generate.mockReset();
+    generate.mockResolvedValue(reply);
+  });
+
+  it('cross as plain text in tool results and assistant tool calls', async () => {
+    await LM.anthropic({ apiKey: 'k' }).generate({
+      model,
+      messages: [
+        userMessage(parts),
+        { role: 'assistant', content: parts, toolCalls: [{ id: 'c1', name: 'lookup', arguments: '{}' }] },
+        { role: 'user', content: parts, toolCallId: 'c1', name: 'lookup' },
+      ],
+    });
+    const messages = generate.mock.calls[0][0].messages;
+    for (const message of messages) {
+      expect(message.content).toBe('Hi\nthere');
+      expect(message.parts).toBeUndefined();
+    }
+    expect(messages[1].toolCalls[0].id).toBe('c1');
+    expect(messages[2].toolCallId).toBe('c1');
+  });
+
+  it('cross as plain text to Bedrock', async () => {
+    await LM.bedrock({ region: 'us-east-1' }).generate({
+      model: 'bedrock/anthropic.claude-sonnet-4-6',
+      messages: [userMessage(parts)],
+    });
+    expect(generate.mock.calls[0][0].messages[0]).toEqual({ role: 'user', content: 'Hi\nthere' });
+  });
+
+  it('leave content that is neither a string nor a list as it was', async () => {
+    await LM.anthropic({ apiKey: 'k' }).generate({
+      model,
+      messages: [{ role: 'assistant', content: null as unknown as string }],
+    });
+    expect(generate.mock.calls[0][0].messages[0]).toEqual({ role: 'assistant', content: null });
+  });
+});
+
+describe('native file data read before the binding', () => {
+  beforeEach(() => {
+    generate.mockReset();
+    generate.mockResolvedValue(reply);
+  });
+
+  it('refuses undecodable data with the data on the error', async () => {
+    const error = await LM.anthropic({ apiKey: 'k' }).generate({
+      model,
+      messages: [userMessage([{ type: 'file', data: 'not base64!!', mediaType: 'image/png' }])],
+    }).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidDataContentError);
+    expect(error.content).toBe('not base64!!');
+    expect(error.retryable).toBe(false);
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it('refuses a media type that is not a string', async () => {
+    const error = await LM.anthropic({ apiKey: 'k' }).generate({
+      model,
+      messages: [userMessage([{ type: 'file', data: png, mediaType: 42 as unknown as string }])],
+    }).catch(e => e);
+    expect(error).toBeInstanceOf(InvalidDataContentError);
+    expect(generate).not.toHaveBeenCalled();
   });
 });
