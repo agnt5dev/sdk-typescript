@@ -88,7 +88,12 @@ async function dispatch(
 ) {
   const worker = new Worker('orders', { serviceVersion: '0.1.0' });
   currentWorker = worker;
-  if (componentType === 'agent') worker.registerAgents([...AgentRegistry.all().values()]);
+  if (componentType === 'agent') {
+    worker.registerAgents([...AgentRegistry.all().values()]);
+    // Keep the agent's session history off the network; a failed read fails the run.
+    (worker as any)._loadSessionHistory = async () => [];
+    (worker as any)._saveSessionHistory = async () => {};
+  }
   const response = await (worker as any).processMessage({
     invocationId: RUN_ID,
     componentName: name,

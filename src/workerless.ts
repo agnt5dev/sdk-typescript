@@ -1,5 +1,6 @@
 import { assertWorkflowStreamsClosed } from './step-scope.js';
 import { isSuspensionRequested, isWaitingForUserInput } from './errors.js';
+import { decodeCheckpointValue, encodeCheckpointValue } from './activation-output.js';
 import { AgentRegistry, Message } from './agent.js';
 import type { Agent, Message as AgentMessage } from './agent.js';
 import { FunctionRegistry } from './function-registry.js';
@@ -1330,7 +1331,7 @@ function timingSafeEqual(a: string, b: string): boolean {
 function checkpointStorageFromPayload(checkpoint: WorkerlessCheckpoint | undefined): Record<string, unknown> {
   const storage: Record<string, unknown> = {};
   for (const [stepName, value] of Object.entries(checkpoint?.steps || {})) {
-    storage[`step:${stepName}`] = value;
+    storage[`step:${stepName}`] = decodeCheckpointValue(value);
   }
   for (const [sessionID, value] of Object.entries(checkpoint?.agent_sessions || {})) {
     storage[agentSessionCheckpointKey(sessionID)] = value;
@@ -1343,7 +1344,8 @@ function checkpointPayloadFromStorage(storage: Record<string, unknown>): Workerl
   const agentSessions: Record<string, WorkerlessAgentSessionCheckpoint> = {};
   for (const [key, value] of Object.entries(storage)) {
     if (key.startsWith('step:')) {
-      steps[key.slice('step:'.length)] = value;
+      // Encoded so a step that returned nothing keeps its entry in the JSON.
+      steps[key.slice('step:'.length)] = encodeCheckpointValue(value);
     } else if (key.startsWith('agent_session:')) {
       const sessionID = key.slice('agent_session:'.length);
       const checkpoint = plainObject(value);

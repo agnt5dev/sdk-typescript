@@ -33,8 +33,10 @@ import {
   ActivationErrorCode,
   ConfigurationError,
   DurableSleepSuspensionError,
+  StateLoadError,
   SuspensionRequestedError,
   WaitingForUserInputError,
+  getErrorMessage,
 } from './errors.js';
 import type { HITLInputType, HITLOption } from './errors.js';
 import { EventEmitter } from './event-emitter.js';
@@ -85,6 +87,7 @@ import {
 import { normalizeStepInput } from './step-input.js';
 import type { ActivationExecution } from './activation.js';
 import { installProcessErrorGuards } from './process-errors.js';
+import { decodeCheckpointOutput, decodeCheckpointRecord, encodeCheckpointOutput, encodeCheckpointRecord } from './activation-output.js';
 import { runInWorkflowStep, assertWorkflowWaitBoundary, assertWorkflowStreamsClosed } from './step-scope.js';
 import { errorDetails } from './error-details.js';
 
@@ -225,21 +228,6 @@ function workflowDispatchMetadata(metadata: Record<string, string>): Record<stri
     // continuation data is ignored and cannot create completion authority.
   }
   return merged;
-}
-
-function encodeActivationJson(value: unknown): Uint8Array {
-  const encoded = JSON.stringify(value);
-  if (encoded === undefined) {
-    throw new ActivationError(
-      ActivationErrorCode.InvalidArgument,
-      'activation output is not JSON serializable',
-    );
-  }
-  return new TextEncoder().encode(encoded);
-}
-
-function decodeActivationJson<T>(value: Uint8Array): T {
-  return JSON.parse(new TextDecoder().decode(value)) as T;
 }
 
 function optionNumberToEnv(name: string, value: number | undefined): void {
@@ -439,7 +427,7 @@ class SimpleContext implements Context {
           return;
         }
 
-        const completedSteps = Object.fromEntries(this._stepCache);
+        const completedSteps = encodeCheckpointRecord(Object.fromEntries(this._stepCache));
         const workflowState = Object.fromEntries(this.state);
         // The timer resume carries only this continuation, so it must hold the
         // answers to earlier pauses too, or the run asks them again after the sleep.
@@ -518,7 +506,7 @@ class SimpleContext implements Context {
     const completedStepsStr = metadata.completed_steps;
     if (completedStepsStr) {
       try {
-        const parsed = JSON.parse(completedStepsStr) as Record<string, any>;
+        const parsed = decodeCheckpointRecord(JSON.parse(completedStepsStr) as Record<string, any>);
         for (const [key, value] of Object.entries(parsed)) {
           this._stepCache.set(key, value);
         }
@@ -832,11 +820,9 @@ class SimpleContext implements Context {
     const stepEvents = this.answeredStepEvents();
     if (stepEvents) metadata.step_events = JSON.stringify(stepEvents);
 
-    // Persist ctx.step() results across the pause boundary.
-    const checkpointState: Record<string, any> = {};
-    for (const [key, value] of this._stepCache.entries()) {
-      checkpointState[key] = value;
-    }
+    // Persist ctx.step() results across the pause boundary, encoded so a
+    // step that returned nothing keeps its entry in the JSON.
+    const checkpointState = encodeCheckpointRecord(Object.fromEntries(this._stepCache));
     if (Object.keys(checkpointState).length > 0) {
       metadata.completed_steps = JSON.stringify(checkpointState);
     }
@@ -908,7 +894,7 @@ class SimpleContext implements Context {
     if (this._stepCache.has(key)) return this._stepCache.get(key) as T;
     // A signal may never come; let other steps finish before releasing their lease.
     await this._activationClient?.holdWhileInFlight(this.runId, 0, undefined, this._signal);
-    const checkpointState = Object.fromEntries(this._stepCache);
+    const checkpointState = encodeCheckpointRecord(Object.fromEntries(this._stepCache));
     // Earlier answers ride along so the signal's resume doesn't ask them again.
     const stepEvents = this.answeredStepEvents();
     const metadata: Record<string, string> = {
@@ -994,8 +980,8 @@ class SimpleContext implements Context {
         return runWithActivation(admitted, () =>
           this.runWithCorrelation(admitted.activationId, () => this.runStepSpan(stepName, body)));
       }, {
-        encodeOutput: encodeActivationJson,
-        decodeOutput: value => decodeActivationJson<T>(value),
+        encodeOutput: encodeCheckpointOutput,
+        decodeOutput: value => decodeCheckpointOutput<T>(value),
         latencyMs: () => Date.now() - startMs,
         onAdmitted: admitted => { decision = admitted; },
       });
@@ -1949,20 +1935,40 @@ export class Worker {
     if (metadata?.tenant_id) headers['X-Tenant-ID'] = metadata.tenant_id;
     if (metadata?.deployment_id) headers['X-Deployment-ID'] = metadata.deployment_id;
 
+    // Only "not found" means an empty history. Any other failure raises: the
+    // turn is saved over the whole stored history, so an empty one read from
+    // an error would erase the conversation.
+    const failed = (reason: string, cause?: unknown) => new StateLoadError(
+      `Failed to load session history for AgentSession:${entityKey}: ${reason}`,
+      { entityType: 'AgentSession', entityKey, scope: 'session', scopeId: sessionId, cause },
+    );
+    let resp: Response;
     try {
-      const resp = await fetch(`${gatewayUrl}/v1/entity/AgentSession/${entityKey}/get`, {
+      resp = await fetch(`${gatewayUrl}/v1/entity/AgentSession/${entityKey}/get`, {
         method: 'POST',
         headers,
         body: JSON.stringify({ scope: 'session', scope_id: sessionId }),
       });
-      if (resp.status === 404) return [];
-      if (!resp.ok) return [];
-      const data = (await resp.json()) as any;
-      const messages = data?.state?.messages || [];
-      return messages.map((m: any) => ({ role: m.role || 'user', content: m.content || '' }));
-    } catch {
-      return [];
+    } catch (error) {
+      throw failed(getErrorMessage(error), error);
     }
+    if (resp.status === 404) return [];
+    if (!resp.ok) throw failed(`gateway returned HTTP ${resp.status}`);
+    let data: any;
+    try {
+      data = await resp.json();
+    } catch (error) {
+      throw failed(`response is not JSON: ${getErrorMessage(error)}`, error);
+    }
+    // The gateway answers 200 with a null state when the stored bytes aren't
+    // JSON. That is a session it couldn't read, not an empty one.
+    const state = data?.state;
+    if (!state || typeof state !== 'object' || Array.isArray(state)) {
+      throw failed('stored state is missing or unreadable');
+    }
+    const messages = state.messages ?? [];
+    if (!Array.isArray(messages)) throw failed('stored messages are not a list');
+    return messages.map((m: any) => ({ role: m?.role || 'user', content: m?.content || '' }));
   }
 
   /**

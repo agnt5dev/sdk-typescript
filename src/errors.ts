@@ -111,6 +111,34 @@ export class StateError extends AGNT5Error {
 }
 
 /**
+ * Stored state could not be read.
+ *
+ * Thrown instead of returning an empty value, so the caller never writes an
+ * empty value over state it failed to read. The stored state is unchanged and
+ * the read is safe to retry. Mirrors the Python SDK's `StateLoadError`.
+ */
+export class StateLoadError extends StateError {
+  public readonly retryable = true;
+  public readonly entityType: string;
+  public readonly entityKey: string;
+  public readonly scope: string;
+  public readonly scopeId: string;
+
+  constructor(
+    message: string,
+    options: { entityType?: string; entityKey?: string; scope?: string; scopeId?: string; cause?: unknown } = {},
+  ) {
+    super(message, 'get', options.entityKey);
+    this.name = 'StateLoadError';
+    this.entityType = options.entityType ?? '';
+    this.entityKey = options.entityKey ?? '';
+    this.scope = options.scope ?? '';
+    this.scopeId = options.scopeId ?? '';
+    if (options.cause !== undefined) (this as { cause?: unknown }).cause = options.cause;
+  }
+}
+
+/**
  * Checkpoint errors (failed to create or restore checkpoint)
  */
 export class CheckpointError extends AGNT5Error {

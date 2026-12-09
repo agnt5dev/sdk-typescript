@@ -27,6 +27,7 @@ import {
   stepActivationRequest,
 } from './activation.js';
 import { normalizeStepInput } from './step-input.js';
+import { decodeCheckpointOutput, decodeCheckpointValue, encodeCheckpointOutput, encodeCheckpointValue } from './activation-output.js';
 import type { ActivationDecision, ActivationExecution } from './activation.js';
 import { callerFromMetadata } from './caller.js';
 import type { Caller } from './caller.js';
@@ -48,6 +49,8 @@ interface StorageBackend {
   get(key: string): Promise<any | undefined>;
   set(key: string, value: any): Promise<void>;
   delete(key: string): Promise<boolean>;
+  /** Whether a checkpoint exists, which a stored undefined result also counts as. */
+  hasCheckpoint(key: string): Promise<boolean>;
   getCheckpoint(key: string): Promise<any | undefined>;
   setCheckpoint(key: string, value: any): Promise<void>;
 }
@@ -55,19 +58,24 @@ interface StorageBackend {
 /**
  * SQLite storage backend for durable state
  */
-class SQLiteStorage implements StorageBackend {
+export class SQLiteStorage implements StorageBackend {
   private db: any;
 
-  constructor(dbPath: string) {
-    // Ensure directory exists
-    const dir = join(dbPath, '..');
-    if (!existsSync(dir)) {
-      mkdirSync(dir, { recursive: true });
-    }
+  /** @internal `database` stands in for better-sqlite3 in tests. */
+  constructor(dbPath: string, database?: any) {
+    if (database) {
+      this.db = database;
+    } else {
+      // Ensure directory exists
+      const dir = join(dbPath, '..');
+      if (!existsSync(dir)) {
+        mkdirSync(dir, { recursive: true });
+      }
 
-    // Initialize SQLite database
-    const Database = loadBetterSqlite3();
-    this.db = new Database(dbPath);
+      // Initialize SQLite database
+      const Database = loadBetterSqlite3();
+      this.db = new Database(dbPath);
+    }
 
     // Create tables
     this.db.exec(`
@@ -107,14 +115,19 @@ class SQLiteStorage implements StorageBackend {
     return result.changes > 0;
   }
 
+  async hasCheckpoint(key: string): Promise<boolean> {
+    return this.db.prepare('SELECT 1 FROM checkpoints WHERE key = ?').get(key) !== undefined;
+  }
+
   async getCheckpoint(key: string): Promise<any | undefined> {
     const row = this.db.prepare('SELECT value FROM checkpoints WHERE key = ?').get(key) as { value: string } | undefined;
     if (!row) return undefined;
-    return JSON.parse(row.value);
+    return decodeCheckpointValue(JSON.parse(row.value));
   }
 
   async setCheckpoint(key: string, value: any): Promise<void> {
-    const json = JSON.stringify(value);
+    // JSON has no undefined; the encoding keeps a step that returned nothing.
+    const json = JSON.stringify(encodeCheckpointValue(value));
     this.db.prepare(`
       INSERT INTO checkpoints (key, value, created_at)
       VALUES (?, ?, ?)
@@ -170,6 +183,10 @@ class MemoryStorage implements StorageBackend {
 
   async delete(key: string): Promise<boolean> {
     return this.state.delete(key);
+  }
+
+  async hasCheckpoint(key: string): Promise<boolean> {
+    return this.checkpoints.has(key);
   }
 
   async getCheckpoint(key: string): Promise<any | undefined> {
@@ -318,8 +335,8 @@ export class ContextImpl implements Context {
         }
         return runWithActivation(decision, () => runInWorkflowStep(body));
       }, {
-        encodeOutput: encodeJson,
-        decodeOutput: value => decodeJson<T>(value),
+        encodeOutput: encodeCheckpointOutput,
+        decodeOutput: value => decodeCheckpointOutput<T>(value),
         latencyMs: () => Date.now() - startMs,
         onAdmitted: admitted => { decision = admitted; },
       });
@@ -330,9 +347,8 @@ export class ContextImpl implements Context {
     const checkpointKey = options?.key ? `step:${stepName}:${options.key}` : `step:${stepName}`;
 
     // Check if step already executed (checkpoint exists)
-    const existingCheckpoint = await this.storage.getCheckpoint(checkpointKey);
-    if (existingCheckpoint !== undefined) {
-      return existingCheckpoint;
+    if (await this.storage.hasCheckpoint(checkpointKey)) {
+      return await this.storage.getCheckpoint(checkpointKey);
     }
 
     // Execute step
@@ -505,17 +521,3 @@ export class ContextImpl implements Context {
   }
 }
 
-function encodeJson(value: unknown): Uint8Array {
-  const encoded = JSON.stringify(value);
-  if (encoded === undefined) {
-    throw new ActivationError(
-      ActivationErrorCode.InvalidArgument,
-      'activation output is not JSON serializable',
-    );
-  }
-  return new TextEncoder().encode(encoded);
-}
-
-function decodeJson<T>(value: Uint8Array): T {
-  return JSON.parse(new TextDecoder().decode(value)) as T;
-}
