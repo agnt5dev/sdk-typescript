@@ -16,9 +16,22 @@ import { workflow, WorkflowRegistry } from '../workflow.js';
 // again, and close the activation it ran under.
 
 const decoder = new TextDecoder();
-// The one encoding of "completed with no value", shared with functions and
-// child workflows.
-const NO_VALUE = '{"version":1,"kind":"undefined"}';
+// The step and tool encoding of "completed with no value". It is not the
+// function envelope: earlier releases stored step results unwrapped, so a
+// stored result may itself look like that envelope.
+const NO_VALUE = '{"$agnt5":"undefined"}';
+// Values an earlier release could have recorded for a step or tool as they
+// were, shaped like the function envelope.
+const LEGACY_LOOKALIKES = [
+  { version: 1, kind: 'undefined' },
+  { version: 1, kind: 'value', value: 7 },
+];
+// Values shaped like the step markers themselves.
+const MARKER_LOOKALIKES = [
+  { $agnt5: 'undefined' },
+  { $agnt5: 'value', value: 7 },
+];
+const encoder = new TextEncoder();
 
 /** An activation journal: the first begin executes, later begins replay. */
 class Journal {
@@ -89,6 +102,37 @@ describe('a step or tool that returns undefined', () => {
     expect(sends).toBe(1);
   });
 
+  function workerlessCall(handler: ReturnType<typeof serve>, checkpoint?: unknown, metadata?: Record<string, string>) {
+    return handler.fetch(new Request('http://localhost:8787/agnt5/invoke', {
+      method: 'POST',
+      body: JSON.stringify({
+        protocol_version: 'workerless.v1', run_id: 'run-1', component_type: 'workflow',
+        component_name: 'echo', input: {}, checkpoint, metadata,
+      }),
+    }));
+  }
+
+  it.each(LEGACY_LOOKALIKES)('replays a workerless checkpoint from an earlier release shaped like the function envelope as that object (%j)', async legacy => {
+    workflow('echo', async ctx => ({ echoed: await ctx.step('echo', async () => 'ran again') }));
+    const response = await (await workerlessCall(serve({ allowUnsigned: true }), { steps: { echo: legacy } })).json() as any;
+    expect(response).toMatchObject({ status: 'completed', output: { echoed: legacy } });
+  });
+
+  it.each([...MARKER_LOOKALIKES, ...LEGACY_LOOKALIKES])('carries a value shaped like a marker through a workerless checkpoint (%j)', async lookalike => {
+    let runs = 0;
+    workflow('echo', async ctx => {
+      const echoed = await ctx.step('echo', async () => { runs += 1; return lookalike; });
+      await ctx.waitForUser('Continue?', { inputType: 'text' });
+      return { echoed };
+    });
+    const handler = serve({ allowUnsigned: true });
+    const first = await (await workerlessCall(handler)).json() as any;
+    expect(first.status).toBe('suspended');
+    const resumed = await (await workerlessCall(handler, first.checkpoint, { pause_index: '0', user_response: 'yes' })).json() as any;
+    expect(resumed).toMatchObject({ status: 'completed', output: { echoed: lookalike } });
+    expect(runs).toBe(1);
+  });
+
   it('is checkpointed once by a standalone context and replays as undefined', async () => {
     let sends = 0;
     const first = new ContextImpl('inv-1', 'run-1', 0, 'notify', { storage: 'memory' });
@@ -142,17 +186,24 @@ describe('a step or tool that returns undefined', () => {
     expect(sends).toBe(1);
   });
 
-  it('keeps a value shaped like the no-value marker as that value', async () => {
+  it.each(MARKER_LOOKALIKES)('keeps a value shaped like a step marker as that value (%j)', async lookalike => {
     const journal = new Journal();
-    const lookalike = { version: 1, kind: 'undefined' };
     await expect(durableContext(journal).step('echo', async () => lookalike)).resolves.toEqual(lookalike);
+    expect(JSON.parse(decoder.decode(journal.completes[0].output))).toEqual({ $agnt5: 'value', value: lookalike });
+    await expect(durableContext(journal).step('echo', async () => 'other')).resolves.toEqual(lookalike);
+  });
+
+  it.each(LEGACY_LOOKALIKES)('records a value shaped like the function envelope as it is (%j)', async lookalike => {
+    const journal = new Journal();
+    await expect(durableContext(journal).step('echo', async () => lookalike)).resolves.toEqual(lookalike);
+    expect(decoder.decode(journal.completes[0].output)).toBe(JSON.stringify(lookalike));
     await expect(durableContext(journal).step('echo', async () => 'other')).resolves.toEqual(lookalike);
   });
 
   it.each([
-    { name: 'an undefined extra field', value: { version: 1, kind: 'undefined', extra: undefined } },
-    { name: 'a toJSON method', value: { toJSON: () => ({ version: 1, kind: 'undefined' }) } },
-    { name: 'a toJSON method on a value envelope', value: { toJSON: () => ({ version: 1, kind: 'value', value: 7 }) } },
+    { name: 'an undefined extra field', value: { $agnt5: 'undefined', extra: undefined } },
+    { name: 'a toJSON method', value: { toJSON: () => ({ $agnt5: 'undefined' }) } },
+    { name: 'a toJSON method on a value marker', value: { toJSON: () => ({ $agnt5: 'value', value: 7 }) } },
   ])('keeps a value whose JSON looks like a marker through $name', async ({ value }) => {
     const journal = new Journal();
     const expected = JSON.parse(JSON.stringify(value));
@@ -166,6 +217,37 @@ describe('a step or tool that returns undefined', () => {
     const id = await activationId('project-1', 'run-1', '', 1, 'step:legacy:0');
     journal.committed.set(id, new TextEncoder().encode('{"charged":true}'));
     await expect(ctx.step('legacy', async () => ({ charged: false }))).resolves.toEqual({ charged: true });
+  });
+
+  // Earlier releases recorded step and tool results without an envelope, so
+  // these records hold the user's own object, not a marker.
+  it.each(LEGACY_LOOKALIKES)('replays an earlier release\'s step result shaped like the function envelope as that object (%j)', async legacy => {
+    const journal = new Journal();
+    const id = await activationId('project-1', 'run-1', '', 1, 'step:legacy:0');
+    journal.committed.set(id, encoder.encode(JSON.stringify(legacy)));
+    await expect(durableContext(journal).step('legacy', async () => 'ran again')).resolves.toEqual(legacy);
+    expect(journal.completes).toHaveLength(0);
+  });
+
+  it.each(LEGACY_LOOKALIKES)('replays an earlier release\'s declared step result shaped like the function envelope as that object (%j)', async legacy => {
+    const journal = new Journal();
+    const echo = step('legacy', async () => 'ran again');
+    await expect(durableContext(journal).step(echo)).resolves.toBe('ran again');
+    // Overwrite what was recorded with what an earlier release would have.
+    journal.committed.set(journal.completes[0].activationId, encoder.encode(JSON.stringify(legacy)));
+    await expect(durableContext(journal).step(echo)).resolves.toEqual(legacy);
+  });
+
+  it.each(LEGACY_LOOKALIKES)('replays an earlier release\'s tool result shaped like the function envelope as that object (%j)', async legacy => {
+    const journal = new Journal();
+    let calls = 0;
+    tool('lookup', { description: 'Look something up', recoveryPolicy: 'idempotent_retry' },
+      async () => { calls += 1; return 'ran again'; });
+    const lookup = ToolRegistry.get('lookup')!;
+    await expect(lookup.invoke(durableContext(journal), {}, 'call-1')).resolves.toBe('ran again');
+    journal.committed.set(journal.completes[0].activationId, encoder.encode(JSON.stringify(legacy)));
+    await expect(lookup.invoke(durableContext(journal), {}, 'call-1')).resolves.toEqual(legacy);
+    expect(calls).toBe(1);
   });
 
   it('fails the activation cleanly when a step result cannot be encoded', async () => {
@@ -221,7 +303,7 @@ function sqliteAvailable(): boolean {
 }
 
 describe('a step that returns undefined with SQLite storage', () => {
-  const lookalike = { version: 1, kind: 'undefined' };
+  const lookalike = { $agnt5: 'undefined' };
 
   async function runTwice(storage: () => object) {
     let sends = 0;
@@ -244,6 +326,15 @@ describe('a step that returns undefined with SQLite storage', () => {
     expect(results).toEqual([undefined, lookalike, { amount: 42 }, undefined, lookalike, { amount: 42 }]);
     expect(db.rows.get('step:send')).toBe(NO_VALUE);
     expect(JSON.parse(db.rows.get('step:total')!)).toEqual({ amount: 42 });
+  });
+
+  it.each(LEGACY_LOOKALIKES)('reads a row written by an earlier release shaped like the function envelope as that object (%j)', async legacy => {
+    const db = textTable();
+    db.rows.set('step:echo', JSON.stringify(legacy));
+    const ctx = new ContextImpl('inv-1', 'run-1', 0, 'notify', { storage: 'memory' });
+    (ctx as any).storage = new SQLiteStorage('', db);
+    await expect(ctx.step('echo', async () => 'ran again')).resolves.toEqual(legacy);
+    expect(db.rows.get('step:echo')).toBe(JSON.stringify(legacy));
   });
 
   it.skipIf(!sqliteAvailable())('round-trips through a real SQLite database', async () => {
@@ -335,5 +426,35 @@ describe('a managed-worker step that returns undefined', () => {
     expect(resumed.eventType).toBe('run.completed');
     expect(JSON.parse(resumed.outputJson)).toEqual({ sentIsUndefined: true });
     expect(sends).toBe(1);
+  });
+
+  function echoAcrossSignal(result: () => unknown) {
+    workflow('notify', async ctx => {
+      const echoed = await ctx.step('echo', async () => result());
+      await ctx.waitForSignal('approved');
+      return { echoed };
+    });
+  }
+  const signalled = { signal_name: 'approved', signal_payload: 'true', waiting_step: 'approved' };
+
+  it.each(LEGACY_LOOKALIKES)('resumes a pause from an earlier release whose step result is shaped like the function envelope as that object (%j)', async legacy => {
+    echoAcrossSignal(() => 'ran again');
+    const resumed = await dispatch(workerWith({}), {
+      dispatch_mode: 'pull', completed_steps: JSON.stringify({ 'step:echo:0': legacy }), ...signalled,
+    });
+    expect(resumed.eventType).toBe('run.completed');
+    expect(JSON.parse(resumed.outputJson)).toEqual({ echoed: legacy });
+  });
+
+  it.each([...MARKER_LOOKALIKES, ...LEGACY_LOOKALIKES])('carries a value shaped like a marker across a pause (%j)', async lookalike => {
+    let runs = 0;
+    echoAcrossSignal(() => { runs += 1; return lookalike; });
+    const paused = await dispatch(workerWith({}), { dispatch_mode: 'pull' });
+    const resumed = await dispatch(workerWith({}), {
+      dispatch_mode: 'pull', completed_steps: paused.metadata?.completed_steps, ...signalled,
+    });
+    expect(resumed.eventType).toBe('run.completed');
+    expect(JSON.parse(resumed.outputJson)).toEqual({ echoed: lookalike });
+    expect(runs).toBe(1);
   });
 });
