@@ -91,6 +91,10 @@ import { decodeCheckpointOutput, decodeCheckpointRecord, encodeCheckpointOutput,
 import { runInWorkflowStep, assertWorkflowWaitBoundary, assertWorkflowStreamsClosed } from './step-scope.js';
 import { errorDetails } from './error-details.js';
 
+// Dispatch metadata key set when the session negotiated this capability: the
+// runtime serves earlier step results to resume, so a pause need not carry them.
+const RESUME_STATE_BY_REFERENCE_V1 = 'resume_state_by_reference_v1';
+
 const DURABLE_EVENT_METADATA_KEYS = [
   'traceparent',
   'tracestate',
@@ -272,6 +276,11 @@ class SimpleContext implements Context {
   private _activationClient?: ActivationClient;
   private _stepCounter = 0;
   private _stepCache = new Map<string, any>();
+  // Cache keys whose results the runtime itself recorded: a step or timer
+  // activation that completed or replayed. On a session that negotiated
+  // resume_state_by_reference_v1 a pause leaves these out, because resume
+  // replays them through BeginActivation instead of reading the pause.
+  private _runtimeRecorded = new Set<string>();
   private _activationSequences = new Map<string, number>();
   private _persistWorkflowState = false;
   private _stateDirty = false;
@@ -402,6 +411,9 @@ class SimpleContext implements Context {
             this.metadata.activation_id || '',
           );
         }
+        // A timer resumed by its own fire is never completed in the runtime:
+        // its activation stays suspended, and a later begin answers WAIT, not
+        // REPLAY. So its entry keeps riding later pauses.
         this._stepCache.set(timerKey, null);
         return;
       }
@@ -412,7 +424,7 @@ class SimpleContext implements Context {
         const decision = await client.begin(request);
         // A timer that completed in process before a restart replays as finished.
         if (decision.kind === 'REPLAY') {
-          this._stepCache.set(timerKey, null);
+          this.recordRuntimeResult(timerKey, null);
           return;
         }
         if (decision.kind !== 'EXECUTE') throw activationDecisionError(decision);
@@ -423,11 +435,11 @@ class SimpleContext implements Context {
         const remainingMs = await client.holdWhileInFlight(this.runId, 1, durationMs, this._signal);
         if (remainingMs === 0) {
           await client.complete(request, decision, new TextEncoder().encode('null'), { latencyMs: durationMs });
-          this._stepCache.set(timerKey, null);
+          this.recordRuntimeResult(timerKey, null);
           return;
         }
 
-        const completedSteps = encodeCheckpointRecord(Object.fromEntries(this._stepCache));
+        const completedSteps = this.resumeCheckpointState();
         const workflowState = Object.fromEntries(this.state);
         // The timer resume carries only this continuation, so it must hold the
         // answers to earlier pauses too, or the run asks them again after the sleep.
@@ -460,6 +472,26 @@ class SimpleContext implements Context {
     return Object.fromEntries(
       [...this._userResponses.entries()].map(([index, response]) => [String(index), response]),
     );
+  }
+
+  /** Cache a result the runtime recorded, so a by-reference pause can leave it out. */
+  private recordRuntimeResult(key: string, value: unknown): void {
+    this._stepCache.set(key, value);
+    this._runtimeRecorded.add(key);
+  }
+
+  /**
+   * The step results a pause or sleep continuation carries to resume, encoded
+   * so a step that returned nothing keeps its entry. On a session that
+   * negotiated resume_state_by_reference_v1 it leaves out what the runtime
+   * recorded. Signal payloads still ride, since the runtime keeps no copy
+   * of them yet.
+   */
+  private resumeCheckpointState(): Record<string, unknown> {
+    const byReference = this.metadata[RESUME_STATE_BY_REFERENCE_V1] === 'true';
+    const entries = [...this._stepCache.entries()]
+      .filter(([key]) => !(byReference && this._runtimeRecorded.has(key)));
+    return encodeCheckpointRecord(Object.fromEntries(entries));
   }
 
   /**
@@ -820,9 +852,8 @@ class SimpleContext implements Context {
     const stepEvents = this.answeredStepEvents();
     if (stepEvents) metadata.step_events = JSON.stringify(stepEvents);
 
-    // Persist ctx.step() results across the pause boundary, encoded so a
-    // step that returned nothing keeps its entry in the JSON.
-    const checkpointState = encodeCheckpointRecord(Object.fromEntries(this._stepCache));
+    // Persist ctx.step() results across the pause boundary.
+    const checkpointState = this.resumeCheckpointState();
     if (Object.keys(checkpointState).length > 0) {
       metadata.completed_steps = JSON.stringify(checkpointState);
     }
@@ -894,7 +925,7 @@ class SimpleContext implements Context {
     if (this._stepCache.has(key)) return this._stepCache.get(key) as T;
     // A signal may never come; let other steps finish before releasing their lease.
     await this._activationClient?.holdWhileInFlight(this.runId, 0, undefined, this._signal);
-    const checkpointState = encodeCheckpointRecord(Object.fromEntries(this._stepCache));
+    const checkpointState = this.resumeCheckpointState();
     // Earlier answers ride along so the signal's resume doesn't ask them again.
     const stepEvents = this.answeredStepEvents();
     const metadata: Record<string, string> = {
@@ -947,7 +978,7 @@ class SimpleContext implements Context {
     if (typeof stepName !== 'string') {
       const ordinal = nextActivationOrdinal('step') ?? this._stepCounter++;
       const { result, stableKey } = await runDeclaredStep(this, stepName, fn as StepOptions<I> | undefined, ordinal);
-      this._stepCache.set(stableKey, result);
+      this.recordRuntimeResult(stableKey, result);
       return result;
     }
     const ordinal = nextActivationOrdinal('step') ?? this._stepCounter++;
@@ -985,7 +1016,7 @@ class SimpleContext implements Context {
         latencyMs: () => Date.now() - startMs,
         onAdmitted: admitted => { decision = admitted; },
       });
-      this._stepCache.set(stepKey, result);
+      this.recordRuntimeResult(stepKey, result);
       return result;
     }
 
