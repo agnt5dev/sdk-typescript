@@ -232,6 +232,67 @@ describe('pause leaves out step results the runtime recorded', () => {
     expect(native.completeActivation).toHaveBeenCalledTimes(6);
   });
 
+  it('leaves recorded steps out of a second pause after a resume', async () => {
+    const runs = new Map<string, number>();
+    const counted = (name: string) => async () => {
+      runs.set(name, (runs.get(name) ?? 0) + 1);
+      return `${name}-result`;
+    };
+    workflow('pause-workflow', async ctx => {
+      const first = await ctx.step('first', counted('first'));
+      const plan = await ctx.waitForUser('Approve the plan?');
+      const second = await ctx.step('second', counted('second'));
+      const budget = await ctx.waitForUser('Approve the budget?');
+      return { first, second, plan, budget };
+    });
+    const native = durableNative();
+    const worker = newWorker(native);
+    const base = { ...activationMetadata(), dispatch_mode: 'pull', ...BY_REFERENCE };
+
+    const firstPause = await dispatch(worker, base);
+    expect(completedSteps(firstPause.metadata)).toEqual({});
+
+    const secondPause = await dispatch(worker, {
+      ...base, ...firstPause.metadata, user_response: 'plan-ok', pause_index: '0',
+    });
+    expect(secondPause.eventType).toBe('workflow.paused');
+    expect(secondPause.metadata.pause_index).toBe('1');
+    expect(completedSteps(secondPause.metadata)).toEqual({});
+    // The earlier answer still rides the pause in this slice.
+    expect(JSON.parse(secondPause.metadata.step_events)).toEqual({ 0: 'plan-ok' });
+
+    const done = await dispatch(worker, {
+      ...base, ...secondPause.metadata, user_response: 'budget-ok', pause_index: '1',
+    });
+    expect(JSON.parse(done.outputJson)).toEqual({
+      first: 'first-result', second: 'second-result', plan: 'plan-ok', budget: 'budget-ok',
+    });
+    expect(Object.fromEntries(runs)).toEqual({ first: 1, second: 1 });
+  });
+
+  it('resumes without the capability after a by-reference pause', async () => {
+    let runs = 0;
+    workflow('pause-workflow', async ctx => {
+      const fetched = await ctx.step('fetch', async () => { runs++; return 'fetched'; });
+      const answer = await ctx.waitForUser('Continue?');
+      return { fetched, answer };
+    });
+    const native = durableNative();
+    const worker = newWorker(native);
+
+    const paused = await dispatch(worker, { ...activationMetadata(), dispatch_mode: 'pull', ...BY_REFERENCE });
+    expect(completedSteps(paused.metadata)).toEqual({});
+
+    // The runtime stopped offering the capability between the pause and the resume.
+    const resumed = await dispatch(worker, {
+      ...activationMetadata(), dispatch_mode: 'pull',
+      ...paused.metadata, user_response: 'yes', pause_index: '0',
+    });
+    expect(resumed.eventType).toBe('run.completed');
+    expect(JSON.parse(resumed.outputJson)).toEqual({ fetched: 'fetched', answer: 'yes' });
+    expect(runs).toBe(1);
+  });
+
   it('keeps signal payloads in the pause, which the runtime has not recorded', async () => {
     workflow('pause-workflow', async ctx => {
       await ctx.step('fetch', async () => 'fetched');
