@@ -28,9 +28,9 @@ dependencies = [
 
 [[package]]
 name = "agnt5-sdk-core"
-version = "0.5.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2d119855e3f73b947cb4ddc27893c93cfa017b98c041b89aea2875802008238"
+checksum = "59f9a01f53e61ab11591c326f8a51f7d3401271aee1becaec53220a74ea6f7aa"
 dependencies = [
  "agnt5-eval-scorers",
  "anyhow",
@@ -3667,11 +3667,13 @@ dependencies = [
  "pin-project",
  "prost 0.13.5",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-stream",
  "tower",
  "tower-layer",
  "tower-service",
  "tracing",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
