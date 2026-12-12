@@ -116,6 +116,44 @@ const DURABLE_EVENT_METADATA_KEYS = [
   'lease_authority',
 ] as const;
 
+/** How a run's attempt ended when it no longer owned the run. */
+interface LostAuthority {
+  event: 'run.cancelled' | 'run.superseded';
+  reason: 'activation_cancelled' | 'stale_authority';
+}
+
+/**
+ * Whether `error` is the runtime taking this attempt's run away.
+ *
+ * `run.cancelled` when it said the activation was cancelled. `run.superseded`
+ * when it refused the attempt's authority (`STALE_AUTHORITY`): the run was
+ * cancelled or another attempt took over its lease, and the refusal doesn't
+ * say which, so it is not called a cancel. Causes and `AggregateError`s are
+ * searched, because a step, `Promise.any` or the handler itself can wrap the
+ * refusal in its own error.
+ */
+function lostAuthority(error: unknown): LostAuthority | undefined {
+  let found: LostAuthority | undefined;
+  const seen = new Set<object>();
+  const pending: unknown[] = [error];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (current === null || typeof current !== 'object' || seen.has(current)) continue;
+    seen.add(current);
+    if (current instanceof ActivationError) {
+      if (current.code === ActivationErrorCode.Cancelled) {
+        return { event: 'run.cancelled', reason: 'activation_cancelled' };
+      }
+      if (current.code === ActivationErrorCode.StaleAuthority) {
+        found = { event: 'run.superseded', reason: 'stale_authority' };
+      }
+    }
+    if (current instanceof AggregateError) pending.push(...current.errors);
+    pending.push((current as { cause?: unknown }).cause);
+  }
+  return found;
+}
+
 function durableEventMetadata(metadata: Record<string, string>): Record<string, string> {
   const selected: Record<string, string> = {};
   for (const key of DURABLE_EVENT_METADATA_KEYS) {
@@ -1804,12 +1842,21 @@ export class Worker {
           try { await checkExecutionOutcome(); }
           catch (outcomeError) { error = outcomeError; }
           runError = error;
+          const durationMs = Number(
+            (BigInt(Date.now()) * 1_000_000n - dispatchedAtNs) / 1_000_000n,
+          );
+          const logger = runLogger ?? new ContextLogger(this.serviceName, { runId });
+          const runLine = (event: string) =>
+            `${event} | ${message.componentType} ${message.componentName} | ` +
+            `run_id=${runId} duration_ms=${durationMs}`;
           // Cancellation already has a gateway terminal, even if the handler
-          // was about to return a pause instead of observing the signal.
+          // was about to return a pause instead of observing the signal. The
+          // signal is aborted again in the finally below, and abort() on an
+          // aborted signal does nothing, so a repeated cancel is a no-op.
           if (abortController.signal.aborted && detachedError === undefined) {
             runError = undefined;
             runSpan.setAttribute('agnt5.cancelled', 'true');
-            console.log(`🛑 Invocation cancelled: ${message.componentName} (run ${runCid})`);
+            logger.info(`${runLine('run.cancelled')} reason=cancel_signal`);
             return JSON.stringify({
               invocationId: message.invocationId,
               outputJson: JSON.stringify({ _cancelled: true }),
@@ -1884,20 +1931,37 @@ export class Worker {
             });
           }
 
-          // Mirrors the run.completed line above. Must go through the run
-          // logger rather than console.error, which is not bridged to OTLP,
-          // and must sit outside the isPullDispatch guard so pull-mode
-          // dispatches log their failures too (AGNT5-1073). Falls back to a
-          // run-scoped logger when the throw beat context creation (e.g. a
-          // malformed inputJson), so those failures are attributable as well.
-          const durationMs = Number(
-            (BigInt(Date.now()) * 1_000_000n - dispatchedAtNs) / 1_000_000n,
-          );
-          (runLogger ?? new ContextLogger(this.serviceName, { runId })).error(
-            `run.failed | ${message.componentType} ${message.componentName} | ` +
-              `run_id=${runId} duration_ms=${durationMs} ` +
-              `error=${(error as Error).message}`,
-          );
+          // The runtime took the run away from this attempt: its outcome is
+          // settled elsewhere, so this is not a failure. A pull attempt answers
+          // run.cancelled, which sdk-core takes as "release the run" and sends
+          // no CompleteJob for; the lease fence would only refuse a failure,
+          // and sdk-core retries a refused CompleteJob. A push attempt reports
+          // as before, and the runtime fences it.
+          const lost = lostAuthority(error);
+          if (lost) {
+            const line =
+              `${runLine(lost.event)} reason=${lost.reason} ` +
+              `error=${errorDetails(error).errorMessage}`;
+            if (lost.event === 'run.superseded') logger.warn(line);
+            else logger.info(line);
+            if (isPullDispatch) {
+              runError = undefined;
+              runSpan.setAttribute('agnt5.attempt_ended', lost.reason);
+              return JSON.stringify({
+                invocationId: message.invocationId,
+                outputJson: JSON.stringify({ _cancelled: true }),
+                eventType: 'run.cancelled',
+              });
+            }
+          } else {
+            // Mirrors the run.completed line above. Must go through the run
+            // logger rather than console.error, which is not bridged to OTLP,
+            // and must sit outside the isPullDispatch guard so pull-mode
+            // dispatches log their failures too. Falls back to a
+            // run-scoped logger when the throw beat context creation (e.g. a
+            // malformed inputJson), so those failures are attributable as well.
+            logger.error(`${runLine('run.failed')} error=${(error as Error).message}`);
+          }
 
           if (!isPullDispatch) {
             try {
@@ -1913,7 +1977,7 @@ export class Worker {
             }
           }
 
-          console.error(`❌ Execution failed:`, error);
+          if (!lost) console.error(`❌ Execution failed:`, error);
           return JSON.stringify({
             invocationId: message.invocationId,
             error: errorDetails(error).errorMessage,
