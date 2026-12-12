@@ -1048,6 +1048,8 @@ impl Worker {
             external_outcome_certainty: ActivationExternalOutcomeCertainty::Unknown as i32,
             evidence: native_activation_evidence(request.evidence),
             latency_ms: request.latency_ms,
+            // This bridge reports no provider usage with a failure yet.
+            usage: None,
         };
         let mut adapter = self.connected_activation_adapter().await?;
         let receipt = adapter
@@ -1090,6 +1092,12 @@ impl Worker {
         if let Some(c) = options.max_concurrency {
             config.max_concurrency = Some(c);
         }
+
+        // The worker leaves runtime-recorded step results out of a pause and
+        // replays them from the runtime on resume, so it may claim
+        // resume_state_by_reference_v1. The runtime offers it only behind its
+        // own flag, and without the offer a pause carries every result.
+        config.resume_state_by_reference_v1 = true;
 
         // Build service metadata for checkpoint emission. `tenant_id` (the
         // metadata key) is reserved for the customer sub-tenant carried per
