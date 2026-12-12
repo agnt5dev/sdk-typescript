@@ -7,6 +7,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- A pull worker can run more than `AGNT5_MAX_CONCURRENCY` at once while its event loop keeps up, up to `AGNT5_CONCURRENCY_CEILING` (at most 100), which the platform sets on workers whose limit it chose. Agent runs mostly wait on model and tool calls, so a worker serving them has room for many more than its base. The worker measures how late its event loop runs, four times a second, and the core adds slots only while that stays under `AGNT5_RUNTIME_LAG_LIMIT_MS` (default 50). When the loop falls behind, the extra slots retire as they come free, never below the base. A `maxConcurrency` passed to `Worker`, or `AGNT5_MAX_SLOTS`, stays a hard limit, and without `AGNT5_CONCURRENCY_CEILING` nothing changes.
+
 ## [0.13.2] - 2026-12-12
 
 ### Changed

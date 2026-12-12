@@ -90,6 +90,7 @@ import { installProcessErrorGuards } from './process-errors.js';
 import { decodeCheckpointOutput, decodeCheckpointRecord, encodeCheckpointOutput, encodeCheckpointRecord } from './activation-output.js';
 import { runInWorkflowStep, assertWorkflowWaitBoundary, assertWorkflowStreamsClosed } from './step-scope.js';
 import { errorDetails } from './error-details.js';
+import { startEventLoopLagProbe } from './event-loop-lag.js';
 
 // Dispatch metadata key set when the session negotiated this capability: the
 // runtime serves earlier step results to resume, so a pause need not carry them.
@@ -2306,8 +2307,18 @@ export class Worker {
     console.log('✓ Message handler configured');
     console.log('🔗 Connecting to platform...\n');
 
+    // sdk-core grows the worker's slots past its base only while the event
+    // loop keeps up, so tell it how late the loop runs.
+    const stopLagProbe = startEventLoopLagProbe((lagMs) =>
+      this.nativeWorker.reportRuntimeLag?.(lagMs),
+    );
+
     // Run the worker (this will block until shutdown)
-      await this.nativeWorker.run();
+      try {
+        await this.nativeWorker.run();
+      } finally {
+        stopLagProbe();
+      }
     } finally {
       this.disposeProcessGuards?.();
     }
