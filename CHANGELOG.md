@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-12
+
 ### Fixed
 
 - A workflow can pause after its earlier steps returned more than about 175 KB, on a runtime that offers resume state by reference (`resume_state_by_reference_v1`). `waitForUser`, `waitForSignal` and a durable sleep no longer send step results the runtime already recorded; on resume those steps replay from the runtime without running again. A pause used to carry every earlier step result, so a large enough run failed at the pause with `journal record exceeds the 1048576 byte beta limit`, after its work was done. Earlier answers, signal payloads and workflow state still ride the pause. On a runtime without the capability, a pause is the same as before.
@@ -18,6 +20,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - Export `StateLoadError`, a `StateError` thrown when stored state can't be read. It carries `entityType`, `entityKey`, `scope` and `scopeId`. Its `retryable` property is `true` as a hint to your code: nothing was written, so trying the read again is safe. Neither the SDK nor the platform retries it for you. The Python SDK raises an error of the same name.
+
+### Changed
+
+- Build the native module on `agnt5-sdk-core` 0.6.1, up from 0.5.0. The worker now advertises `resume_state_by_reference_v1`, so the pause change above takes effect on a runtime that offers it.
+
+### Security
+
+These come with `agnt5-sdk-core` 0.6.1 and apply to what runs through the native module.
+
+- Native Gemini model calls send the Google Gemini API key in the `x-goog-api-key` header instead of the request URL. Connection and timeout errors used to print the URL, key included, into error messages, run events, spans and logs. Transport errors from every native model provider also redact credential query parameters such as `key=`. The TypeScript edge providers are unchanged.
+- Workers export telemetry only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Workers without it used to send logs, traces and metrics in plaintext to `grpc.agnt5.com:3418`; now they keep them in the process and log one warning at startup saying export is off. The per-signal `OTEL_EXPORTER_OTLP_*_ENDPOINT` variables don't turn export on. `OTEL_SDK_DISABLED=true` turns export off. An `https://` endpoint now uses TLS. Workers that AGNT5 runs and `agnt5 dev` set the endpoint and are unchanged.
+- **Breaking:** MCP stdio servers no longer inherit the worker's environment. They get only `HOME`, `LOGNAME`, `PATH`, `SHELL`, `TERM` and `USER` (the Windows equivalents on Windows) plus the variables in their config's `env`. Proxy and certificate settings (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`), `TMPDIR`, `LANG`, `LC_*` and keys a server picked up implicitly, such as `GITHUB_TOKEN`, no longer reach it. Pass what a server needs in `env`, or pass the whole environment on purpose with `env: { ...process.env, ... }`. A server that exits before answering has its last stderr lines logged at warn.
+- MCP stdio servers are killed when their transport is dropped, and their stderr is read continuously, so a server that logs heavily no longer stops answering once the pipe fills.
 
 ## [0.13.0] - 2026-12-05
 
