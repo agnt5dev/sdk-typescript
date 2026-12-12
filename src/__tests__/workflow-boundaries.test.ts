@@ -229,7 +229,8 @@ describe('workflow execution boundaries', () => {
       return 'recovered';
     }));
     const native = nativeWorker();
-    expect((await dispatch(native, { durable_activation_v1: 'true' })).eventType).toBe('run.failed');
+    // The lost attempt ends without a failure, so sdk-core sends no CompleteJob.
+    expect((await dispatch(native, { durable_activation_v1: 'true' })).eventType).toBe('run.cancelled');
     expect((await dispatch(native, { durable_activation_v1: 'true' })).eventType).toBe('run.completed');
     expect(observed).toEqual([output, output]);
     expect(handler).toHaveBeenCalledOnce();
