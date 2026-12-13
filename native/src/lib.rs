@@ -8,7 +8,7 @@ use agnt5_sdk_core::pb::{
     TriggerSpec, WorkerSuspension,
 };
 use agnt5_sdk_core::worker::{Worker as CoreWorker, WorkerConfig};
-use agnt5_sdk_core::{JournalEventMessage, JournalEventQueue};
+use agnt5_sdk_core::{JournalEventMessage, JournalEventQueue, RuntimeLagReporter};
 
 #[cfg(feature = "durable-activation-v1")]
 use agnt5_sdk_core::client::EngineClient;
@@ -641,6 +641,9 @@ pub struct Worker {
     response_map: Arc<StdMutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
     /// Journal event queue (Arc-backed, shared with core worker's flush task)
     journal_queue: JournalEventQueue,
+    /// Takes the event loop's lag to sdk-core, which grows the worker's slots
+    /// past its base only while the loop keeps up.
+    lag_reporter: RuntimeLagReporter,
     /// Cloned CoreWorker for emit_checkpoint. CoreWorker is Clone and all internal state
     /// is Arc-backed, so this clone shares the same EE client, journal queue, etc.
     /// Needed because run() holds core_worker's TokioMutex for its entire lifetime,
@@ -1087,8 +1090,8 @@ impl Worker {
             config.coordinator_endpoint = endpoint;
         }
 
-        // An explicit value from JS wins over the AGNT5_MAX_CONCURRENCY env
-        // seed applied in WorkerConfig::new.
+        // A value from JS is a hard cap. Left unset, the core reads
+        // AGNT5_MAX_CONCURRENCY as the base it may grow past.
         if let Some(c) = options.max_concurrency {
             config.max_concurrency = Some(c);
         }
@@ -1125,6 +1128,7 @@ impl Worker {
         // Clone the journal queue (Arc-backed) for direct access from NAPI methods.
         // The core worker's run() will spawn a flush task that drains this same queue.
         let journal_queue = core_worker.journal_queue();
+        let lag_reporter = core_worker.runtime_lag_reporter();
 
         // Clone the core worker for emit_checkpoint (Arc-backed, shares all internal state)
         let emit_worker = core_worker.clone();
@@ -1138,10 +1142,19 @@ impl Worker {
             cancel_handler: Arc::new(StdMutex::new(None)),
             response_map: Arc::new(StdMutex::new(HashMap::new())),
             journal_queue,
+            lag_reporter,
             emit_worker: Arc::new(StdMutex::new(Some(emit_worker))),
             #[cfg(feature = "durable-activation-v1")]
             activation_adapter: Arc::new(TokioMutex::new(None)),
         })
+    }
+
+    /// Report how late the event loop ran a timer it had scheduled, in
+    /// milliseconds. sdk-core adds slots above the worker's base limit only
+    /// while this stays low.
+    #[napi]
+    pub fn report_runtime_lag(&self, lag_ms: f64) {
+        self.lag_reporter.report(lag_duration(lag_ms));
     }
 
     /// Get service name
@@ -2079,9 +2092,29 @@ impl Span {
     }
 }
 
+/// A lag reported from JS, in milliseconds, as a `Duration`. Anything not a
+/// number reads as no lag; a huge or infinite delay reads as an hour, far past
+/// any limit, so the conversion never panics inside a synchronous napi call.
+fn lag_duration(lag_ms: f64) -> std::time::Duration {
+    if lag_ms.is_nan() {
+        return std::time::Duration::ZERO;
+    }
+    std::time::Duration::from_secs_f64(lag_ms.clamp(0.0, 3_600_000.0) / 1000.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reported_lag_converts_without_panicking() {
+        use std::time::Duration;
+        assert_eq!(lag_duration(50.0), Duration::from_millis(50));
+        assert_eq!(lag_duration(-1.0), Duration::ZERO);
+        assert_eq!(lag_duration(f64::NAN), Duration::ZERO);
+        assert_eq!(lag_duration(f64::INFINITY), Duration::from_secs(3600));
+        assert_eq!(lag_duration(1e30), Duration::from_secs(3600));
+    }
 
     // A formatted panic carries a String, which napi reported only as "Panic
     // in async function" (AGNT5-1260).

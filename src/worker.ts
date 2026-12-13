@@ -90,6 +90,7 @@ import { installProcessErrorGuards } from './process-errors.js';
 import { decodeCheckpointOutput, decodeCheckpointRecord, encodeCheckpointOutput, encodeCheckpointRecord } from './activation-output.js';
 import { runInWorkflowStep, assertWorkflowWaitBoundary, assertWorkflowStreamsClosed } from './step-scope.js';
 import { errorDetails } from './error-details.js';
+import { startEventLoopLagProbe } from './event-loop-lag.js';
 
 // Dispatch metadata key set when the session negotiated this capability: the
 // runtime serves earlier step results to resume, so a pause need not carry them.
@@ -210,10 +211,11 @@ export interface PlatformWorkerOptions extends WorkerOptions {
   /** @deprecated Legacy batch PollJobs backoff option; long polling ignores this. */
   jobQueueMaxPollIntervalMs?: number;
   /**
-   * Max in-flight invocations this worker serves. Sets the local pool size
-   * and the coordinator's per-priority headroom denominator. Defaults to the
-   * AGNT5_MAX_CONCURRENCY env var, then 100. Raise it for async/IO-bound LLM
-   * workflows; lower it for CPU-bound work.
+   * Max in-flight invocations this worker serves, as a hard cap. Sets the
+   * local pool size and the coordinator's per-priority headroom denominator.
+   * Left unset, the AGNT5_MAX_CONCURRENCY env var (then 100) is a base that
+   * a pull worker may grow past, toward AGNT5_CONCURRENCY_CEILING, while its
+   * event loop keeps up. Set it for CPU-bound work you must not oversubscribe.
    */
   maxConcurrency?: number;
 }
@@ -2306,8 +2308,18 @@ export class Worker {
     console.log('✓ Message handler configured');
     console.log('🔗 Connecting to platform...\n');
 
+    // sdk-core grows the worker's slots past its base only while the event
+    // loop keeps up, so tell it how late the loop runs.
+    const stopLagProbe = startEventLoopLagProbe((lagMs) =>
+      this.nativeWorker.reportRuntimeLag?.(lagMs),
+    );
+
     // Run the worker (this will block until shutdown)
+    try {
       await this.nativeWorker.run();
+    } finally {
+      stopLagProbe();
+    }
     } finally {
       this.disposeProcessGuards?.();
     }
