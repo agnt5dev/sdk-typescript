@@ -15,7 +15,7 @@ napi-derive = "2"
 # Shared AGNT5 runtime foundation
 # The sdk-core commit that grows slots past the base while the event loop
 # keeps up (RuntimeLagReporter). Back to crates.io once it is released.
-agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "c566076d153fbaa87dec9378e4a5b283e49c3c53" }
+agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "084488b2f51d27d6ef0b1708e33ec20a3b8064a1" }
 
 # Async runtime
 tokio = { version = "1.0", features = ["full"] }
