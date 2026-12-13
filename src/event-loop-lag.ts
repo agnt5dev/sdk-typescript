@@ -17,18 +17,20 @@ export const LAG_REPORT_INTERVAL_MS = 250;
 /**
  * Report, every `intervalMs`, how late a timer on this loop fired. Returns a
  * function that stops the probe. The timer never keeps the process alive.
+ * `now` is the clock, replaceable in tests.
  */
 export function startEventLoopLagProbe(
   report: (lagMs: number) => void,
   intervalMs: number = LAG_REPORT_INTERVAL_MS,
+  now: () => number = () => performance.now(),
 ): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   const schedule = () => {
-    const started = performance.now();
+    const started = now();
     timer = setTimeout(() => {
       if (stopped) return;
-      report(Math.max(0, performance.now() - started - intervalMs));
+      report(Math.max(0, now() - started - intervalMs));
       schedule();
     }, intervalMs);
     (timer as { unref?: () => void }).unref?.();

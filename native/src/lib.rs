@@ -1090,8 +1090,8 @@ impl Worker {
             config.coordinator_endpoint = endpoint;
         }
 
-        // An explicit value from JS wins over the AGNT5_MAX_CONCURRENCY env
-        // seed applied in WorkerConfig::new.
+        // A value from JS is a hard cap. Left unset, the core reads
+        // AGNT5_MAX_CONCURRENCY as the base it may grow past.
         if let Some(c) = options.max_concurrency {
             config.max_concurrency = Some(c);
         }
@@ -1154,9 +1154,7 @@ impl Worker {
     /// while this stays low.
     #[napi]
     pub fn report_runtime_lag(&self, lag_ms: f64) {
-        let lag_ms = if lag_ms.is_finite() { lag_ms.max(0.0) } else { 0.0 };
-        self.lag_reporter
-            .report(std::time::Duration::from_secs_f64(lag_ms / 1000.0));
+        self.lag_reporter.report(lag_duration(lag_ms));
     }
 
     /// Get service name
@@ -2094,9 +2092,29 @@ impl Span {
     }
 }
 
+/// A lag reported from JS, in milliseconds, as a `Duration`. Anything not a
+/// number reads as no lag; a huge or infinite delay reads as an hour, far past
+/// any limit, so the conversion never panics inside a synchronous napi call.
+fn lag_duration(lag_ms: f64) -> std::time::Duration {
+    if lag_ms.is_nan() {
+        return std::time::Duration::ZERO;
+    }
+    std::time::Duration::from_secs_f64(lag_ms.clamp(0.0, 3_600_000.0) / 1000.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reported_lag_converts_without_panicking() {
+        use std::time::Duration;
+        assert_eq!(lag_duration(50.0), Duration::from_millis(50));
+        assert_eq!(lag_duration(-1.0), Duration::ZERO);
+        assert_eq!(lag_duration(f64::NAN), Duration::ZERO);
+        assert_eq!(lag_duration(f64::INFINITY), Duration::from_secs(3600));
+        assert_eq!(lag_duration(1e30), Duration::from_secs(3600));
+    }
 
     // A formatted panic carries a String, which napi reported only as "Panic
     // in async function" (AGNT5-1260).
