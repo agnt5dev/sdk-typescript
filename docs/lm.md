@@ -223,8 +223,7 @@ await lm.stream({
 ```typescript
 import { createTool } from '@agnt5/sdk';
 
-// Define a tool. createTool() uses OpenAI's strict mode, so the schema
-// follows the same rules as structured output (see below).
+// Define a tool
 const weatherTool = createTool(
   'get_weather',
   'Get current weather for a location',
@@ -232,10 +231,9 @@ const weatherTool = createTool(
     type: 'object',
     properties: {
       location: { type: 'string', description: 'City name' },
-      units: { anyOf: [{ type: 'string', enum: ['celsius', 'fahrenheit'] }, { type: 'null' }] }
+      units: { type: 'string', enum: ['celsius', 'fahrenheit'] }
     },
-    required: ['location', 'units'],
-    additionalProperties: false
+    required: ['location']
   }
 );
 
@@ -268,10 +266,9 @@ const schema = jsonSchemaFormat('person', {
   properties: {
     name: { type: 'string' },
     age: { type: 'number' },
-    email: { anyOf: [{ type: 'string', format: 'email' }, { type: 'null' }] }  // null when the text has none
+    email: { type: 'string', format: 'email' }
   },
-  required: ['name', 'age', 'email'],
-  additionalProperties: false
+  required: ['name', 'age']
 });
 
 // Force structured output
@@ -292,12 +289,9 @@ console.log(person.name);  // "John Doe"
 console.log(person.age);   // 30
 ```
 
-`jsonSchemaFormat()` asks for OpenAI's strict mode by default, which only accepts a schema that:
+`jsonSchemaFormat()` asks for OpenAI's strict mode by default, and the SDK rewrites the schema into the form strict mode accepts, so nested objects and optional properties work as written. An optional property the model has no value for comes back as `null` rather than missing, as `email` does when the text has none. The same applies to `createTool()` schemas.
 
-- sets `additionalProperties: false` on every object, nested ones included;
-- lists every property in `required`. For a value the model may leave out, allow `null` with `anyOf`, as `email` does above.
-
-Strict mode rejects any other schema with a 400 (`Invalid schema for response_format`). To send a schema without strict mode, pass `false` as the third argument: `jsonSchemaFormat('person', schema, false)`.
+Strict mode can't express a free-form object (one with no `properties`) or `oneOf`, and OpenAI rejects those with a 400 (`Invalid schema for response_format`). To send such a schema without strict mode, pass `false` as the third argument: `jsonSchemaFormat('person', schema, false)`.
 
 ## Advanced Features
 
@@ -563,11 +557,10 @@ const extractionSchema = jsonSchemaFormat('contact', {
   type: 'object',
   properties: {
     name: { type: 'string' },
-    email: { anyOf: [{ type: 'string' }, { type: 'null' }] },
-    phone: { anyOf: [{ type: 'string' }, { type: 'null' }] }
+    email: { type: 'string' },
+    phone: { type: 'string' }
   },
-  required: ['name', 'email', 'phone'],
-  additionalProperties: false
+  required: ['name']
 });
 
 const response = await lm.generate({
@@ -685,7 +678,7 @@ interface GenerationConfig {
 
 ### "Invalid schema for response_format"
 
-**Solution:** OpenAI's strict mode rejected the schema. Set `additionalProperties: false` on every object and list every property in `required`, or pass `false` as `jsonSchemaFormat()`'s third argument. See [Structured Output](#structured-output-json-schema).
+**Solution:** OpenAI's strict mode rejected the schema, usually because it has a free-form object or `oneOf`. Pass `false` as `jsonSchemaFormat()`'s third argument. See [Structured Output](#structured-output-json-schema).
 
 ### "Invalid API key"
 
