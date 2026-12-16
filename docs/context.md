@@ -188,7 +188,8 @@ export const explain = fn('explain').run(async (ctx: Context, topic: string) => 
     messages: [{ role: 'user', content: `Explain ${topic}` }]
   });
 
-  // JSON Schema-constrained output
+  // JSON Schema-constrained output. On edge runtimes the schema is sent as
+  // written: add `additionalProperties: false` (see lm.md, Structured Output).
   const profile = await lm.generate({
     model: 'openai/gpt-6-luna',
     messages: [{ role: 'user', content: 'Create a user profile' }],
