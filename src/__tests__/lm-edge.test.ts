@@ -432,4 +432,101 @@ describe('LM edge fallback', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(response.text).toBe('native response');
   });
+
+  describe('strict schemas', () => {
+    // A loose schema: one optional field, no `additionalProperties`.
+    const loose = {
+      type: 'object',
+      properties: { city: { type: 'string' }, country: { type: 'string' } },
+      required: ['city'],
+    };
+    const rewritten = {
+      type: 'object',
+      properties: { city: { type: 'string' }, country: { type: ['string', 'null'] } },
+      required: ['city', 'country'],
+      additionalProperties: false,
+    };
+    const request = (strict?: boolean) => ({
+      model: 'm',
+      messages: [{ role: 'user' as const, content: 'Where?' }],
+      tools: [{ name: 'lookup', parameters: JSON.stringify(loose), strict }],
+      config: {
+        responseFormat: {
+          formatType: 'json_schema' as const,
+          schemaName: 'place',
+          schema: JSON.stringify(loose),
+          ...(strict === undefined ? {} : { strict }),
+        },
+      },
+    });
+
+    function captureBodies(reply: unknown) {
+      const bodies: any[] = [];
+      vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return new Response(JSON.stringify(reply), { status: 200 });
+      }));
+      return bodies;
+    }
+    const chatReply = { id: 'c', model: 'm', choices: [{ message: { content: '{}' }, finish_reason: 'stop' }] };
+    const responsesReply = {
+      id: 'r', model: 'm', status: 'completed',
+      output: [{ type: 'message', content: [{ type: 'output_text', text: '{}' }] }],
+    };
+
+    it('rewrites them for the OpenAI Responses API, as sdk-core does', async () => {
+      const bodies = captureBodies(responsesReply);
+
+      await LM.openai({ apiKey: 'k' }).generate({ ...request(true), model: 'openai/gpt-4.1-mini' });
+
+      expect(bodies[0].text.format).toEqual({ type: 'json_schema', name: 'place', schema: rewritten, strict: true });
+      expect(bodies[0].tools[0]).toMatchObject({ name: 'lookup', parameters: rewritten, strict: true });
+    });
+
+    it('rewrites a response format that defaults to strict, but not a non-strict tool', async () => {
+      const bodies = captureBodies(responsesReply);
+
+      await LM.openai({ apiKey: 'k' }).generate({ ...request(), model: 'openai/gpt-4.1-mini' });
+
+      expect(bodies[0].text.format.schema).toEqual(rewritten);
+      expect(bodies[0].tools[0].parameters).toEqual(loose);
+    });
+
+    it('sends a non-strict response format as given', async () => {
+      const bodies = captureBodies(responsesReply);
+
+      await LM.openai({ apiKey: 'k' }).generate({ ...request(false), model: 'openai/gpt-4.1-mini' });
+
+      expect(bodies[0].text.format).toMatchObject({ schema: loose, strict: false });
+      expect(bodies[0].tools[0]).toMatchObject({ parameters: loose, strict: false });
+    });
+
+    it('rewrites them for OpenAI Chat Completions and Azure OpenAI', async () => {
+      const bodies = captureBodies(chatReply);
+
+      await LM.openaiChat({ apiKey: 'k' }).generate({ ...request(true), model: 'openai_chat/gpt-4.1-mini' });
+      await LM.azure({ apiKey: 'k', endpoint: 'https://example.openai.azure.com' })
+        .generate({ ...request(true), model: 'azure/my-deployment' });
+
+      for (const body of bodies) {
+        expect(body.response_format.json_schema).toEqual({ name: 'place', schema: rewritten, strict: true });
+        expect(body.tools[0].function).toMatchObject({ parameters: rewritten, strict: true });
+      }
+      expect(bodies).toHaveLength(2);
+    });
+
+    it('sends them as given to other OpenAI-compatible backends', async () => {
+      const bodies = captureBodies(chatReply);
+
+      await LM.groq({ apiKey: 'k' }).generate({ ...request(true), model: 'groq/llama' });
+      await LM.openaiChat({ apiKey: 'k', baseUrl: 'https://chat.example/v1' })
+        .generate({ ...request(true), model: 'openai_chat/custom' });
+
+      for (const body of bodies) {
+        expect(body.response_format.json_schema.schema).toEqual(loose);
+        expect(body.tools[0].function.parameters).toEqual(loose);
+      }
+      expect(bodies).toHaveLength(2);
+    });
+  });
 });

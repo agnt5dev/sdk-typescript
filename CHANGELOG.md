@@ -11,6 +11,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - A pull worker can take more runs at once than `AGNT5_MAX_CONCURRENCY` while it keeps up, which suits agent runs that mostly wait on model and tool calls. The worker measures how late a timer on its event loop fires, four times a second, and reports it to sdk-core. sdk-core then raises the limit a few slots at a time, and only while the worker is using the slots it has, up to `AGNT5_CONCURRENCY_CEILING` (at most 100, and never past `AGNT5_MAX_SLOTS`). When the delay reaches `AGNT5_RUNTIME_LAG_LIMIT_MS` (default 50), or reports stop, the limit falls back to `AGNT5_MAX_CONCURRENCY`. Growth is off unless `AGNT5_CONCURRENCY_CEILING` is set, and a `maxConcurrency` passed to `Worker` stays a hard limit.
 
+### Fixed
+
+- On edge runtimes (Cloudflare Workers, Vercel Edge, and Node.js without the native addon), a strict JSON schema is now rewritten into the form OpenAI's strict mode accepts, as the native path already does. A `jsonSchemaFormat()` schema or a strict tool's parameters with an optional property, or an object without `additionalProperties: false`, used to fail on the edge path with a 400 (`Invalid schema for response_format`) before the model ran. Every object that declares `properties` is closed and lists all of them in `required`; an optional scalar with no default, and an optional property that refers back into a recursive definition, may also be `null`; a one-entry `allOf` and a `$ref` with sibling keywords become a one-entry `anyOf`; a root `$ref`, as zod-to-json-schema emits, is replaced by its definition. The rewrite applies to the OpenAI Responses API, Azure OpenAI, and Chat Completions on `api.openai.com`; other OpenAI-compatible backends still get the schema as written. Free-form objects and `oneOf` are still sent as written, so strict mode rejects them on every runtime; send those with `strict: false`.
+
 ## [0.13.2] - 2026-12-12
 
 ### Changed

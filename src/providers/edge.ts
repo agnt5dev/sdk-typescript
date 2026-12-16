@@ -9,6 +9,7 @@ import {
   type WireFile,
 } from './media.js';
 import { isOpenAIReasoningModel } from './openai-models.js';
+import { toStrictJsonSchema } from './strict-schema.js';
 import type {
   AnthropicConfig,
   AzureOpenAIConfig,
@@ -183,16 +184,27 @@ function cacheConfig(request: GenerateRequest): PromptCache | undefined {
   return cache && typeof cache === 'object' ? cache : undefined;
 }
 
-function responseFormatForChat(request: GenerateRequest): JsonObject | undefined {
+/**
+ * A schema to send, rewritten into the form OpenAI's strict mode accepts when
+ * it is strict and the endpoint enforces that form, as sdk-core does on the
+ * native path.
+ */
+function requestSchema(schema: string | undefined, strict: boolean | undefined, rewriteStrict: boolean): JsonObject {
+  const parsed = parseParameters(schema);
+  return rewriteStrict && strict === true ? toStrictJsonSchema(parsed) : parsed;
+}
+
+function responseFormatForChat(request: GenerateRequest, rewriteStrict: boolean): JsonObject | undefined {
   const format = request.config?.responseFormat;
   if (!format || format.formatType === 'text') return undefined;
   if (format.formatType === 'json') return { type: 'json_object' };
+  const strict = format.strict ?? true;
   return {
     type: 'json_schema',
     json_schema: {
       name: required(format.schemaName, 'responseFormat.schemaName'),
-      schema: parseParameters(format.schema),
-      strict: format.strict ?? true,
+      schema: requestSchema(format.schema, strict, rewriteStrict),
+      strict,
     },
   };
 }
@@ -202,6 +214,8 @@ function chatPayload(
   model: string,
   stream: boolean,
   files: CheckedFiles = new Map(),
+  /** OpenAI and Azure OpenAI enforce the strict-schema subset; compatible backends take schemas as given. */
+  rewriteStrict = false,
 ): JsonObject {
   const messages = [
     ...(request.systemPrompt ? [{ role: 'system', content: request.systemPrompt }] : []),
@@ -213,7 +227,7 @@ function chatPayload(
     function: {
       name: tool.name,
       ...(tool.description ? { description: tool.description } : {}),
-      parameters: parseParameters(tool.parameters),
+      parameters: requestSchema(tool.parameters, tool.strict, rewriteStrict),
       ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
     },
   }));
@@ -231,7 +245,7 @@ function chatPayload(
     max_tokens: reasoningModel ? undefined : nonZero(request.config?.maxOutputTokens),
     max_completion_tokens: reasoningModel ? nonZero(request.config?.maxOutputTokens) : undefined,
     user: request.userId,
-    response_format: responseFormatForChat(request),
+    response_format: responseFormatForChat(request, rewriteStrict),
     tools: tools?.length ? tools : undefined,
     tool_choice: toolChoice,
   });
@@ -544,7 +558,7 @@ class ChatCompletionsEdgeProvider implements EdgeLanguageModel {
     const response = await postJson(
       this.url(),
       this.headers(),
-      chatPayload(request, this.model(request.model), false, files),
+      chatPayload(request, this.model(request.model), false, files, this.isOpenAIApi()),
       this.provider,
       request.signal,
     );
@@ -556,7 +570,7 @@ class ChatCompletionsEdgeProvider implements EdgeLanguageModel {
     const response = await postJson(
       this.url(),
       this.headers(),
-      chatPayload(request, this.model(request.model), true, files),
+      chatPayload(request, this.model(request.model), true, files, this.isOpenAIApi()),
       this.provider,
       request.signal,
     );
@@ -569,6 +583,15 @@ class ChatCompletionsEdgeProvider implements EdgeLanguageModel {
    */
   private mediaProvider(): MediaProvider {
     return chatProviderId(this.mediaBaseUrl()) === 'openai' ? 'openai_chat' : 'unsupported';
+  }
+
+  /** Whether this is OpenAI's own API, the only Chat Completions backend whose strict schemas sdk-core rewrites. */
+  private isOpenAIApi(): boolean {
+    try {
+      return new URL(this.mediaBaseUrl()).hostname === 'api.openai.com';
+    } catch {
+      return false;
+    }
   }
 
   /** The base URL without `url()`'s required-check, so a check never fails on it first. */
@@ -607,6 +630,8 @@ class AzureEdgeProvider implements EdgeLanguageModel {
       request,
       modelWithoutProvider(request.model, 'azure'),
       false,
+      new Map(),
+      true,
     ), 'azure', request.signal);
     return responseFromChat(await response.json() as JsonObject);
   }
@@ -616,7 +641,7 @@ class AzureEdgeProvider implements EdgeLanguageModel {
     const response = await postJson(
       this.url(request.model),
       this.headers(),
-      chatPayload(request, modelWithoutProvider(request.model, 'azure'), true),
+      chatPayload(request, modelWithoutProvider(request.model, 'azure'), true, new Map(), true),
       'azure',
       request.signal,
     );
@@ -737,7 +762,7 @@ class OpenAIResponsesEdgeProvider implements EdgeLanguageModel {
         type: 'function',
         name: tool.name,
         description: tool.description,
-        parameters: parseParameters(tool.parameters),
+        parameters: requestSchema(tool.parameters, tool.strict, true),
         strict: tool.strict,
       })) ?? []),
       ...(request.config?.builtInTools ?? [])
@@ -757,7 +782,7 @@ class OpenAIResponsesEdgeProvider implements EdgeLanguageModel {
             : {
                 type: 'json_schema',
                 name: required(format.schemaName, 'responseFormat.schemaName'),
-                schema: parseParameters(format.schema),
+                schema: requestSchema(format.schema, format.strict ?? true, true),
                 strict: format.strict ?? true,
               },
         }
