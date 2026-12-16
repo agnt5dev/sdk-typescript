@@ -289,7 +289,7 @@ console.log(person.name);  // "John Doe"
 console.log(person.age);   // 30
 ```
 
-`jsonSchemaFormat()` asks for OpenAI's strict mode by default. On Node.js, where the SDK loads its native addon, it rewrites the schema into the form strict mode accepts, so nested objects and optional properties work as written. An optional property the model has no value for comes back as `null` rather than missing, as `email` does when the text has none. The same applies to `createTool()` schemas.
+`jsonSchemaFormat()` asks for OpenAI's strict mode by default. On Node.js, where the SDK loads its native addon, it rewrites the schema into the form strict mode accepts, so nested objects and optional properties work as written. An optional string, number or boolean property with no default can come back as `null` rather than missing, as `email` does when the text has none; an optional array or object comes back empty, and other optional properties are filled in. The same applies to `createTool()` schemas.
 
 On edge runtimes (Cloudflare Workers, Vercel Edge, and anywhere the native addon doesn't load; see [Runtime support](./runtime-support.md)), the SDK sends the schema as written. There, strict mode only accepts a schema that:
 

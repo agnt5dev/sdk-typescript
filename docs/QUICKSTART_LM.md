@@ -130,7 +130,7 @@ const person = response.structuredOutput as { name: string; age: number; email: 
 console.log(person.name);  // "John Doe"
 ```
 
-On Node.js, an optional property with no value comes back as `null`. On edge runtimes the schema is sent as written, so it needs the strict-mode rules in [Structured Output](./lm.md#structured-output-json-schema), which also lists the schemas strict mode can't express anywhere.
+On Node.js, an optional string, number or boolean property with no default and no value comes back as `null`. On edge runtimes the schema is sent as written, so it needs the strict-mode rules in [Structured Output](./lm.md#structured-output-json-schema), which also lists the schemas strict mode can't express anywhere.
 
 Every model name starts with its provider: `openai/gpt-6-luna`, not `gpt-6-luna`. The SDK rejects a bare name with "Model must include provider prefix".
 
