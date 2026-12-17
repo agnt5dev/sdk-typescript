@@ -130,7 +130,7 @@ const person = response.structuredOutput as { name: string; age: number; email: 
 console.log(person.name);  // "John Doe"
 ```
 
-On Node.js, an optional string, number or boolean property with no default and no value comes back as `null`. On edge runtimes the schema is sent as written, so it needs the strict-mode rules in [Structured Output](./lm.md#structured-output-json-schema), which also lists the schemas strict mode can't express anywhere.
+An optional string, number or boolean property with no default and no value comes back as `null`. See [Structured Output](./lm.md#structured-output-json-schema) for the schemas strict mode can't express.
 
 Every model name starts with its provider: `openai/gpt-6-luna`, not `gpt-6-luna`. The SDK rejects a bare name with "Model must include provider prefix".
 
@@ -291,7 +291,7 @@ async function generateWithFallback(prompt: string) {
 
 ### "Invalid schema for response_format"
 
-**Solution:** OpenAI's strict mode rejected the schema: on Node.js usually a free-form object or `oneOf`, and on edge runtimes also a schema that doesn't follow the strict-mode rules. See [Structured Output](./lm.md#structured-output-json-schema).
+**Solution:** OpenAI's strict mode rejected the schema, usually because it has a free-form object or `oneOf`. See [Structured Output](./lm.md#structured-output-json-schema).
 
 ### "Invalid API key"
 

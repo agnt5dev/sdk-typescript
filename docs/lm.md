@@ -289,14 +289,9 @@ console.log(person.name);  // "John Doe"
 console.log(person.age);   // 30
 ```
 
-`jsonSchemaFormat()` asks for OpenAI's strict mode by default. On Node.js, where the SDK loads its native addon, it rewrites the schema into the form strict mode accepts, so nested objects and optional properties work as written. An optional string, number or boolean property with no default can come back as `null` rather than missing, as `email` does when the text has none; an optional array or object comes back empty, and other optional properties are filled in. The same applies to `createTool()` schemas.
+`jsonSchemaFormat()` asks for OpenAI's strict mode by default. For OpenAI and Azure OpenAI, the SDK rewrites the schema into the form strict mode accepts, so nested objects and optional properties work as written. An optional string, number or boolean property with no default can come back as `null` rather than missing, as `email` does when the text has none; an optional array or object can come back empty, and other optional properties are filled in. The same applies to `createTool()` schemas. Other OpenAI-compatible providers get the schema as written.
 
-On edge runtimes (Cloudflare Workers, Vercel Edge, and anywhere the native addon doesn't load; see [Runtime support](./runtime-support.md)), the SDK sends the schema as written. There, strict mode only accepts a schema that:
-
-- sets `additionalProperties: false` on every object, nested ones included;
-- lists every property in `required`. For a value the model may leave out, allow `null` with `anyOf`: `email: { anyOf: [{ type: 'string', format: 'email' }, { type: 'null' }] }`.
-
-On every runtime, strict mode can't express a free-form object (one with no `properties`) or `oneOf`, and OpenAI rejects those with a 400 (`Invalid schema for response_format`). To send such a schema without strict mode, pass `false` as the third argument: `jsonSchemaFormat('person', schema, false)`.
+Strict mode can't express a free-form object (one with no `properties`) or `oneOf`, and OpenAI rejects those with a 400 (`Invalid schema for response_format`). To send such a schema without strict mode, pass `false` as the third argument: `jsonSchemaFormat('person', schema, false)`.
 
 ## Advanced Features
 
@@ -683,7 +678,7 @@ interface GenerationConfig {
 
 ### "Invalid schema for response_format"
 
-**Solution:** OpenAI's strict mode rejected the schema. On Node.js that's usually a free-form object or `oneOf`; on edge runtimes the schema also needs `additionalProperties: false` on every object and every property in `required`. Fix the schema, or pass `false` as `jsonSchemaFormat()`'s third argument. See [Structured Output](#structured-output-json-schema).
+**Solution:** OpenAI's strict mode rejected the schema, usually because it has a free-form object or `oneOf`. Fix the schema, or pass `false` as `jsonSchemaFormat()`'s third argument. See [Structured Output](#structured-output-json-schema).
 
 ### "Invalid API key"
 
