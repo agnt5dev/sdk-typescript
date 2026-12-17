@@ -249,6 +249,10 @@ function validateSleepDuration(durationMs: number): void {
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function workflowDispatchMetadata(metadata: Record<string, string>): Record<string, string> {
   const merged = { ...metadata };
   const encoded = merged.continuation_b64;
@@ -258,6 +262,21 @@ function workflowDispatchMetadata(metadata: Record<string, string>): Record<stri
     const padded = normalized + '='.repeat((4 - normalized.length % 4) % 4);
     const bytes = Uint8Array.from(atob(padded), char => char.charCodeAt(0));
     const continuation = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+    // A timer's dispatch still carries the step_events and completed_steps of
+    // the run's last pause; the sleep's continuation holds everything recorded
+    // before it, such as the answer to that pause and an earlier timer that
+    // fired since. Answers and step results never change once recorded, so
+    // load the continuation's first and the dispatch's on top.
+    for (const key of ['step_events', 'completed_steps'] as const) {
+      const saved = continuation[key];
+      if (merged[key] === undefined || !isPlainRecord(saved)) continue;
+      try {
+        const sent = JSON.parse(merged[key]) as unknown;
+        merged[key] = JSON.stringify(isPlainRecord(sent) ? { ...saved, ...sent } : saved);
+      } catch {
+        merged[key] = JSON.stringify(saved);
+      }
+    }
     for (const key of ['completed_steps', 'step_events', 'workflow_state'] as const) {
       if (merged[key] === undefined && continuation[key] !== undefined) {
         merged[key] = JSON.stringify(continuation[key]);

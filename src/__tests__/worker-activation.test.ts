@@ -530,6 +530,150 @@ describe('managed worker durable activations', () => {
     expect(JSON.parse(afterSleep.outputJson)).toEqual({ plan: 'approve', budget: 'approve' });
   });
 
+  describe('answers across a durable sleep, dispatched as the runtime does', () => {
+    /**
+     * Drives a run to completion one dispatch at a time. Each pause is
+     * answered with the pause's metadata plus `user_response`, as the gateway
+     * does. A fired timer resumes with the run's last dispatch metadata, its
+     * `user_response` stripped, plus the sleep's continuation, as the runtime does.
+     */
+    async function driveRun(answerFor: (pauseIndex: string) => string) {
+      // Like the runtime, replay a completed activation rather than run it again.
+      const journal = new Map<string, Uint8Array>();
+      const runtime = activationNative();
+      const native = activationNative({
+        beginActivation: vi.fn(async (request: any) => {
+          const decision: any = await runtime.beginActivation(request);
+          const done = journal.get(decision.activationId);
+          return done ? { ...decision, kind: 'REPLAY', replayOutput: done } : decision;
+        }),
+        completeActivation: vi.fn(async (request: any) => {
+          journal.set(request.activationId, request.output);
+          return runtime.completeActivation(request);
+        }),
+      });
+      const worker = new Worker('durability-test', { serviceVersion: 'v1' });
+      (worker as any).nativeWorker = native;
+      const base = { ...activationMetadata(), durable_suspension_v1: 'true', dispatch_mode: 'pull' };
+      const asked: string[] = [];
+      const suspended: string[] = [];
+      let metadata: Record<string, string> = base;
+      for (let dispatches = 0; dispatches < 20; dispatches++) {
+        const response = await dispatch(worker, metadata);
+        if (response.eventType === 'run.completed') {
+          return { asked, suspended, output: JSON.parse(response.outputJson) };
+        }
+        if (response.workerSuspension) {
+          const { user_response: _answered, ...runMetadata } = metadata;
+          const timerKey = response.workerSuspension.timerKey as string;
+          suspended.push(timerKey);
+          metadata = {
+            ...runMetadata,
+            timer_key: timerKey,
+            activation_id: await activationId('project-1', 'run-1', '', ActivationKind.Timer, timerKey),
+            continuation_b64: Buffer.from(response.workerSuspension.continuation).toString('base64url'),
+          };
+          continue;
+        }
+        expect(response.metadata?.pause_reason).toBe('user_input_required');
+        asked.push(response.metadata.question);
+        // The answer's dispatch keeps the run's other metadata, including a
+        // sleep's continuation from an earlier timer resume.
+        metadata = {
+          ...metadata,
+          ...response.metadata,
+          user_response: answerFor(response.metadata.pause_index),
+        };
+      }
+      throw new Error(`run did not finish; asked ${JSON.stringify(asked)} suspended ${JSON.stringify(suspended)}`);
+    }
+
+    it.each([1, 2, 3])('asks each of %i approvals once and returns every answer', async approvals => {
+      workflow('durable-workflow', async ctx => {
+        const answers: Array<string | null> = [];
+        for (let i = 1; i <= approvals; i++) {
+          answers.push(await ctx.waitForUser(`Approval ${i} of ${approvals}?`));
+        }
+        await ctx.sleep(1_000, 'after_approvals');
+        await ctx.step('finish', async () => 'finished');
+        return answers;
+      });
+
+      const { asked, output } = await driveRun(index => `answer-${index}`);
+
+      const questions = Array.from({ length: approvals }, (_, i) => `Approval ${i + 1} of ${approvals}?`);
+      expect(asked).toEqual(questions);
+      expect(output).toEqual(questions.map((_, i) => `answer-${i}`));
+    });
+
+    it('remembers a timer that fired after an answer when a later timer fires', async () => {
+      workflow('durable-workflow', async ctx => {
+        await ctx.sleep(1_000, 'a');
+        const first = await ctx.waitForUser('First?');
+        await ctx.sleep(1_000, 'b');
+        await ctx.sleep(1_000, 'c');
+        return first;
+      });
+      const result = await driveRun(index => `a-${index}`);
+      expect(result.suspended).toEqual(['sleep:a', 'sleep:b', 'sleep:c']);
+      expect(result.output).toBe('a-0');
+    });
+
+    it('asks a question after two sleeps that follow an answer', async () => {
+      workflow('durable-workflow', async ctx => {
+        await ctx.sleep(1_000, 'a');
+        const first = await ctx.waitForUser('First?');
+        await ctx.sleep(1_000, 'b');
+        await ctx.sleep(1_000, 'c');
+        const second = await ctx.waitForUser('Second?');
+        return { first, second };
+      });
+      const result = await driveRun(index => `a-${index}`);
+      expect(result.asked).toEqual(['First?', 'Second?']);
+      expect(result.suspended).toEqual(['sleep:a', 'sleep:b', 'sleep:c']);
+    });
+
+    it('keeps the fired timer and both answers when a pause follows the sleep', async () => {
+      workflow('durable-workflow', async ctx => {
+        const first = await ctx.waitForUser('First?');
+        await ctx.sleep(1_000, 'nap');
+        const second = await ctx.waitForUser('Second?');
+        return { first, second };
+      });
+
+      const { asked, output } = await driveRun(index => `answer-${index}`);
+
+      expect(asked).toEqual(['First?', 'Second?']);
+      expect(output).toEqual({ first: 'answer-0', second: 'answer-1' });
+    });
+
+    it('lets the dispatch answers override an older continuation', async () => {
+      workflow('durable-workflow', async ctx => {
+        const plan = await ctx.waitForUser('Approve the plan?');
+        await ctx.sleep(1_000, 'payout');
+        return plan;
+      });
+      const native = activationNative();
+      const worker = new Worker('durability-test', { serviceVersion: 'v1' });
+      (worker as any).nativeWorker = native;
+      const continuation = Buffer.from(JSON.stringify({
+        completed_steps: {}, workflow_state: {}, step_events: { 0: 'older' },
+      })).toString('base64url');
+
+      const response = await dispatch(worker, {
+        ...activationMetadata(),
+        durable_suspension_v1: 'true',
+        timer_key: 'sleep:payout',
+        activation_id: await activationId('project-1', 'run-1', '', ActivationKind.Timer, 'sleep:payout'),
+        continuation_b64: continuation,
+        step_events: JSON.stringify({ 0: 'newer' }),
+      });
+
+      expect(response.eventType).toBe('run.completed');
+      expect(JSON.parse(response.outputJson)).toBe('newer');
+    });
+  });
+
   it('keeps answers given before a signal wait when the signal arrives', async () => {
     workflow('durable-workflow', async ctx => {
       const plan = await ctx.waitForUser('Approve the plan?');
