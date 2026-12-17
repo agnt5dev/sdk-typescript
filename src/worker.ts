@@ -262,19 +262,19 @@ function workflowDispatchMetadata(metadata: Record<string, string>): Record<stri
     const padded = normalized + '='.repeat((4 - normalized.length % 4) % 4);
     const bytes = Uint8Array.from(atob(padded), char => char.charCodeAt(0));
     const continuation = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
-    // A timer's dispatch still carries the step_events of the run's last
-    // pause, which lack the answer to that pause; the sleep's continuation
-    // holds every answer given before it. Load the continuation's first and
-    // the dispatch's on top, since those are as new or newer.
-    const continuationAnswers = continuation.step_events;
-    if (merged.step_events !== undefined && isPlainRecord(continuationAnswers)) {
+    // A timer's dispatch still carries the step_events and completed_steps of
+    // the run's last pause; the sleep's continuation holds everything recorded
+    // before it, such as the answer to that pause and an earlier timer that
+    // fired since. Answers and step results never change once recorded, so
+    // load the continuation's first and the dispatch's on top.
+    for (const key of ['step_events', 'completed_steps'] as const) {
+      const saved = continuation[key];
+      if (merged[key] === undefined || !isPlainRecord(saved)) continue;
       try {
-        const dispatchAnswers = JSON.parse(merged.step_events) as unknown;
-        merged.step_events = JSON.stringify(isPlainRecord(dispatchAnswers)
-          ? { ...continuationAnswers, ...dispatchAnswers }
-          : continuationAnswers);
+        const sent = JSON.parse(merged[key]) as unknown;
+        merged[key] = JSON.stringify(isPlainRecord(sent) ? { ...saved, ...sent } : saved);
       } catch {
-        merged.step_events = JSON.stringify(continuationAnswers);
+        merged[key] = JSON.stringify(saved);
       }
     }
     for (const key of ['completed_steps', 'step_events', 'workflow_state'] as const) {
