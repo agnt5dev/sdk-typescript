@@ -19,7 +19,7 @@ export interface ScorerRequest {
   expected?: any;
   /** Original input (optional) */
   input?: any;
-  /** Trace events from execution (optional) */
+  /** Trace events from execution (optional). A deployed scorer gets `trace_eval_context` instead. */
   trace?: TraceEvent[];
   /** Scorer-specific configuration (optional) */
   config?: Record<string, any>;
@@ -1141,7 +1141,8 @@ function agentJudgeEvidence(
     evidence.trace = request.trace;
   }
   if (config.include_tool_calls !== false) {
-    const toolCalls = getToolCalls(request);
+    // From the trace only: the context above already lists its tool calls.
+    const toolCalls = extractToolCallsFromEvents(request.trace || []);
     if (toolCalls.length > 0) {
       evidence.tool_calls = toolCalls;
     }
@@ -1463,16 +1464,65 @@ export function getTraceEvents(request: ScorerRequest, eventType: string): Trace
   return (request.trace || []).filter(e => e.eventType === eventType);
 }
 
-/** Get total tokens from trace events */
+/** Get total tokens from the trace's model calls, or from `trace_eval_context` */
 export function getTotalTokens(request: ScorerRequest): number {
-  return (request.trace || [])
-    .filter(e => e.eventType === 'lm.completed')
-    .reduce((sum, e) => sum + (e.data.total_tokens || 0), 0);
+  const lmCalls = getTraceEvents(request, 'lm.completed');
+  if (lmCalls.length > 0) {
+    return lmCalls.reduce((sum, e) => sum + (e.data.total_tokens || 0), 0);
+  }
+  const total = request.trace_eval_context?.features?.total_tokens;
+  return typeof total === 'number' ? total : 0;
 }
 
-/** Extract typed tool calls from ScorerRequest journal events */
+/**
+ * Extract typed tool calls from the trace, or from `trace_eval_context`.
+ *
+ * Calls read from `trace_eval_context` have no arguments: the platform leaves
+ * them out of what it sends a scorer.
+ */
 export function getToolCalls(request: ScorerRequest): ToolCall[] {
-  return extractToolCallsFromEvents(request.trace || []);
+  const calls = extractToolCallsFromEvents(request.trace || []);
+  return calls.length > 0 ? calls : toolCallsFromContext(request.trace_eval_context);
+}
+
+/** Step fields kept as metadata on a call read from a trace-eval context. */
+const CONTEXT_TOOL_CALL_METADATA = [
+  'run_id',
+  'arguments_ref',
+  'arguments_hash',
+  'result_ref',
+  'result_hash',
+  'duration_ms',
+  'error_code',
+  'error_class',
+  'error_safe',
+];
+
+/** Read the tool calls of a trace-eval context, in the order they ran. */
+function toolCallsFromContext(context: any): ToolCall[] {
+  const steps = context?.execution_steps;
+  if (!Array.isArray(steps)) return [];
+  const text = (value: unknown) => (typeof value === 'string' && value ? value : undefined);
+  // An unset time is 0, not missing.
+  const time = (value: unknown) => (typeof value === 'number' && value > 0 ? value : undefined);
+  const calls: ToolCall[] = [];
+  for (const step of steps) {
+    const name = text(step?.tool_name);
+    if (step?.kind !== 'tool_call' || !name) continue;
+    const startedAt = time(step.started_at);
+    calls.push({
+      name,
+      spanId: text(step.span_id),
+      timestampNs: startedAt === undefined ? undefined : startedAt * 1_000_000,
+      startedAt,
+      endedAt: time(step.ended_at),
+      status: text(step.status),
+      metadata: Object.fromEntries(
+        CONTEXT_TOOL_CALL_METADATA.filter(key => step[key] != null && step[key] !== '').map(key => [key, step[key]]),
+      ),
+    });
+  }
+  return calls;
 }
 
 /** Extract typed tool calls from journal events */
