@@ -188,8 +188,7 @@ export const explain = fn('explain').run(async (ctx: Context, topic: string) => 
     messages: [{ role: 'user', content: `Explain ${topic}` }]
   });
 
-  // JSON Schema-constrained output. Strict mode, the default, needs every
-  // property in `required` and `additionalProperties: false`.
+  // JSON Schema-constrained output
   const profile = await lm.generate({
     model: 'openai/gpt-6-luna',
     messages: [{ role: 'user', content: 'Create a user profile' }],
@@ -200,8 +199,7 @@ export const explain = fn('explain').run(async (ctx: Context, topic: string) => 
           name: { type: 'string' },
           age: { type: 'integer' }
         },
-        required: ['name', 'age'],
-        additionalProperties: false
+        required: ['name', 'age']
       })
     }
   });

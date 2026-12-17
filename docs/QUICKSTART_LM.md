@@ -103,18 +103,15 @@ import { LM, jsonSchemaFormat } from '@agnt5/sdk';
 
 const lm = LM.openai();
 
-// Define schema. OpenAI's strict mode, the default, needs every property
-// in `required` and `additionalProperties: false`; allow null for a value
-// that may be missing.
+// Define schema
 const schema = jsonSchemaFormat('person', {
   type: 'object',
   properties: {
     name: { type: 'string' },
     age: { type: 'number' },
-    email: { anyOf: [{ type: 'string' }, { type: 'null' }] }
+    email: { type: 'string' }
   },
-  required: ['name', 'age', 'email'],
-  additionalProperties: false
+  required: ['name', 'age']
 });
 
 // Force JSON output
@@ -133,7 +130,7 @@ const person = response.structuredOutput as { name: string; age: number; email: 
 console.log(person.name);  // "John Doe"
 ```
 
-See [Structured Output](./lm.md#structured-output-json-schema) for what strict mode accepts.
+An optional string, number or boolean property with no default and no value comes back as `null`. See [Structured Output](./lm.md#structured-output-json-schema) for the schemas strict mode can't express.
 
 Every model name starts with its provider: `openai/gpt-6-luna`, not `gpt-6-luna`. The SDK rejects a bare name with "Model must include provider prefix".
 
@@ -294,7 +291,7 @@ async function generateWithFallback(prompt: string) {
 
 ### "Invalid schema for response_format"
 
-**Solution:** OpenAI's strict mode rejected the schema. See [Structured Output](./lm.md#structured-output-json-schema).
+**Solution:** OpenAI's strict mode rejected the schema, usually because it has a free-form object or `oneOf`. See [Structured Output](./lm.md#structured-output-json-schema).
 
 ### "Invalid API key"
 
