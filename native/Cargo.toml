@@ -13,7 +13,7 @@ napi = { version = "2", features = ["async", "tokio_rt"] }
 napi-derive = "2"
 
 # Shared AGNT5 runtime foundation
-agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "6ec80cacc20854a5c98933c3c1b2691cbe321abb" }
+agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "ad4684664a8954c447e2093d3ede2a6133ed1477" }
 
 # Async runtime
 tokio = { version = "1.0", features = ["full"] }
