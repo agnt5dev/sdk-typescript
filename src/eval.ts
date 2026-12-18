@@ -785,7 +785,19 @@ export class TraceAssertion {
  * console.log(`Score: ${result.score}, Passed: ${result.passed}`);
  * ```
  */
-export function traceScorer(trace: TraceEvent[], assertions: TraceAssertion[]): TraceScorerResult {
+export function traceScorer(
+  trace: TraceEvent[] | null | undefined,
+  assertions: TraceAssertion[],
+): TraceScorerResult {
+  // No events is no evidence: every limit would pass on them.
+  if (!trace?.length) {
+    return {
+      score: 0,
+      passed: false,
+      label: 'error',
+      explanation: 'No trace provided for glassbox scoring',
+    };
+  }
   if (assertions.length === 0) {
     return { score: 1.0, passed: true, label: 'pass', explanation: 'No assertions to check' };
   }
