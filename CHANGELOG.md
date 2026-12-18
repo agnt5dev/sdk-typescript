@@ -7,6 +7,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.13.3] - 2026-12-18
+
+### Changed
+
+- Update the native worker to SDK Core 0.7.2. It reports the local source fingerprint at run start when launched by `agnt5 dev`, and Google models also accept the `gemini/` prefix.
+
 ### Added
 
 - A pull worker can take more runs at once than `AGNT5_MAX_CONCURRENCY` while it keeps up, which suits agent runs that mostly wait on model and tool calls. The worker measures how late a timer on its event loop fires, four times a second, and reports it to sdk-core. sdk-core then raises the limit a few slots at a time, and only while the worker is using the slots it has, up to `AGNT5_CONCURRENCY_CEILING` (at most 100, and never past `AGNT5_MAX_SLOTS`). When the delay reaches `AGNT5_RUNTIME_LAG_LIMIT_MS` (default 50), or reports stop, the limit falls back to `AGNT5_MAX_CONCURRENCY`. Growth is off unless `AGNT5_CONCURRENCY_CEILING` is set, and a `maxConcurrency` passed to `Worker` stays a hard limit.
