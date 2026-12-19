@@ -5,6 +5,7 @@ import { measureBusiness } from './core-metrics.js';
 import { isControlFlow } from './control-flow.js';
 import { currentDisplayParentCorrelationId, runWithDisplayParent } from './display-parent-context.js';
 import { normalizeStepInput } from './step-input.js';
+import { getLogger } from './logging.js';
 
 export const DURABLE_ACTIVATION_V1 = 'durable_activation_v1';
 /**
@@ -22,10 +23,6 @@ export const ACTIVATIONS_RECORDED = 'activations_recorded';
  * shows as running while it runs.
  */
 export const LATE_BEGIN_AFTER_MS = 1000;
-/** How many times a write the runtime asks to resend goes before giving up. */
-const STEP_WRITE_ATTEMPTS = 20;
-const STEP_WRITE_BACKOFF_MS = 25;
-const STEP_WRITE_MAX_BACKOFF_MS = 1000;
 const IDENTITY_DOMAIN = utf8('agnt5.activation.identity.v1\0');
 const DEFINITION_DOMAIN = utf8('agnt5.activation.definition.v1\0');
 const CHILD_DEFINITION_DOMAIN = utf8('agnt5.activation.child-definition.v1\0');
@@ -194,13 +191,15 @@ export interface ActivationWrite {
   failed?: { errorCode: string; errorData: Uint8Array; retryable: boolean; latencyMs: number };
 }
 
+/**
+ * What became of a step write. sdk-core's queue resends a write the runtime
+ * answers `RETRY` or `NOT_ATTEMPTED` itself, so neither reaches the caller.
+ */
 export type ActivationWriteOutcome =
   | 'WRITTEN'
   | 'REPLAYED'
   | 'DECIDED'
   | 'REFUSED'
-  | 'NOT_ATTEMPTED'
-  | 'RETRY'
   | 'UNSUPPORTED';
 
 export interface ActivationWriteResult {
@@ -217,6 +216,12 @@ export interface ActivationWriteResult {
   /** The activation error code, for `REFUSED`. */
   errorCode?: string;
   message?: string;
+  /**
+   * For `UNSUPPORTED`: an earlier send of this write got `RETRY`, no answer
+   * or a timeout, so it may have been recorded. The step goes to the classic
+   * calls either way, and the classic begin decides what its outcome is.
+   */
+  maybeWritten?: boolean;
 }
 
 export interface ActivationExecution {
@@ -296,8 +301,8 @@ export interface ActivationTransport {
   }): Promise<ActivationFailureReceipt>;
   /** Record one ordinary step with a step write. Absent on older workers. */
   write?(write: ActivationWrite): Promise<ActivationWriteResult>;
-  /** False once the runtime said it doesn't take step writes. */
-  writesAvailable?(): boolean;
+  /** False once the runtime said it doesn't take step writes from this worker session. */
+  writesAvailable?(workerSessionId: string): boolean;
 }
 
 /**
@@ -336,9 +341,38 @@ export class OrderedActivationTransport implements ActivationTransport {
     return this.inner.fail(request);
   }
 
-  writesAvailable(): boolean {
-    return this.inner.writesAvailable?.() ?? Boolean(this.inner.write);
+  writesAvailable(workerSessionId: string): boolean {
+    return this.inner.writesAvailable?.(workerSessionId) ?? Boolean(this.inner.write);
   }
+}
+
+/** The worker sessions whose step writes the runtime turned off, per native worker. */
+const sessionsWithWritesOff = new WeakMap<object, Set<string>>();
+
+/**
+ * Warn once when the runtime turns step writes off for a worker session:
+ * from then on its steps cost a begin and a completion each, which is worth
+ * seeing in the logs. A new session that negotiates writes warns afresh if
+ * they turn off again.
+ */
+function warnStepWritesOff(nativeWorker: object, begin: BeginActivationRequest, message: string): void {
+  let sessions = sessionsWithWritesOff.get(nativeWorker);
+  if (!sessions) {
+    sessions = new Set();
+    sessionsWithWritesOff.set(nativeWorker, sessions);
+  }
+  if (sessions.has(begin.workerSessionId)) return;
+  sessions.add(begin.workerSessionId);
+  activationLogger().warn('the runtime does not take step writes; this worker session records steps with BeginActivation and CompleteActivation', {
+    trigger: 'UNSUPPORTED',
+    message,
+    worker_session_id: begin.workerSessionId,
+    run_id: begin.runId,
+  });
+}
+
+function activationLogger() {
+  return getLogger('agnt5.activation');
 }
 
 export class NativeActivationTransport implements ActivationTransport {
@@ -403,9 +437,14 @@ export class NativeActivationTransport implements ActivationTransport {
     };
   }
 
-  writesAvailable(): boolean {
+  /**
+   * sdk-core's write queue turns writes off for a worker session once the
+   * runtime says it doesn't take them, and a session that registers again
+   * gets a new ID, so writes come back on when a new session negotiates them.
+   */
+  writesAvailable(workerSessionId: string): boolean {
     if (!this.write) return false;
-    return !(this.nativeWorker.activationWritesUnsupported?.() ?? false);
+    return !(this.nativeWorker.activationWritesUnsupported?.(workerSessionId) ?? false);
   }
 
   private async sendWrite(write: ActivationWrite): Promise<ActivationWriteResult> {
@@ -414,6 +453,9 @@ export class NativeActivationTransport implements ActivationTransport {
       response = await this.nativeWorker.writeActivation(write);
     } catch (error) {
       throw nativeActivationError(error);
+    }
+    if (response.outcome === 'UNSUPPORTED') {
+      warnStepWritesOff(this.nativeWorker, write.begin, response.message ?? '');
     }
     const decision = response.decision;
     return {
@@ -434,6 +476,7 @@ export class NativeActivationTransport implements ActivationTransport {
       } : undefined,
       errorCode: response.errorCode ?? undefined,
       message: response.message ?? undefined,
+      maybeWritten: Boolean(response.maybeWritten),
     };
   }
 
@@ -658,6 +701,18 @@ type ActivationRunResult<T> = { result: T; receipt: ActivationDecision | Activat
 /** What one run of a step's body produced. */
 type StepRun<T> = { ok: true; value: T } | { ok: false; error: unknown };
 
+/** A body that ran before its step was admitted, and the attempt it ran as. */
+type RanAttempt<T> = { run: StepRun<T>; attempt: number };
+
+/**
+ * How a written step's start was recorded before its outcome: by a late
+ * begin write the runtime accepted, or, for a child run that needed its
+ * parent active, by the classic begin.
+ */
+type StepStart =
+  | { kind: 'written'; result: ActivationWriteResult }
+  | { kind: 'classic'; decision: ActivationDecision };
+
 function isRetryReady(status: string): boolean {
   return ['RETRY_READY', 'retry_ready'].includes(status);
 }
@@ -702,10 +757,6 @@ function activationWriteRefusal(result: ActivationWriteResult, activationId: str
   );
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
 /** A branch moving from one step to its next is briefly at zero in flight. */
 const SUSPEND_QUIET_MS = 200;
 /** Node treats a longer setTimeout as 1 ms, which would turn a long hold into a busy loop. */
@@ -730,7 +781,7 @@ export class ActivationClient {
    */
   private readonly writeClaims = new Map<string, { attempt: number; running: boolean }>();
   /** Written steps still running whose start isn't recorded, by activation ID. */
-  private readonly unstartedSteps = new Map<string, () => Promise<unknown>>();
+  private readonly unstartedSteps = new Map<string, () => Promise<void>>();
 
   constructor(
     private readonly transport: ActivationTransport,
@@ -921,7 +972,8 @@ export class ActivationClient {
     try {
       if (request.child) {
         // A child needs its parent active. A written step that hasn't
-        // recorded its start yet writes it now, and the child waits for it.
+        // recorded its start yet records it now, and the child waits for it.
+        // Model calls and tools don't: they need no active parent.
         await this.unstartedSteps.get(request.parentActivationId)?.();
       }
       if (this.usesStepWrites(request)) {
@@ -938,7 +990,17 @@ export class ActivationClient {
     return !this.stepWritesStopped &&
       stepWriteEligible(request) &&
       typeof this.transport.write === 'function' &&
-      (this.transport.writesAvailable?.() ?? true);
+      (this.transport.writesAvailable?.(request.workerSessionId) ?? true);
+  }
+
+  /** A write answered DECIDED: the step goes on with the classic calls. */
+  private logDecided(request: BeginActivationRequest, attempt: number, result: ActivationWriteResult): void {
+    activationLogger().info('a step write found the step already recorded; the step goes on with the classic calls', {
+      run_id: request.runId,
+      stable_key: request.stableKey,
+      attempt,
+      decision: result.decision?.kind ?? 'UNSPECIFIED',
+    });
   }
 
   /**
@@ -972,7 +1034,9 @@ export class ActivationClient {
       const claim = this.writeClaims.get(id);
       if (claim && claim.attempt >= attempt) {
         if (claim.running) {
-          // What a begin answers while the same step runs: WAIT.
+          // The step is active under this worker, so a begin would answer
+          // EXECUTE with the running attempt's fence and the body would run
+          // twice. Refuse the second call as a contended one instead.
           throw new ActivationError(
             ActivationErrorCode.Contended,
             `activation is already executing in attempt ${claim.attempt}`,
@@ -1015,7 +1079,7 @@ export class ActivationClient {
     await options.onAdmitted?.(admitted);
     const startedAtMs = Date.now();
     const lateBegin = this.scheduleLateBegin(request, attempt, startedAtMs);
-    this.unstartedSteps.set(id, lateBegin.now);
+    this.unstartedSteps.set(id, lateBegin.beforeChild);
     let ran: StepRun<T>;
     try {
       ran = { ok: true, value: await measureBusiness(request.runId, execute) };
@@ -1025,10 +1089,16 @@ export class ActivationClient {
       this.unstartedSteps.delete(id);
     }
     // The outcome goes after the late begin's answer, so the run's writes
-    // stay in order, and a step whose start was written can be settled under
-    // that start's fence.
-    const lateStart = await lateBegin.stop();
+    // stay in order, and a step whose start was recorded can be settled
+    // under that start's fence.
+    const start = await lateBegin.stop();
     if (!ran.ok && (isControlFlow(ran.error) || this.failsAsAbandoned())) throw ran.error;
+    if (start?.kind === 'classic') {
+      // A child run needed this step active and it was begun with the
+      // classic call: settle it the same way.
+      return this.runAdmitted(request, execute, options, { run: ran, attempt }, start.decision);
+    }
+    const lateStart = start?.result;
 
     const write: ActivationWrite = { begin: request, attempt, startedAtMs };
     let failure: unknown;
@@ -1056,7 +1126,7 @@ export class ActivationClient {
       };
     }
 
-    const result = await this.recordStepWrite(write);
+    const result = await this.transport.write!(write);
     switch (result.outcome) {
       case 'WRITTEN':
       case 'REPLAYED': {
@@ -1094,13 +1164,14 @@ export class ActivationClient {
         return { result: value, receipt };
       }
       case 'UNSUPPORTED': {
-        // Nothing was written. Record the body's outcome with the classic
-        // calls without running it again.
+        // The runtime doesn't take step writes: record the step with the
+        // classic calls. An earlier send may have landed (maybeWritten), so
+        // the classic begin decides whether the body's outcome still stands.
         this.stepWritesStopped = true;
         if (lateStart) {
           // The step is already active under this attempt, and a begin would
-          // answer WAIT: settle it under the late start's fence.
-          return this.runAdmitted(request, execute, options, ran, {
+          // answer EXECUTE with the same fence: settle it under that fence.
+          return this.runAdmitted(request, execute, options, { run: ran, attempt }, {
             kind: 'EXECUTE',
             activationId: id,
             attempt,
@@ -1108,12 +1179,13 @@ export class ActivationClient {
             fenceToken: lateStart.fenceToken,
           });
         }
-        return this.runAdmitted(request, execute, options, ran);
+        return this.runAdmitted(request, execute, options, { run: ran, attempt });
       }
       case 'DECIDED': {
         // The step has a recorded state this invocation didn't know about,
         // so it no longer knows what the run has recorded.
         this.stepWritesStopped = true;
+        this.logDecided(request, attempt, result);
         const decision = result.decision;
         if (!decision) {
           throw new ActivationError(
@@ -1132,8 +1204,9 @@ export class ActivationClient {
           );
         }
         // EXECUTE carries no fence: nothing is recorded for the attempt that
-        // ran. Begin the step and record the outcome the body produced.
-        if (decision.kind === 'EXECUTE') return this.runAdmitted(request, execute, options, ran);
+        // ran. Begin the step; the body's outcome stands only if the begin
+        // admits the attempt that ran.
+        if (decision.kind === 'EXECUTE') return this.runAdmitted(request, execute, options, { run: ran, attempt });
         if (decision.kind === 'REPLAY') return this.replay(decision, options);
         throw activationDecisionError(decision);
       }
@@ -1152,57 +1225,69 @@ export class ActivationClient {
   /**
    * Write a step's start on its own once it has run for `lateBeginAfterMs`,
    * so a long step shows as running, and from then on a crash spends the
-   * attempt as it does with a begin. `now` writes it at once, for a child
-   * that needs its parent active. `stop` cancels it if it hasn't gone and
-   * returns its answer if it was recorded.
+   * attempt as it does with a begin.
+   *
+   * `beforeChild` records the start at once, for a child run that needs its
+   * parent active. If the runtime doesn't record it under this attempt, the
+   * step is begun with the classic call instead. `stop` cancels the timer
+   * and says how the start was recorded, if it was.
    */
   private scheduleLateBegin(
     request: BeginActivationRequest,
     attempt: number,
     startedAtMs: number,
-  ): { now(): Promise<ActivationWriteResult | undefined>; stop(): Promise<ActivationWriteResult | undefined> } {
+  ): { beforeChild(): Promise<void>; stop(): Promise<StepStart | undefined> } {
     let sent: Promise<ActivationWriteResult | undefined> | undefined;
+    let classic: Promise<ActivationDecision | undefined> | undefined;
     const send = () => {
       clearTimeout(timer);
       sent ??= this.invocationSignal?.aborted
         ? Promise.resolve(undefined)
-        : this.recordStepWrite({ begin: request, attempt, startedAtMs }).then(
-          result => (result.outcome === 'WRITTEN' || result.outcome === 'REPLAYED') &&
-            result.attempt === attempt && result.fenceToken?.length ? result : undefined,
-          // The outcome write still goes, and settles the step either way.
+        : this.transport.write!({ begin: request, attempt, startedAtMs }).then(
+          result => {
+            // The step has a recorded state this invocation didn't know
+            // about, or the runtime doesn't take writes: later steps use the
+            // classic calls. The outcome write still goes and gets the same
+            // answer, which settles this step.
+            if (result.outcome === 'DECIDED' || result.outcome === 'UNSUPPORTED') {
+              this.stepWritesStopped = true;
+              if (result.outcome === 'DECIDED') this.logDecided(request, attempt, result);
+            }
+            return result;
+          },
+          // A late begin that fails changes nothing: the outcome write still
+          // goes, and settles the step either way.
           () => undefined,
         );
       return sent;
     };
+    const started = (result: ActivationWriteResult | undefined) =>
+      (result?.outcome === 'WRITTEN' || result?.outcome === 'REPLAYED') &&
+      result.attempt === attempt && !!result.fenceToken?.length;
     const timer = setTimeout(send, this.lateBeginAfterMs);
     return {
-      now: send,
+      beforeChild: async () => {
+        if (started(await send())) return;
+        // The runtime didn't record the start under this attempt (DECIDED,
+        // UNSUPPORTED, REFUSED or no answer), so the child would find its
+        // parent inactive. Begin the step with the classic call. A begin that
+        // doesn't admit it isn't kept: the child's own begin goes ahead and
+        // the runtime decides it, and this step's outcome write later gets
+        // the same decision.
+        classic ??= this.begin(request).then(
+          decision => (decision.kind === 'EXECUTE' ? decision : undefined),
+          () => undefined,
+        );
+        await classic;
+      },
       stop: async () => {
         clearTimeout(timer);
-        return sent;
+        const decision = await classic;
+        if (decision) return { kind: 'classic', decision };
+        const result = await sent;
+        return result && started(result) ? { kind: 'written', result } : undefined;
       },
     };
-  }
-
-  /**
-   * Send one step write until the runtime decides it. A write it couldn't
-   * decide yet (RETRY), or didn't try because an earlier write of the run
-   * wasn't written (NOT_ATTEMPTED), goes again with the same bytes.
-   */
-  private async recordStepWrite(write: ActivationWrite): Promise<ActivationWriteResult> {
-    for (let sent = 1; ; sent += 1) {
-      const result = await this.transport.write!(write);
-      if (result.outcome !== 'RETRY' && result.outcome !== 'NOT_ATTEMPTED') return result;
-      if (sent >= STEP_WRITE_ATTEMPTS) {
-        throw new ActivationError(
-          ActivationErrorCode.UnknownOutcome,
-          `runtime did not record the step write: ${result.message || result.outcome}`,
-          result.activationId,
-          write.attempt,
-        );
-      }
-      await delay(Math.min(STEP_WRITE_BACKOFF_MS * 2 ** (sent - 1), STEP_WRITE_MAX_BACKOFF_MS));
-    }
   }
 
   /** Record a failed execution and tell the caller's onFailed hook. */
@@ -1246,16 +1331,21 @@ export class ActivationClient {
 
   /**
    * Record a step with the classic calls: begin, run, then complete or fail.
+   * `admitted` is an attempt already active under this worker, which needs
+   * no begin.
+   *
    * A body that already ran, before a step write turned out not to apply, is
-   * passed in `ran` and recorded under the attempt the runtime admits instead
-   * of running again. `admitted` is an attempt already active under this
-   * worker, which needs no begin.
+   * passed in `ran`. Its outcome is recorded only when the runtime admits the
+   * attempt it ran as; a recorded result is replayed. Any other attempt means
+   * an earlier write of it may have landed, such as a failure left
+   * retry-ready, so the body runs again as the admitted attempt, as an
+   * ordinary retry would.
    */
   private async runAdmitted<T>(
     request: BeginActivationRequest,
     execute: () => T | Promise<T>,
     options: ActivationRunOptions<T>,
-    ran?: StepRun<T>,
+    ran?: RanAttempt<T>,
     admitted?: ActivationDecision,
   ): Promise<ActivationRunResult<T>> {
     while (true) {
@@ -1265,13 +1355,13 @@ export class ActivationClient {
     if (decision.kind !== 'EXECUTE') {
       throw activationDecisionError(decision);
     }
+    const prior = ran?.attempt === decision.attempt ? ran.run : undefined;
+    ran = undefined;
     await options.onAdmitted?.(decision);
 
     let result: T;
     try {
-      if (ran) {
-        const prior = ran;
-        ran = undefined;
+      if (prior) {
         if (!prior.ok) throw prior.error;
         result = prior.value;
       } else {
