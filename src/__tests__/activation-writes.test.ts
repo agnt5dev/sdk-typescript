@@ -289,13 +289,50 @@ describe('step writes', () => {
     expect(transport.completeRequests[0]).toMatchObject({ attempt: 2, fenceToken: encoder.encode('fence-2') });
   });
 
-  it('raises a DECIDED WAIT as the error a begin would', async () => {
+  it('raises a DECIDED WAIT as the error a begin would, without running the body again', async () => {
     const transport = new WriteTransport([(write, id) => ({
       outcome: 'DECIDED',
       decision: { kind: 'WAIT', activationId: id, attempt: 1, acceptedJournalOffset: 9n },
     })]);
-    await expect(writing(transport).run(request(), () => 'x', runOptions()))
+    const execute = vi.fn(() => 'x');
+    await expect(writing(transport).run(request(), execute, runOptions()))
       .rejects.toMatchObject({ code: ActivationErrorCode.Contended });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(transport.beginRequests).toHaveLength(0);
+    expect(transport.completeRequests).toHaveLength(0);
+  });
+
+  it('logs a DECIDED answer at info once, though the start and the outcome writes both get it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const decided: Answer = (_write, id) => ({
+        outcome: 'DECIDED',
+        decision: {
+          kind: 'REPLAY',
+          activationId: id,
+          attempt: 1,
+          acceptedJournalOffset: 9n,
+          replayOutput: encoder.encode('"recorded"'),
+        },
+      });
+      const transport = new WriteTransport([decided, decided]);
+      const body = heldBody('fresh');
+      const running = writing(transport, { lateBeginAfterMs: 1000 }).run(request(), body.run, runOptions());
+      await until(body.started);
+      await vi.advanceTimersByTimeAsync(1000);
+      await until(() => transport.writes.length === 1);
+      body.finish();
+      await expect(running).resolves.toMatchObject({ result: 'recorded' });
+      expect(transport.writes).toHaveLength(2);
+      const lines = log.mock.calls.map(call => String(call[0])).filter(line => line.includes('found the step already recorded'));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('[INFO]');
+      expect(lines[0]).toContain('decision=REPLAY');
+    } finally {
+      log.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('raises a REFUSED write as the error the classic call would have returned', async () => {
@@ -304,10 +341,12 @@ describe('step writes', () => {
       errorCode: 'STALE_AUTHORITY',
       message: 'lease was released',
     })]);
-    const error = await writing(transport).run(request(), () => 'x', runOptions()).catch(caught => caught);
+    const execute = vi.fn(() => 'x');
+    const error = await writing(transport).run(request(), execute, runOptions()).catch(caught => caught);
     expect(error).toBeInstanceOf(ActivationError);
     expect(error).toMatchObject({ code: ActivationErrorCode.StaleAuthority });
     expect(error.message).toContain('lease was released');
+    expect(execute).toHaveBeenCalledOnce();
     expect(transport.beginRequests).toHaveLength(0);
   });
 
@@ -502,6 +541,75 @@ describe('step writes', () => {
       expect(transport.completeRequests[0]).toMatchObject({ attempt: 1, fenceToken: encoder.encode('late-fence') });
     });
 
+    it('begins a long step again when its outcome write may have landed before UNSUPPORTED', async () => {
+      // The landed outcome carries the latency of its first send. A completion
+      // sent under the start fence would recompute it, and the runtime answers
+      // a settled step's completion that doesn't match exactly with a payload
+      // conflict. The begin replays the recorded result instead.
+      const transport = new WriteTransport([
+        () => ({}),
+        () => ({ outcome: 'UNSUPPORTED', maybeWritten: true }),
+      ]);
+      transport.beginDecision = id => ({
+        kind: 'REPLAY',
+        activationId: id,
+        attempt: 1,
+        acceptedJournalOffset: 30n,
+        replayOutput: encoder.encode('"recorded"'),
+      });
+      const body = heldBody('long');
+      const execute = vi.fn(body.run);
+      const running = writing(transport, { lateBeginAfterMs: 1000 }).run(request(), execute, runOptions());
+      await until(body.started);
+      await vi.advanceTimersByTimeAsync(1000);
+      await until(() => transport.writes.length === 1);
+      body.finish();
+      const response = await running;
+      expect(response.result).toBe('recorded');
+      expect(execute).toHaveBeenCalledOnce();
+      expect(transport.beginRequests).toHaveLength(1);
+      expect(transport.completeRequests).toHaveLength(0);
+    });
+
+    it('settles a long step whose outcome may have landed under the begin that admits the attempt that ran', async () => {
+      const transport = new WriteTransport([
+        () => ({}),
+        () => ({ outcome: 'UNSUPPORTED', maybeWritten: true }),
+      ]);
+      const body = heldBody('long');
+      const execute = vi.fn(body.run);
+      const running = writing(transport, { lateBeginAfterMs: 1000 }).run(request(), execute, runOptions());
+      await until(body.started);
+      await vi.advanceTimersByTimeAsync(1000);
+      await until(() => transport.writes.length === 1);
+      body.finish();
+      await expect(running).resolves.toMatchObject({ result: 'long' });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(transport.beginRequests).toHaveLength(1);
+      expect(transport.completeRequests).toHaveLength(1);
+      expect(transport.completeRequests[0]).toMatchObject({ attempt: 1, fenceToken: encoder.encode('classic-fence') });
+    });
+
+    it.each([
+      ['another attempt', () => ({ attempt: 2 })],
+      ['no fence', () => ({ fenceToken: undefined })],
+    ] as const)('does not settle under a start answered for %s, and begins the step instead', async (_name, start) => {
+      const transport = new WriteTransport([
+        start as Answer,
+        () => ({ outcome: 'UNSUPPORTED' }),
+      ]);
+      const body = heldBody('long');
+      const running = writing(transport, { lateBeginAfterMs: 1000 }).run(request(), body.run, runOptions());
+      await until(body.started);
+      await vi.advanceTimersByTimeAsync(1000);
+      await until(() => transport.writes.length === 1);
+      body.finish();
+      await expect(running).resolves.toMatchObject({ result: 'long' });
+      expect(transport.beginRequests).toHaveLength(1);
+      expect(transport.completeRequests).toHaveLength(1);
+      expect(transport.completeRequests[0]).toMatchObject({ attempt: 1, fenceToken: encoder.encode('classic-fence') });
+    });
+
     it.each([
       ['DECIDED', (_write: ActivationWrite, id: string) => ({
         outcome: 'DECIDED' as const,
@@ -553,6 +661,8 @@ describe('step writes', () => {
       })],
       ['REFUSED', () => ({ outcome: 'REFUSED' as const, errorCode: 'INVALID_ARGUMENT', message: 'no' })],
       ['an error', () => { throw new Error('connection reset'); }],
+      ['WRITTEN for another attempt', () => ({ attempt: 2 })],
+      ['WRITTEN with no fence', () => ({ fenceToken: undefined })],
     ] as const)('begins the parent step classically before the child when its start write answers %s', async (_name, answer) => {
       const transport = new WriteTransport([answer as Answer]);
       const client = writing(transport);
@@ -793,7 +903,9 @@ describe('native step write transport', () => {
     expect(new OrderedActivationTransport(transport, async () => {}).writesAvailable('session-2')).toBe(true);
   });
 
-  it('says whether an unsupported write may have landed, and warns once per worker session', async () => {
+  it('says whether an unsupported write may have landed, and leaves the warning to sdk-core', async () => {
+    // sdk-core's write queue warns once per worker session with the real
+    // trigger (UNSUPPORTED or UNIMPLEMENTED); a second line here would repeat it.
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const worker = native({
@@ -813,15 +925,8 @@ describe('native step write transport', () => {
       const write = (session: string) => ({ begin: request({ workerSessionId: session }), attempt: 1, startedAtMs: 1 });
       const result = await new NativeActivationTransport(worker).write!(write('session-1'));
       expect(result).toMatchObject({ outcome: 'UNSUPPORTED', maybeWritten: true, message: 'unknown method WriteActivations' });
-      await new NativeActivationTransport(worker).write!(write('session-1'));
-      const warnings = () => warn.mock.calls.map(call => String(call[0])).filter(line => line.includes('does not take step writes'));
-      expect(warnings()).toHaveLength(1);
-      expect(warnings()[0]).toContain('worker_session_id=session-1');
-      expect(warnings()[0]).toContain('run_id=run-1');
-      expect(warnings()[0]).toContain('trigger=UNSUPPORTED');
-      expect(warnings()[0]).toContain('unknown method WriteActivations');
       await new NativeActivationTransport(worker).write!(write('session-2'));
-      expect(warnings()).toHaveLength(2);
+      expect(warn).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
     }

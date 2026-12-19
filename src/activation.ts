@@ -346,31 +346,6 @@ export class OrderedActivationTransport implements ActivationTransport {
   }
 }
 
-/** The worker sessions whose step writes the runtime turned off, per native worker. */
-const sessionsWithWritesOff = new WeakMap<object, Set<string>>();
-
-/**
- * Warn once when the runtime turns step writes off for a worker session:
- * from then on its steps cost a begin and a completion each, which is worth
- * seeing in the logs. A new session that negotiates writes warns afresh if
- * they turn off again.
- */
-function warnStepWritesOff(nativeWorker: object, begin: BeginActivationRequest, message: string): void {
-  let sessions = sessionsWithWritesOff.get(nativeWorker);
-  if (!sessions) {
-    sessions = new Set();
-    sessionsWithWritesOff.set(nativeWorker, sessions);
-  }
-  if (sessions.has(begin.workerSessionId)) return;
-  sessions.add(begin.workerSessionId);
-  activationLogger().warn('the runtime does not take step writes; this worker session records steps with BeginActivation and CompleteActivation', {
-    trigger: 'UNSUPPORTED',
-    message,
-    worker_session_id: begin.workerSessionId,
-    run_id: begin.runId,
-  });
-}
-
 function activationLogger() {
   return getLogger('agnt5.activation');
 }
@@ -439,8 +414,10 @@ export class NativeActivationTransport implements ActivationTransport {
 
   /**
    * sdk-core's write queue turns writes off for a worker session once the
-   * runtime says it doesn't take them, and a session that registers again
-   * gets a new ID, so writes come back on when a new session negotiates them.
+   * runtime says it doesn't take them, and warns once with what triggered it,
+   * so this transport adds no warning of its own. A session that registers
+   * again gets a new ID, so writes come back on when a new session negotiates
+   * them.
    */
   writesAvailable(workerSessionId: string): boolean {
     if (!this.write) return false;
@@ -453,9 +430,6 @@ export class NativeActivationTransport implements ActivationTransport {
       response = await this.nativeWorker.writeActivation(write);
     } catch (error) {
       throw nativeActivationError(error);
-    }
-    if (response.outcome === 'UNSUPPORTED') {
-      warnStepWritesOff(this.nativeWorker, write.begin, response.message ?? '');
     }
     const decision = response.decision;
     return {
@@ -771,6 +745,11 @@ export class ActivationClient {
    * calls.
    */
   private stepWritesStopped: boolean;
+  /**
+   * Set once a DECIDED answer is logged. A long step's start write and its
+   * outcome write can both be answered DECIDED; one line says enough.
+   */
+  private decidedLogged = false;
   private readonly lateBeginAfterMs: number;
   /** The attempt a written step failed as and the runtime left retry-ready. */
   private readonly writeRetrying = new Map<string, number>();
@@ -995,6 +974,8 @@ export class ActivationClient {
 
   /** A write answered DECIDED: the step goes on with the classic calls. */
   private logDecided(request: BeginActivationRequest, attempt: number, result: ActivationWriteResult): void {
+    if (this.decidedLogged) return;
+    this.decidedLogged = true;
     activationLogger().info('a step write found the step already recorded; the step goes on with the classic calls', {
       run_id: request.runId,
       stable_key: request.stableKey,
@@ -1168,7 +1149,12 @@ export class ActivationClient {
         // classic calls. An earlier send may have landed (maybeWritten), so
         // the classic begin decides whether the body's outcome still stands.
         this.stepWritesStopped = true;
-        if (lateStart) {
+        // Skip the begin only when no send of the outcome can have landed. A
+        // landed outcome settled the step with its own latency, and the
+        // runtime replays a settled step only for a completion that matches
+        // it exactly; a completion sent now recomputes the latency and gets a
+        // payload conflict. The begin replays what was recorded instead.
+        if (lateStart && !result.maybeWritten) {
           // The step is already active under this attempt, and a begin would
           // answer EXECUTE with the same fence: settle it under that fence.
           return this.runAdmitted(request, execute, options, { run: ran, attempt }, {
