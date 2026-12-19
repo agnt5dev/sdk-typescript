@@ -7,6 +7,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Step writes. When the runtime offers `activation_writes_v1` and assigns a run with nothing recorded (`activations_recorded=none`), an ordinary durable step (`ctx.step`, string or declared) no longer calls `BeginActivation` before it runs and `CompleteActivation` or `FailActivation` after. The worker runs the step, then sends one `WriteActivations` write with the step's identity, the attempt it ran, its start time and its outcome, and the runtime records the same `started` and settled records in one append. Writes from every run on the worker share sdk-core's write queue, so concurrent runs go out in one call.
+  - A step still running after 1 s has its start written on its own, so it shows as running; its outcome follows once that write is answered. A child run started inside such a step first waits for its parent's start to be written.
+  - When the runtime says the step already has a recorded state (`DECIDED`), a recorded result is returned in place of the step's own, and an `EXECUTE` decision begins the step and records the outcome the body already produced. The invocation then uses the classic calls for the rest of its steps. `REFUSED` raises the error the classic call would have.
+  - A runtime without `WriteActivations` (`UNIMPLEMENTED`, or an `UNSUPPORTED` result) sends the step to the classic calls without running it again, and the worker stops using step writes. A run assigned without the mark, such as a retry or a resume, model calls, tools, functions, children and timers always use the classic calls.
+  - A failed attempt the runtime leaves retry-ready is written again as the next attempt.
+  - `AGNT5_ACTIVATION_WRITES=classic` stops advertising the capability and keeps every step on the classic calls.
+
+### Changed
+
+- Build the native worker on the sdk-core change that adds `WriteActivations` and the shared step write queue, pinned by commit until it is released.
+
 ## [0.13.3] - 2026-12-18
 
 ### Changed

@@ -7,6 +7,25 @@ import { currentDisplayParentCorrelationId, runWithDisplayParent } from './displ
 import { normalizeStepInput } from './step-input.js';
 
 export const DURABLE_ACTIVATION_V1 = 'durable_activation_v1';
+/**
+ * The runtime records an ordinary step from one write sent after the step ran,
+ * instead of a begin before it and a completion after. The worker stamps it on
+ * the dispatch metadata as `"true"` when its session negotiated it.
+ */
+export const ACTIVATION_WRITES_V1 = 'activation_writes_v1';
+/** Set to `classic` to record every step with the classic calls. */
+export const ACTIVATION_WRITES_ENV = 'AGNT5_ACTIVATION_WRITES';
+/** Assignment metadata the runtime sets when the run had nothing recorded. */
+export const ACTIVATIONS_RECORDED = 'activations_recorded';
+/**
+ * How long a step runs before its start is written on its own, so a long step
+ * shows as running while it runs.
+ */
+export const LATE_BEGIN_AFTER_MS = 1000;
+/** How many times a write the runtime asks to resend goes before giving up. */
+const STEP_WRITE_ATTEMPTS = 20;
+const STEP_WRITE_BACKOFF_MS = 25;
+const STEP_WRITE_MAX_BACKOFF_MS = 1000;
 const IDENTITY_DOMAIN = utf8('agnt5.activation.identity.v1\0');
 const DEFINITION_DOMAIN = utf8('agnt5.activation.definition.v1\0');
 const CHILD_DEFINITION_DOMAIN = utf8('agnt5.activation.child-definition.v1\0');
@@ -162,6 +181,44 @@ export interface ActivationFailureReceipt {
   replayed?: boolean;
 }
 
+/**
+ * One ordinary step recorded after it ran: its begin, the attempt it ran as,
+ * when it started, and at most one outcome. With no outcome it records only
+ * that the step started.
+ */
+export interface ActivationWrite {
+  begin: BeginActivationRequest;
+  attempt: number;
+  startedAtMs: number;
+  completed?: { output: Uint8Array; outputDigest: Uint8Array; latencyMs: number };
+  failed?: { errorCode: string; errorData: Uint8Array; retryable: boolean; latencyMs: number };
+}
+
+export type ActivationWriteOutcome =
+  | 'WRITTEN'
+  | 'REPLAYED'
+  | 'DECIDED'
+  | 'REFUSED'
+  | 'NOT_ATTEMPTED'
+  | 'RETRY'
+  | 'UNSUPPORTED';
+
+export interface ActivationWriteResult {
+  outcome: ActivationWriteOutcome;
+  activationId: string;
+  attempt: number;
+  acceptedJournalOffset: bigint;
+  /** The step's status after the write, such as `COMPLETED` or `RETRY_READY`. */
+  status: string;
+  /** The attempt's fence, for a write with no outcome. */
+  fenceToken?: Uint8Array;
+  /** What a begin would answer, for `DECIDED`. */
+  decision?: ActivationDecision;
+  /** The activation error code, for `REFUSED`. */
+  errorCode?: string;
+  message?: string;
+}
+
 export interface ActivationExecution {
   activationId: string;
   attempt: number;
@@ -237,6 +294,10 @@ export interface ActivationTransport {
     evidence: ActivationEvidence[];
     latencyMs: number;
   }): Promise<ActivationFailureReceipt>;
+  /** Record one ordinary step with a step write. Absent on older workers. */
+  write?(write: ActivationWrite): Promise<ActivationWriteResult>;
+  /** False once the runtime said it doesn't take step writes. */
+  writesAvailable?(): boolean;
 }
 
 /**
@@ -245,10 +306,20 @@ export interface ActivationTransport {
  * they keep their order with the steps the runtime journals from these calls.
  */
 export class OrderedActivationTransport implements ActivationTransport {
+  readonly write?: (write: ActivationWrite) => Promise<ActivationWriteResult>;
+
   constructor(
     private readonly inner: ActivationTransport,
     private readonly beforeWrite: () => Promise<void>,
-  ) {}
+  ) {
+    const innerWrite = inner.write?.bind(inner);
+    if (innerWrite) {
+      this.write = async write => {
+        await this.beforeWrite();
+        return innerWrite(write);
+      };
+    }
+  }
 
   async begin(request: BeginActivationRequest): Promise<ActivationDecision> {
     await this.beforeWrite();
@@ -264,10 +335,20 @@ export class OrderedActivationTransport implements ActivationTransport {
     await this.beforeWrite();
     return this.inner.fail(request);
   }
+
+  writesAvailable(): boolean {
+    return this.inner.writesAvailable?.() ?? Boolean(this.inner.write);
+  }
 }
 
 export class NativeActivationTransport implements ActivationTransport {
+  /** Present only when the native worker can send step writes. */
+  readonly write?: (write: ActivationWrite) => Promise<ActivationWriteResult>;
+
   constructor(private readonly nativeWorker: any) {
+    if (typeof nativeWorker?.writeActivation === 'function') {
+      this.write = write => this.sendWrite(write);
+    }
     for (const method of ['beginActivation', 'completeActivation', 'failActivation']) {
       if (typeof nativeWorker?.[method] !== 'function') {
         throw new ActivationError(
@@ -319,6 +400,40 @@ export class NativeActivationTransport implements ActivationTransport {
       attempt: Number(response.attempt),
       acceptedJournalOffset: BigInt(response.acceptedJournalOffset),
       replayed: Boolean(response.replayed),
+    };
+  }
+
+  writesAvailable(): boolean {
+    if (!this.write) return false;
+    return !(this.nativeWorker.activationWritesUnsupported?.() ?? false);
+  }
+
+  private async sendWrite(write: ActivationWrite): Promise<ActivationWriteResult> {
+    let response: any;
+    try {
+      response = await this.nativeWorker.writeActivation(write);
+    } catch (error) {
+      throw nativeActivationError(error);
+    }
+    const decision = response.decision;
+    return {
+      outcome: response.outcome,
+      activationId: response.activationId,
+      attempt: Number(response.attempt),
+      acceptedJournalOffset: BigInt(response.acceptedJournalOffset),
+      status: response.status,
+      fenceToken: optionalBytes(response.fenceToken),
+      decision: decision ? {
+        kind: decision.kind,
+        activationId: decision.activationId,
+        attempt: Number(decision.attempt),
+        acceptedJournalOffset: BigInt(decision.acceptedJournalOffset),
+        fenceToken: optionalBytes(decision.fenceToken),
+        replayOutput: optionalBytes(decision.replayOutput),
+        message: decision.message,
+      } : undefined,
+      errorCode: response.errorCode ?? undefined,
+      message: response.message ?? undefined,
     };
   }
 
@@ -499,6 +614,98 @@ export interface ActivationRunOptions<T> {
   failureEvidence?(error: unknown): ActivationEvidence[] | Promise<ActivationEvidence[]>;
 }
 
+/** Whether `AGNT5_ACTIVATION_WRITES=classic` turned step writes off. */
+export function activationWritesDisabled(): boolean {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+  return env?.[ACTIVATION_WRITES_ENV]?.trim().toLowerCase() === 'classic';
+}
+
+/**
+ * Whether a dispatch may record its steps with step writes: the session
+ * negotiated `activation_writes_v1` with durable activations, the runtime
+ * assigned the run with nothing recorded, and the kill switch is off. A run
+ * that isn't fresh, such as a retry or a resume, keeps the classic calls,
+ * because its steps may already be recorded.
+ */
+export function jobUsesActivationWrites(metadata: Record<string, string> | undefined): boolean {
+  return !!metadata && !activationWritesDisabled() &&
+    metadata[DURABLE_ACTIVATION_V1] === 'true' &&
+    metadata[ACTIVATION_WRITES_V1] === 'true' &&
+    metadata[ACTIVATIONS_RECORDED] === 'none';
+}
+
+/**
+ * Whether the runtime takes a step write for this activation: an ordinary
+ * step whose rerun is safe. Model calls, tools, children and functions keep
+ * the classic calls.
+ */
+export function stepWriteEligible(request: BeginActivationRequest): boolean {
+  return request.kind === ActivationKind.Step &&
+    (request.recoveryPolicy === ActivationRecoveryPolicy.DurableSteps ||
+      request.recoveryPolicy === ActivationRecoveryPolicy.IdempotentRetry) &&
+    !request.child;
+}
+
+export interface ActivationClientOptions {
+  /** Record this invocation's ordinary steps with step writes. */
+  stepWrites?: boolean;
+  /** How long a step runs before its start is written on its own. */
+  lateBeginAfterMs?: number;
+}
+
+type ActivationRunResult<T> = { result: T; receipt: ActivationDecision | ActivationCompletionReceipt };
+
+/** What one run of a step's body produced. */
+type StepRun<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+function isRetryReady(status: string): boolean {
+  return ['RETRY_READY', 'retry_ready'].includes(status);
+}
+
+/**
+ * Whether a failed attempt is retried, and the `retryable` flag its failure
+ * record carries. The classic calls and step writes decide it the same way.
+ */
+function failureRetryability<T>(
+  options: ActivationRunOptions<T>,
+  error: unknown,
+  attempt: number,
+): { retry: boolean; recorded: boolean } {
+  // A tool that can't pause where it was called fails the same way on
+  // every attempt, and a retry would run the model and the earlier tools
+  // again to get there.
+  const retryableOption = options.failureRetryable ?? false;
+  const failureRetryable = (typeof retryableOption === 'function' ? retryableOption(error) : retryableOption)
+    && !(error instanceof ToolCannotPauseError);
+  const retry = failureRetryable && (options.shouldRetry?.(error) ?? true) && attempt < (options.maxAttempts ?? 1);
+  return { retry, recorded: options.maxAttempts === undefined ? failureRetryable : retry };
+}
+
+function failureData(error: unknown): Uint8Array {
+  return utf8(JSON.stringify({
+    message: error instanceof Error ? error.message : String(error),
+    type: error instanceof Error ? error.constructor.name : typeof error,
+  }));
+}
+
+/** A REFUSED write raises the error the classic call would have. */
+function activationWriteRefusal(result: ActivationWriteResult, activationId: string, attempt: number): ActivationError {
+  const knownCodes = new Set<string>(Object.values(ActivationErrorCode));
+  const code = knownCodes.has(result.errorCode || '')
+    ? result.errorCode as ActivationErrorCode
+    : ActivationErrorCode.UnknownOutcome;
+  return new ActivationError(
+    code,
+    result.message || 'runtime refused the step write',
+    result.activationId || activationId,
+    result.attempt || attempt,
+  );
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 /** A branch moving from one step to its next is briefly at zero in flight. */
 const SUSPEND_QUIET_MS = 200;
 /** Node treats a longer setTimeout as 1 ms, which would turn a long hold into a busy loop. */
@@ -507,11 +714,32 @@ const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 export class ActivationClient {
   private readonly inFlightByRun = new Map<string, number>();
   private readonly settledWaiters = new Map<string, Set<() => void>>();
+  /**
+   * Set once this invocation no longer knows what its run has recorded, or
+   * the runtime doesn't take step writes: every later step uses the classic
+   * calls.
+   */
+  private stepWritesStopped: boolean;
+  private readonly lateBeginAfterMs: number;
+  /** The attempt a written step failed as and the runtime left retry-ready. */
+  private readonly writeRetrying = new Map<string, number>();
+  /**
+   * The attempt this invocation last ran each written step as. Without a
+   * begin, nothing else stops a second call with the same identity from
+   * running the body again.
+   */
+  private readonly writeClaims = new Map<string, { attempt: number; running: boolean }>();
+  /** Written steps still running whose start isn't recorded, by activation ID. */
+  private readonly unstartedSteps = new Map<string, () => Promise<unknown>>();
 
   constructor(
     private readonly transport: ActivationTransport,
     private readonly invocationSignal?: AbortSignal,
-  ) {}
+    options: ActivationClientOptions = {},
+  ) {
+    this.stepWritesStopped = !options.stepWrites;
+    this.lateBeginAfterMs = options.lateBeginAfterMs ?? LATE_BEGIN_AFTER_MS;
+  }
 
   /**
    * Count one activation a suspension of this run must not strand. Suspending
@@ -688,12 +916,292 @@ export class ActivationClient {
     request: BeginActivationRequest,
     execute: () => T | Promise<T>,
     options: ActivationRunOptions<T>,
-  ): Promise<{ result: T; receipt: ActivationDecision | ActivationCompletionReceipt }> {
+  ): Promise<ActivationRunResult<T>> {
     const release = this.track(request.runId);
     try {
+      if (request.child) {
+        // A child needs its parent active. A written step that hasn't
+        // recorded its start yet writes it now, and the child waits for it.
+        await this.unstartedSteps.get(request.parentActivationId)?.();
+      }
+      if (this.usesStepWrites(request)) {
+        const written = await this.runWritten(request, execute, options);
+        if (written) return written;
+      }
       return await this.runAdmitted(request, execute, options);
     } finally {
       release();
+    }
+  }
+
+  private usesStepWrites(request: BeginActivationRequest): boolean {
+    return !this.stepWritesStopped &&
+      stepWriteEligible(request) &&
+      typeof this.transport.write === 'function' &&
+      (this.transport.writesAvailable?.() ?? true);
+  }
+
+  /**
+   * Run ordinary steps first and record each with one write. The runtime
+   * assigned the run with nothing recorded and this worker holds its lease, so
+   * a step this invocation hasn't written has no recorded state and needs no
+   * begin. The runtime still decides every write against the journal; when
+   * the step does have a recorded state, it writes nothing and answers what a
+   * begin would have, and the step goes on with the classic calls. Returns
+   * undefined when the step should begin with the classic call instead.
+   */
+  private async runWritten<T>(
+    request: BeginActivationRequest,
+    execute: () => T | Promise<T>,
+    options: ActivationRunOptions<T>,
+  ): Promise<ActivationRunResult<T> | undefined> {
+    const id = await activationId(
+      request.projectId,
+      request.runId,
+      request.parentActivationId,
+      request.kind,
+      request.stableKey,
+    );
+    while (true) {
+      // A begin refuses a cancelled invocation before the body runs; a step
+      // write has no begin, so the check is here.
+      if (this.invocationSignal?.aborted) {
+        throw new ActivationError(ActivationErrorCode.Cancelled, 'step invocation was cancelled', id);
+      }
+      const attempt = (this.writeRetrying.get(id) ?? 0) + 1;
+      const claim = this.writeClaims.get(id);
+      if (claim && claim.attempt >= attempt) {
+        if (claim.running) {
+          // What a begin answers while the same step runs: WAIT.
+          throw new ActivationError(
+            ActivationErrorCode.Contended,
+            `activation is already executing in attempt ${claim.attempt}`,
+            id,
+            claim.attempt,
+          );
+        }
+        // This invocation already ran the step: the classic begin replays
+        // what was recorded.
+        return undefined;
+      }
+      const owned = { attempt, running: true };
+      this.writeClaims.set(id, owned);
+      let written: ActivationRunResult<T> | 'retry';
+      try {
+        written = await this.writeAttempt(request, id, attempt, execute, options);
+      } finally {
+        owned.running = false;
+      }
+      if (written !== 'retry') return written;
+      await options.retryDelay?.(attempt);
+      if (!this.usesStepWrites(request)) return undefined;
+    }
+  }
+
+  /** Run one attempt of a step's body, then record it with one write. */
+  private async writeAttempt<T>(
+    request: BeginActivationRequest,
+    id: string,
+    attempt: number,
+    execute: () => T | Promise<T>,
+    options: ActivationRunOptions<T>,
+  ): Promise<ActivationRunResult<T> | 'retry'> {
+    const admitted: ActivationDecision = {
+      kind: 'EXECUTE',
+      activationId: id,
+      attempt,
+      acceptedJournalOffset: 0n,
+    };
+    await options.onAdmitted?.(admitted);
+    const startedAtMs = Date.now();
+    const lateBegin = this.scheduleLateBegin(request, attempt, startedAtMs);
+    this.unstartedSteps.set(id, lateBegin.now);
+    let ran: StepRun<T>;
+    try {
+      ran = { ok: true, value: await measureBusiness(request.runId, execute) };
+    } catch (error) {
+      ran = { ok: false, error };
+    } finally {
+      this.unstartedSteps.delete(id);
+    }
+    // The outcome goes after the late begin's answer, so the run's writes
+    // stay in order, and a step whose start was written can be settled under
+    // that start's fence.
+    const lateStart = await lateBegin.stop();
+    if (!ran.ok && (isControlFlow(ran.error) || this.failsAsAbandoned())) throw ran.error;
+
+    const write: ActivationWrite = { begin: request, attempt, startedAtMs };
+    let failure: unknown;
+    let retry = false;
+    if (ran.ok) {
+      // A result that can't be encoded still closes the step, as the classic
+      // path does, and isn't retried: a rerun returns the same kind of value.
+      try {
+        const output = options.encodeOutput(ran.value);
+        write.completed = { output, outputDigest: await sha256(output), latencyMs: options.latencyMs() };
+      } catch (error) {
+        failure = error;
+      }
+    } else {
+      failure = ran.error;
+    }
+    if (!write.completed) {
+      const retryability = ran.ok ? { retry: false, recorded: false } : failureRetryability(options, failure, attempt);
+      retry = retryability.retry;
+      write.failed = {
+        errorCode: options.failureErrorCode ?? 'STEP_FAILED',
+        errorData: failureData(failure),
+        retryable: retryability.recorded,
+        latencyMs: options.latencyMs(),
+      };
+    }
+
+    const result = await this.recordStepWrite(write);
+    switch (result.outcome) {
+      case 'WRITTEN':
+      case 'REPLAYED': {
+        if ((result.activationId && result.activationId !== id) || result.attempt !== attempt) {
+          throw new ActivationError(
+            ActivationErrorCode.UnknownOutcome,
+            'runtime returned an invalid step write receipt',
+            result.activationId || id,
+            result.attempt,
+          );
+        }
+        const replayed = result.outcome === 'REPLAYED';
+        if (write.failed) {
+          await options.onFailed?.(admitted, {
+            activationId: id,
+            attempt,
+            acceptedJournalOffset: result.acceptedJournalOffset,
+            status: result.status,
+            replayed,
+          }, failure);
+          if (retry && isRetryReady(result.status)) {
+            this.writeRetrying.set(id, attempt);
+            return 'retry';
+          }
+          throw failure;
+        }
+        const value = (ran as { ok: true; value: T }).value;
+        const receipt: ActivationCompletionReceipt = {
+          activationId: id,
+          attempt,
+          acceptedJournalOffset: result.acceptedJournalOffset,
+          replayed,
+        };
+        await options.onCompleted?.(admitted, receipt, value);
+        return { result: value, receipt };
+      }
+      case 'UNSUPPORTED': {
+        // Nothing was written. Record the body's outcome with the classic
+        // calls without running it again.
+        this.stepWritesStopped = true;
+        if (lateStart) {
+          // The step is already active under this attempt, and a begin would
+          // answer WAIT: settle it under the late start's fence.
+          return this.runAdmitted(request, execute, options, ran, {
+            kind: 'EXECUTE',
+            activationId: id,
+            attempt,
+            acceptedJournalOffset: lateStart.acceptedJournalOffset,
+            fenceToken: lateStart.fenceToken,
+          });
+        }
+        return this.runAdmitted(request, execute, options, ran);
+      }
+      case 'DECIDED': {
+        // The step has a recorded state this invocation didn't know about,
+        // so it no longer knows what the run has recorded.
+        this.stepWritesStopped = true;
+        const decision = result.decision;
+        if (!decision) {
+          throw new ActivationError(
+            ActivationErrorCode.UnknownOutcome,
+            'DECIDED step write is missing its decision',
+            id,
+            attempt,
+          );
+        }
+        if (decision.activationId !== id) {
+          throw new ActivationError(
+            ActivationErrorCode.UnknownOutcome,
+            `runtime returned activation ID ${JSON.stringify(decision.activationId)}, expected ${JSON.stringify(id)}`,
+            decision.activationId,
+            decision.attempt,
+          );
+        }
+        // EXECUTE carries no fence: nothing is recorded for the attempt that
+        // ran. Begin the step and record the outcome the body produced.
+        if (decision.kind === 'EXECUTE') return this.runAdmitted(request, execute, options, ran);
+        if (decision.kind === 'REPLAY') return this.replay(decision, options);
+        throw activationDecisionError(decision);
+      }
+      case 'REFUSED':
+        throw activationWriteRefusal(result, id, attempt);
+      default:
+        throw new ActivationError(
+          ActivationErrorCode.UnknownOutcome,
+          `runtime returned an unexpected step write outcome ${JSON.stringify(result.outcome)}`,
+          id,
+          attempt,
+        );
+    }
+  }
+
+  /**
+   * Write a step's start on its own once it has run for `lateBeginAfterMs`,
+   * so a long step shows as running, and from then on a crash spends the
+   * attempt as it does with a begin. `now` writes it at once, for a child
+   * that needs its parent active. `stop` cancels it if it hasn't gone and
+   * returns its answer if it was recorded.
+   */
+  private scheduleLateBegin(
+    request: BeginActivationRequest,
+    attempt: number,
+    startedAtMs: number,
+  ): { now(): Promise<ActivationWriteResult | undefined>; stop(): Promise<ActivationWriteResult | undefined> } {
+    let sent: Promise<ActivationWriteResult | undefined> | undefined;
+    const send = () => {
+      clearTimeout(timer);
+      sent ??= this.invocationSignal?.aborted
+        ? Promise.resolve(undefined)
+        : this.recordStepWrite({ begin: request, attempt, startedAtMs }).then(
+          result => (result.outcome === 'WRITTEN' || result.outcome === 'REPLAYED') &&
+            result.attempt === attempt && result.fenceToken?.length ? result : undefined,
+          // The outcome write still goes, and settles the step either way.
+          () => undefined,
+        );
+      return sent;
+    };
+    const timer = setTimeout(send, this.lateBeginAfterMs);
+    return {
+      now: send,
+      stop: async () => {
+        clearTimeout(timer);
+        return sent;
+      },
+    };
+  }
+
+  /**
+   * Send one step write until the runtime decides it. A write it couldn't
+   * decide yet (RETRY), or didn't try because an earlier write of the run
+   * wasn't written (NOT_ATTEMPTED), goes again with the same bytes.
+   */
+  private async recordStepWrite(write: ActivationWrite): Promise<ActivationWriteResult> {
+    for (let sent = 1; ; sent += 1) {
+      const result = await this.transport.write!(write);
+      if (result.outcome !== 'RETRY' && result.outcome !== 'NOT_ATTEMPTED') return result;
+      if (sent >= STEP_WRITE_ATTEMPTS) {
+        throw new ActivationError(
+          ActivationErrorCode.UnknownOutcome,
+          `runtime did not record the step write: ${result.message || result.outcome}`,
+          result.activationId,
+          write.attempt,
+        );
+      }
+      await delay(Math.min(STEP_WRITE_BACKOFF_MS * 2 ** (sent - 1), STEP_WRITE_MAX_BACKOFF_MS));
     }
   }
 
@@ -707,10 +1215,7 @@ export class ActivationClient {
   ): Promise<ActivationFailureReceipt> {
     const receipt = await this.fail(request, decision, {
       errorCode: options.failureErrorCode ?? 'STEP_FAILED',
-      errorData: utf8(JSON.stringify({
-        message: error instanceof Error ? error.message : String(error),
-        type: error instanceof Error ? error.constructor.name : typeof error,
-      })),
+      errorData: failureData(error),
       retryable,
       externalOutcomeCertainty: options.failureExternalOutcomeCertainty ?? 'UNKNOWN',
       evidence: await options.failureEvidence?.(error) ?? [],
@@ -720,27 +1225,43 @@ export class ActivationClient {
     return receipt;
   }
 
+  /** A REPLAY decision: the recorded result, without running anything. */
+  private async replay<T>(
+    decision: ActivationDecision,
+    options: ActivationRunOptions<T>,
+  ): Promise<ActivationRunResult<T>> {
+    if (!decision.replayOutput) {
+      throw new ActivationError(
+        ActivationErrorCode.UnknownOutcome,
+        'REPLAY receipt is missing its canonical output',
+        decision.activationId,
+        decision.attempt,
+      );
+    }
+    await options.onAdmitted?.(decision);
+    const result = options.decodeOutput(decision.replayOutput);
+    await options.onCompleted?.(decision, decision, result);
+    return { result, receipt: decision };
+  }
+
+  /**
+   * Record a step with the classic calls: begin, run, then complete or fail.
+   * A body that already ran, before a step write turned out not to apply, is
+   * passed in `ran` and recorded under the attempt the runtime admits instead
+   * of running again. `admitted` is an attempt already active under this
+   * worker, which needs no begin.
+   */
   private async runAdmitted<T>(
     request: BeginActivationRequest,
     execute: () => T | Promise<T>,
     options: ActivationRunOptions<T>,
-  ): Promise<{ result: T; receipt: ActivationDecision | ActivationCompletionReceipt }> {
+    ran?: StepRun<T>,
+    admitted?: ActivationDecision,
+  ): Promise<ActivationRunResult<T>> {
     while (true) {
-    const decision = await this.begin(request);
-    if (decision.kind === 'REPLAY') {
-      if (!decision.replayOutput) {
-        throw new ActivationError(
-          ActivationErrorCode.UnknownOutcome,
-          'REPLAY receipt is missing its canonical output',
-          decision.activationId,
-          decision.attempt,
-        );
-      }
-      await options.onAdmitted?.(decision);
-      const result = options.decodeOutput(decision.replayOutput);
-      await options.onCompleted?.(decision, decision, result);
-      return { result, receipt: decision };
-    }
+    const decision = admitted ?? await this.begin(request);
+    admitted = undefined;
+    if (decision.kind === 'REPLAY') return this.replay(decision, options);
     if (decision.kind !== 'EXECUTE') {
       throw activationDecisionError(decision);
     }
@@ -748,19 +1269,19 @@ export class ActivationClient {
 
     let result: T;
     try {
-      result = await measureBusiness(request.runId, execute);
+      if (ran) {
+        const prior = ran;
+        ran = undefined;
+        if (!prior.ok) throw prior.error;
+        result = prior.value;
+      } else {
+        result = await measureBusiness(request.runId, execute);
+      }
     } catch (error) {
       if (isControlFlow(error) || this.failsAsAbandoned()) throw error;
-      // A tool that can't pause where it was called fails the same way on
-      // every attempt, and a retry would run the model and the earlier tools
-      // again to get there.
-      const retryableOption = options.failureRetryable ?? false;
-      const failureRetryable = (typeof retryableOption === 'function' ? retryableOption(error) : retryableOption)
-        && !(error instanceof ToolCannotPauseError);
-      const retryable = failureRetryable && (options.shouldRetry?.(error) ?? true) && decision.attempt < (options.maxAttempts ?? 1);
-      const receipt = await this.failExecution(request, decision, options, error,
-        options.maxAttempts === undefined ? failureRetryable : retryable);
-      if (retryable && ['RETRY_READY', 'retry_ready'].includes(receipt.status)) {
+      const { retry, recorded } = failureRetryability(options, error, decision.attempt);
+      const receipt = await this.failExecution(request, decision, options, error, recorded);
+      if (retry && isRetryReady(receipt.status)) {
         await options.retryDelay?.(decision.attempt);
         continue;
       }

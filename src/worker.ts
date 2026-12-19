@@ -72,6 +72,7 @@ import {
 import { recordWorkerMemory } from './worker-memory.js';
 import {
   ActivationClient,
+  jobUsesActivationWrites,
   activationDecisionError,
   activationId,
   ActivationDecision,
@@ -1465,7 +1466,11 @@ export class Worker {
               new ActivationClient(new OrderedActivationTransport(
                 new NativeActivationTransport(this.nativeWorker),
                 () => emitter.flushLifecycle(),
-              ), abortController.signal),
+              ), abortController.signal, {
+                // Only a run the runtime assigned with nothing recorded skips
+                // the begin; a retried or resumed run keeps the classic calls.
+                stepWrites: jobUsesActivationWrites(contextMetadata),
+              }),
             );
           }
 
