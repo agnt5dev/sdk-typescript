@@ -5,7 +5,6 @@ import { measureBusiness } from './core-metrics.js';
 import { isControlFlow } from './control-flow.js';
 import { currentDisplayParentCorrelationId, runWithDisplayParent } from './display-parent-context.js';
 import { normalizeStepInput } from './step-input.js';
-import { getLogger } from './logging.js';
 
 export const DURABLE_ACTIVATION_V1 = 'durable_activation_v1';
 /**
@@ -344,10 +343,6 @@ export class OrderedActivationTransport implements ActivationTransport {
   writesAvailable(workerSessionId: string): boolean {
     return this.inner.writesAvailable?.(workerSessionId) ?? Boolean(this.inner.write);
   }
-}
-
-function activationLogger() {
-  return getLogger('agnt5.activation');
 }
 
 export class NativeActivationTransport implements ActivationTransport {
@@ -745,11 +740,6 @@ export class ActivationClient {
    * calls.
    */
   private stepWritesStopped: boolean;
-  /**
-   * Set once a DECIDED answer is logged. A long step's start write and its
-   * outcome write can both be answered DECIDED; one line says enough.
-   */
-  private decidedLogged = false;
   private readonly lateBeginAfterMs: number;
   /** The attempt a written step failed as and the runtime left retry-ready. */
   private readonly writeRetrying = new Map<string, number>();
@@ -972,18 +962,6 @@ export class ActivationClient {
       (this.transport.writesAvailable?.(request.workerSessionId) ?? true);
   }
 
-  /** A write answered DECIDED: the step goes on with the classic calls. */
-  private logDecided(request: BeginActivationRequest, attempt: number, result: ActivationWriteResult): void {
-    if (this.decidedLogged) return;
-    this.decidedLogged = true;
-    activationLogger().info('a step write found the step already recorded; the step goes on with the classic calls', {
-      run_id: request.runId,
-      stable_key: request.stableKey,
-      attempt,
-      decision: result.decision?.kind ?? 'UNSPECIFIED',
-    });
-  }
-
   /**
    * Run ordinary steps first and record each with one write. The runtime
    * assigned the run with nothing recorded and this worker holds its lease, so
@@ -1170,8 +1148,9 @@ export class ActivationClient {
       case 'DECIDED': {
         // The step has a recorded state this invocation didn't know about,
         // so it no longer knows what the run has recorded.
+        // sdk-core's write queue logs the DECIDED answer at info; this
+        // client adds no line of its own.
         this.stepWritesStopped = true;
-        this.logDecided(request, attempt, result);
         const decision = result.decision;
         if (!decision) {
           throw new ActivationError(
@@ -1237,7 +1216,6 @@ export class ActivationClient {
             // answer, which settles this step.
             if (result.outcome === 'DECIDED' || result.outcome === 'UNSUPPORTED') {
               this.stepWritesStopped = true;
-              if (result.outcome === 'DECIDED') this.logDecided(request, attempt, result);
             }
             return result;
           },

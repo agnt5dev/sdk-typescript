@@ -302,9 +302,10 @@ describe('step writes', () => {
     expect(transport.completeRequests).toHaveLength(0);
   });
 
-  it('logs a DECIDED answer at info once, though the start and the outcome writes both get it', async () => {
+  it('logs nothing of its own on DECIDED, leaving the info line to sdk-core', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    // The SDK logger writes info through console.log.
+    const spies = (['log', 'info', 'warn'] as const).map(method => vi.spyOn(console, method).mockImplementation(() => {}));
     try {
       const decided: Answer = (_write, id) => ({
         outcome: 'DECIDED',
@@ -325,12 +326,9 @@ describe('step writes', () => {
       body.finish();
       await expect(running).resolves.toMatchObject({ result: 'recorded' });
       expect(transport.writes).toHaveLength(2);
-      const lines = log.mock.calls.map(call => String(call[0])).filter(line => line.includes('found the step already recorded'));
-      expect(lines).toHaveLength(1);
-      expect(lines[0]).toContain('[INFO]');
-      expect(lines[0]).toContain('decision=REPLAY');
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
     } finally {
-      log.mockRestore();
+      for (const spy of spies) spy.mockRestore();
       vi.useRealTimers();
     }
   });
