@@ -887,17 +887,21 @@ function responseFromOpenAI(value: JsonObject): GenerateResponse {
     }
   }
   const usage = value.usage;
+  const webSearchRequests = new Set((value.output ?? [])
+    .filter((item: JsonObject) => item.type === 'web_search_call' && item.action?.type === 'search')
+    .map((item: JsonObject) => item.id)).size;
   return compact({
     id: value.id ?? '',
     model: value.model ?? '',
     created: value.created_at,
     text,
-    usage: usage && compact({
-      promptTokens: usage.input_tokens,
-      completionTokens: usage.output_tokens,
-      totalTokens: usage.total_tokens,
-      cachedTokens: usage.input_tokens_details?.cached_tokens,
-    }),
+    usage: (usage || webSearchRequests > 0) ? compact({
+      promptTokens: usage?.input_tokens,
+      completionTokens: usage?.output_tokens,
+      totalTokens: usage?.total_tokens,
+      cachedTokens: usage?.input_tokens_details?.cached_tokens,
+      webSearchRequests: webSearchRequests || undefined,
+    }) : undefined,
     finishReason: value.status,
     toolCalls: toolCalls.length ? toolCalls : undefined,
     raw: JSON.stringify(value),
@@ -963,6 +967,7 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
       completionTokens: undefined as number | undefined,
       cachedTokens: undefined as number | undefined,
       cacheCreationTokens: undefined as number | undefined,
+      webSearchRequests: undefined as number | undefined,
       tools: new Map<number, { id: string; name: string; arguments: string }>(),
       citations: [] as Citation[],
     };
@@ -976,6 +981,7 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
         state.promptTokens = value.message?.usage?.input_tokens;
         state.cachedTokens = value.message?.usage?.cache_read_input_tokens;
         state.cacheCreationTokens = value.message?.usage?.cache_creation_input_tokens;
+        state.webSearchRequests = value.message?.usage?.server_tool_use?.web_search_requests;
       } else if (type === 'content_block_start' && value.content_block?.type === 'tool_use') {
         state.tools.set(value.index ?? 0, {
           id: value.content_block.id ?? `call_${value.index ?? 0}`,
@@ -1000,6 +1006,7 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
       } else if (type === 'message_delta') {
         state.finishReason = value.delta?.stop_reason ?? state.finishReason;
         state.completionTokens = value.usage?.output_tokens ?? state.completionTokens;
+        state.webSearchRequests = value.usage?.server_tool_use?.web_search_requests ?? state.webSearchRequests;
       }
     }
     const usage = compact({
@@ -1010,6 +1017,7 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
         : undefined,
       cachedTokens: state.cachedTokens,
       cacheCreationTokens: state.cacheCreationTokens,
+      webSearchRequests: state.webSearchRequests,
     });
     callback({
       chunkType: 'completed',
@@ -1166,6 +1174,7 @@ function responseFromAnthropic(value: JsonObject): GenerateResponse {
         : undefined,
       cachedTokens: usage.cache_read_input_tokens,
       cacheCreationTokens: usage.cache_creation_input_tokens,
+      webSearchRequests: usage.server_tool_use?.web_search_requests,
     }),
     finishReason: value.stop_reason,
     toolCalls: toolCalls.length ? toolCalls : undefined,
@@ -1192,12 +1201,14 @@ class GoogleEdgeProvider implements EdgeLanguageModel {
     let finishReason: string | undefined;
     let usage: JsonObject | undefined;
     const toolCalls: ToolCall[] = [];
-    // Grounding metadata arrives on the last chunk of a stream.
+    const searchQueries = new Set<string>();
+    // Grounding metadata can repeat across chunks.
     const citations: Citation[] = [];
     for await (const event of readSse(response)) {
       const value = JSON.parse(event.data) as JsonObject;
       const candidate = value.candidates?.[0];
       addGoogleCitations(citations, candidate);
+      addGoogleSearchQueries(searchQueries, candidate);
       for (const part of candidate?.content?.parts ?? []) {
         if (typeof part.text === 'string' && part.text) {
           text += part.text;
@@ -1223,7 +1234,7 @@ class GoogleEdgeProvider implements EdgeLanguageModel {
         id: '',
         model,
         text,
-        usage: usageFromGoogle(usage),
+        usage: usageFromGoogle(usage, searchQueries.size, model),
         finishReason,
         toolCalls: toolCalls.length ? toolCalls : undefined,
         citations: citations.length ? citations : undefined,
@@ -1341,11 +1352,13 @@ function responseFromGoogle(value: JsonObject, model: string): GenerateResponse 
     }));
   const citations: Citation[] = [];
   addGoogleCitations(citations, candidate);
+  const searchQueries = new Set<string>();
+  addGoogleSearchQueries(searchQueries, candidate);
   return compact({
     id: value.responseId ?? '',
     model: value.modelVersion ?? model,
     text,
-    usage: usageFromGoogle(value.usageMetadata),
+    usage: usageFromGoogle(value.usageMetadata, searchQueries.size, value.modelVersion ?? model),
     finishReason: candidate.finishReason,
     toolCalls: toolCalls.length ? toolCalls : undefined,
     citations: citations.length ? citations : undefined,
@@ -1429,13 +1442,21 @@ function parseJsonObject(value: string): JsonObject {
   }
 }
 
-function usageFromGoogle(usage: JsonObject | undefined): GenerateResponse['usage'] {
-  if (!usage) return undefined;
+function addGoogleSearchQueries(queries: Set<string>, candidate: JsonObject | undefined): void {
+  for (const query of candidate?.groundingMetadata?.webSearchQueries ?? []) {
+    if (typeof query === 'string' && query.trim()) queries.add(query);
+  }
+}
+
+function usageFromGoogle(usage: JsonObject | undefined, queryCount: number, model: string): GenerateResponse['usage'] {
+  const webSearchRequests = model.split('/').pop()?.startsWith('gemini-2') ? Math.min(queryCount, 1) : queryCount;
+  if (!usage && !webSearchRequests) return undefined;
   return compact({
-    promptTokens: usage.promptTokenCount,
-    completionTokens: usage.candidatesTokenCount,
-    totalTokens: usage.totalTokenCount,
-    cachedTokens: usage.cachedContentTokenCount,
+    promptTokens: usage?.promptTokenCount,
+    completionTokens: usage?.candidatesTokenCount,
+    totalTokens: usage?.totalTokenCount,
+    cachedTokens: usage?.cachedContentTokenCount,
+    webSearchRequests: webSearchRequests || undefined,
   });
 }
 

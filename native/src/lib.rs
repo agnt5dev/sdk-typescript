@@ -376,6 +376,7 @@ pub struct NativeCompleteActivationRequest {
     pub provider: String,
     pub model: String,
     pub cached_tokens: i64,
+    pub web_search_requests: Option<i64>,
     pub evidence: Vec<NativeActivationEvidence>,
 }
 
@@ -1006,6 +1007,7 @@ impl Worker {
                 provider: request.provider,
                 model: request.model,
                 cached_tokens: request.cached_tokens,
+                web_search_requests: request.web_search_requests.unwrap_or_default(),
             }),
             evidence: native_activation_evidence(request.evidence),
         };

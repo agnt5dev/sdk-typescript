@@ -131,6 +131,7 @@ export interface TokenUsage {
   totalTokens: number;
   cachedTokens?: number;
   cacheCreationTokens?: number;
+  webSearchRequests?: number;
 }
 
 /**
@@ -871,6 +872,7 @@ export class Agent {
         totalTokens: response.usage.totalTokens ?? response.usage.total_tokens ?? 0,
         cachedTokens: response.usage.cachedTokens ?? response.usage.cached_tokens ?? 0,
         cacheCreationTokens: response.usage.cacheCreationTokens ?? response.usage.cache_creation_tokens ?? 0,
+        webSearchRequests: response.usage.webSearchRequests ?? response.usage.web_search_requests,
       } : undefined,
       finishReason: response.finishReason ?? response.finish_reason,
       toolCalls: response.toolCalls ?? response.tool_calls,
@@ -1268,6 +1270,7 @@ export class Agent {
             inputTokens: usage?.promptTokens ?? 0,
             outputTokens: usage?.completionTokens ?? 0,
             totalTokens: usage?.totalTokens ?? 0,
+            webSearchRequests: usage?.webSearchRequests,
             durationMs: Date.now() - startMs,
           }),
         );
@@ -1430,6 +1433,7 @@ export class Agent {
             inputTokens: usage?.promptTokens ?? 0,
             outputTokens: usage?.completionTokens ?? 0,
             totalTokens: usage?.totalTokens ?? 0,
+            webSearchRequests: usage?.webSearchRequests,
             durationMs,
           }),
         );

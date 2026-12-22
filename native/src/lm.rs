@@ -909,6 +909,7 @@ pub struct JsTokenUsage {
     pub completion_tokens: Option<u32>,
     pub total_tokens: Option<u32>,
     pub cached_tokens: Option<u32>,
+    pub web_search_requests: Option<u32>,
     pub cache_creation_tokens: Option<u32>,
 }
 
@@ -919,6 +920,8 @@ impl From<TokenUsage> for JsTokenUsage {
             completion_tokens: usage.completion_tokens,
             total_tokens: usage.total_tokens,
             cached_tokens: usage.cached_tokens,
+            web_search_requests: (usage.web_search_requests > 0)
+                .then_some(usage.web_search_requests),
             cache_creation_tokens: usage.cache_creation_tokens,
         }
     }
