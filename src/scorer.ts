@@ -595,6 +595,9 @@ const AGENT_JUDGE_SYSTEM_PROMPT =
  *   - `temperature`: number, default 0.0.
  *   - `include_input`: bool, default false — include `request.input` in
  *     the prompt.
+ *   - `context_data` / `context`: what `{{context}}` holds in a
+ *     `prompt_template`. Default: the run's trace, without tool arguments
+ *     or results.
  *
  * Mirrors `sdk-core::eval::llm_judge` and `agnt5.eval.llm_judge` —
  * same default temperature, same default prompt, same JSON-response
@@ -624,7 +627,7 @@ export async function llmJudge(
     typeof cfg.system_prompt === 'string' ? cfg.system_prompt : LLM_JUDGE_DEFAULT_SYSTEM_PROMPT;
   const temperature = typeof cfg.temperature === 'number' ? cfg.temperature : 0.0;
   const includeInput = cfg.include_input === true;
-  const contextData = cfg.context_data ?? cfg.context;
+  const contextData = llmJudgeContext(request, cfg, promptTemplate);
   const choiceScoresResult = parseChoiceScores(cfg.choice_scores);
   if (choiceScoresResult.error) {
     return configFailure(choiceScoresResult.error);
@@ -710,6 +713,57 @@ export async function llmJudge(
     });
   }
   return parseLlmJudgeResponse(response.text ?? '', choiceScores);
+}
+
+/**
+ * What a judge reads of a run. The rest of `trace_eval_context` is IDs, storage
+ * references and the redaction policy.
+ */
+const JUDGE_TRACE_FIELDS = ['task', 'session', 'plan', 'execution_steps', 'features'];
+
+function isEmptyValue(value: any): boolean {
+  if (value === undefined || value === null || value === '') return true;
+  return typeof value === 'object' && Object.keys(value).length === 0;
+}
+
+/** Drop storage references and empty fields, which most of a trace step is. */
+function withoutEmptyFields(value: any): any {
+  if (Array.isArray(value)) return value.map(withoutEmptyFields);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => !key.endsWith('_ref'))
+      .map(([key, item]) => [key, withoutEmptyFields(item)])
+      .filter(([, item]) => !isEmptyValue(item)),
+  );
+}
+
+/**
+ * What `{{context}}` holds in an `llm_judge` prompt template.
+ *
+ * A configured context wins. Otherwise it is the run's trace, for a template
+ * that names it: which steps ran, in what order, and their errors.
+ */
+function llmJudgeContext(
+  request: ScorerRequest,
+  config: Record<string, any>,
+  promptTemplate: string,
+): any {
+  const configured = [config.context_data, config.context].find(value => !isEmptyValue(value));
+  if (configured !== undefined) return configured;
+  const trace = request.trace_eval_context;
+  if (
+    !templateReferencesSelector(promptTemplate, 'context')
+    || trace === null || typeof trace !== 'object' || Array.isArray(trace)
+  ) {
+    return config.context_data ?? config.context ?? null;
+  }
+  // The template picks its own fields, so leave them all in place.
+  if (/{{\s*context\./.test(promptTemplate)) return trace;
+  const steps = withoutEmptyFields(
+    Object.fromEntries(JUDGE_TRACE_FIELDS.map(key => [key, trace[key]])),
+  );
+  return truncateAgentJudgeEvidence(steps, maxEvidenceChars(config));
 }
 
 function formatJudgeValue(v: any): string {
@@ -1154,11 +1208,8 @@ function agentJudgeEvidence(
   if (allowedTools.length > 0) {
     evidence.allowed_tools = allowedTools;
   }
-  const maxEvidenceChars = typeof config.max_evidence_chars === 'number'
-    ? Math.max(1000, Math.min(200000, Math.trunc(config.max_evidence_chars)))
-    : 20000;
   const sources = Object.keys(evidence).sort();
-  return { evidence: truncateAgentJudgeEvidence(evidence, maxEvidenceChars), sources };
+  return { evidence: truncateAgentJudgeEvidence(evidence, maxEvidenceChars(config)), sources };
 }
 
 function goalSuccessEvidence(
@@ -1205,6 +1256,12 @@ function configStringList(config: Record<string, any>, ...keys: string[]): strin
     }
   }
   return values;
+}
+
+function maxEvidenceChars(config: Record<string, any>): number {
+  return typeof config.max_evidence_chars === 'number'
+    ? Math.max(1000, Math.min(200000, Math.trunc(config.max_evidence_chars)))
+    : 20000;
 }
 
 function truncateAgentJudgeEvidence(evidence: Record<string, any>, maxChars: number): Record<string, any> {
