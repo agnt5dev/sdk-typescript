@@ -76,6 +76,31 @@ describe('{{context}} in an llm_judge prompt template', () => {
     expect(context.evidence_excerpt).toHaveLength(20000);
   });
 
+  it('is the same when the template also picks a field', async () => {
+    const long = trace(...Array.from({ length: 2000 }, (_, i) => step(i, 'search', { arguments_ref: `s3://bucket/${i}` })));
+    for (const run of [RUN, long]) {
+      const both = await promptFor({ prompt_template: `{{context.features.tool_call_count}} ${prompt_template}` }, run);
+      expect(both).toBe(`${run.execution_steps.length} ${await promptFor({ prompt_template }, run)}`);
+      expect(both).not.toContain('s3://');
+    }
+  });
+
+  it('is cut when the template picks a long field', async () => {
+    const long = trace(...Array.from({ length: 2000 }, (_, i) => step(i, 'search')));
+    const prompt = await promptFor({
+      prompt_template: '{{context.execution_steps.1999.index}} TRACE:{{context.execution_steps}}',
+      max_evidence_chars: 5000,
+    }, long);
+    expect(prompt.startsWith('1999 ')).toBe(true);
+    expect(contextIn(prompt).truncated).toBe(true);
+    expect(contextIn(prompt).evidence_excerpt).toHaveLength(5000);
+  });
+
+  it('is a configuration error when the picked field is missing', async () => {
+    await expect(promptFor({ prompt_template: '{{context}} {{context.nope}}' }))
+      .rejects.toThrow(/variable not found.*context\.nope/);
+  });
+
   it.each([null, 'text', []])('is null for a run without a trace: %j', async missing => {
     expect(contextIn(await promptFor({ prompt_template }, missing))).toBeNull();
   });

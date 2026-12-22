@@ -739,10 +739,24 @@ function withoutEmptyFields(value: any): any {
 }
 
 /**
+ * A run's trace, as a prompt template reads it. `{{context}}` is `steps`.
+ * `{{context.field}}` picks from the whole `trace`, cut at `maxChars`.
+ */
+class TraceContext {
+  constructor(
+    readonly steps: any,
+    readonly trace: Record<string, any>,
+    readonly maxChars: number,
+  ) {}
+}
+
+/**
  * What `{{context}}` holds in an `llm_judge` prompt template.
  *
  * A configured context wins. Otherwise it is the run's trace, for a template
  * that names it: which steps ran, in what order, and their errors.
+ * `{{context.field}}` picks from the whole trace. Both are cut at
+ * `max_evidence_chars`.
  */
 function llmJudgeContext(
   request: ScorerRequest,
@@ -758,12 +772,11 @@ function llmJudgeContext(
   ) {
     return config.context_data ?? config.context ?? null;
   }
-  // The template picks its own fields, so leave them all in place.
-  if (/{{\s*context\./.test(promptTemplate)) return trace;
   const steps = withoutEmptyFields(
     Object.fromEntries(JUDGE_TRACE_FIELDS.map(key => [key, trace[key]])),
   );
-  return truncateAgentJudgeEvidence(steps, maxEvidenceChars(config));
+  const maxChars = maxEvidenceChars(config);
+  return new TraceContext(truncateAgentJudgeEvidence(steps, maxChars), trace, maxChars);
 }
 
 function formatJudgeValue(v: any): string {
@@ -934,6 +947,13 @@ function templateSelectedValue(values: Record<string, any>, selector: string): a
   const [root, ...parts] = selector.split('.');
   if (!(root in values)) throw new Error(selector);
   let value = values[root];
+  if (value instanceof TraceContext) {
+    if (parts.length === 0) return value.steps;
+    return truncateAgentJudgeEvidence(
+      templateSelectedValue({ [root]: value.trace }, selector),
+      value.maxChars,
+    );
+  }
   for (const part of parts) {
     if (!part) throw new Error(selector);
     if (value && typeof value === 'object' && !Array.isArray(value) && part in value) {
@@ -1264,8 +1284,8 @@ function maxEvidenceChars(config: Record<string, any>): number {
     : 20000;
 }
 
-function truncateAgentJudgeEvidence(evidence: Record<string, any>, maxChars: number): Record<string, any> {
-  let encoded: string;
+function truncateAgentJudgeEvidence(evidence: any, maxChars: number): any {
+  let encoded: string | undefined;
   try {
     encoded = JSON.stringify(evidence);
   } catch {
@@ -1275,7 +1295,8 @@ function truncateAgentJudgeEvidence(evidence: Record<string, any>, maxChars: num
       evidence_excerpt: String(evidence).slice(0, maxChars),
     };
   }
-  if (encoded.length <= maxChars) return evidence;
+  // JSON.stringify gives undefined for undefined.
+  if (encoded === undefined || encoded.length <= maxChars) return evidence;
   return {
     truncated: true,
     max_chars: maxChars,
