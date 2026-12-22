@@ -274,8 +274,10 @@ describe('LM edge fallback', () => {
       const options = { apiKey: 'test' };
       const openai = { status: 'completed', output: [
         { type: 'web_search_call', id: 'a', action: { type: 'search' } },
-        { type: 'web_search_call', id: 'b', action: { type: 'search' } },
-        { type: 'web_search_call', id: 'c', action: { type: 'open_page' } },
+        { type: 'web_search_call', id: 'b', status: 'completed' },
+        { type: 'web_search_call', id: 'c', status: 'in_progress' },
+        { type: 'web_search_call', id: 'd', status: 'completed', action: { type: 'open_page' } },
+        { type: 'web_search_call', id: 'e', status: 'completed', action: { type: 'find_in_page' } },
       ] };
       const anthropic = { usage: { server_tool_use: { web_search_requests: 2 } } };
       const google = { candidates: [{ groundingMetadata: { webSearchQueries: ['a', 'b', 'a', ''] } }] };

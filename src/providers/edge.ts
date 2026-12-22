@@ -888,7 +888,9 @@ function responseFromOpenAI(value: JsonObject): GenerateResponse {
   }
   const usage = value.usage;
   const webSearchRequests = new Set((value.output ?? [])
-    .filter((item: JsonObject) => item.type === 'web_search_call' && item.action?.type === 'search')
+    .filter((item: JsonObject) => item.type === 'web_search_call' && (
+      item.action?.type === 'search' || (item.action == null && item.status === 'completed')
+    ))
     .map((item: JsonObject) => item.id)).size;
   return compact({
     id: value.id ?? '',
