@@ -19,7 +19,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- Build the native worker on agnt5dev/sdk-core#90, which adds `WriteActivations` and the shared step write queue, pinned by commit. The pin moves to a tagged sdk-core release before this ships.
+- Update the native worker to SDK Core 0.7.2, which adds `WriteActivations` and the shared step write queue.
+
+### Fixed
+
+- An `llm_judge` whose prompt template uses `{{context}}` gets the run's trace: which steps ran, in what order, and their errors. It got `undefined` unless the judge was configured with a context, so a judge made in Studio couldn't see what the agent did. A configured context is still used first. The trace has no tool arguments or results, and is cut at `max_evidence_chars` (20,000 characters by default). `{{context.field}}` picks one value from the full trace, with the same limit.
 
 ## [0.13.3] - 2026-12-18
 

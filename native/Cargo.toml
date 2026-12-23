@@ -13,9 +13,7 @@ napi = { version = "2", features = ["async", "tokio_rt"] }
 napi-derive = "2"
 
 # Shared AGNT5 runtime foundation
-# Pinned by commit to agnt5dev/sdk-core#90 (WriteActivations and the shared
-# step write queue). This moves to a tagged sdk-core release before merge.
-agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "a3c5ec384aa6efcfb75ec3390eeadfaf0ce09125" }
+agnt5-sdk-core = "0.7.2"
 
 # Async runtime
 tokio = { version = "1.0", features = ["full"] }
