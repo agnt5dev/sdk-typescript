@@ -100,6 +100,8 @@ export interface TokenUsage {
   completionTokens?: number;
   totalTokens?: number;
   cachedTokens?: number;
+  /** Web search billing units observed in the provider response. */
+  webSearchRequests?: number;
   cacheCreationTokens?: number;
 }
 
@@ -1189,6 +1191,7 @@ export class LM {
         tokensIn: result.usage?.promptTokens ?? 0,
         tokensOut: result.usage?.completionTokens ?? 0,
         cachedTokens: result.usage?.cachedTokens,
+        ...(result.usage?.webSearchRequests ? { webSearchRequests: result.usage.webSearchRequests } : {}),
         provider: this.providerName,
         model,
       }),
@@ -1423,6 +1426,7 @@ export class LM {
         tokensIn: response.usage?.promptTokens ?? 0,
         tokensOut: response.usage?.completionTokens ?? 0,
         cachedTokens: response.usage?.cachedTokens,
+        ...(response.usage?.webSearchRequests ? { webSearchRequests: response.usage.webSearchRequests } : {}),
         latencyMs: Date.now() - started,
         provider: this.providerName,
         model,

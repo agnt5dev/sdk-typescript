@@ -237,6 +237,7 @@ export interface ActivationUsage {
   provider?: string;
   model?: string;
   cachedTokens?: number;
+  webSearchRequests?: number;
 }
 
 export interface ActivationEvidence {
@@ -394,6 +395,7 @@ export class NativeActivationTransport implements ActivationTransport {
         provider: usage.provider ?? '',
         model: usage.model ?? '',
         cachedTokens: usage.cachedTokens ?? 0,
+        ...(usage.webSearchRequests ? { webSearchRequests: usage.webSearchRequests } : {}),
         evidence,
       });
     } catch (error) {

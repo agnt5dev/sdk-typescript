@@ -268,6 +268,54 @@ describe('LM edge fallback', () => {
     });
   });
 
+  it.each(['openai', 'anthropic', 'google'] as const)(
+    'reports %s web search usage from JSON and streaming responses',
+    async provider => {
+      const options = { apiKey: 'test' };
+      const openai = { status: 'completed', output: [
+        { type: 'web_search_call', id: 'a', action: { type: 'search' } },
+        { type: 'web_search_call', id: 'b', status: 'completed' },
+        { type: 'web_search_call', id: 'c', status: 'in_progress' },
+        { type: 'web_search_call', id: 'd', status: 'completed', action: { type: 'open_page' } },
+        { type: 'web_search_call', id: 'e', status: 'completed', action: { type: 'find_in_page' } },
+      ] };
+      const anthropic = { usage: { server_tool_use: { web_search_requests: 2 } } };
+      const google = { candidates: [{ groundingMetadata: { webSearchQueries: ['a', 'b', 'a', ''] } }] };
+      const { lm, model, response, events } = {
+        openai: {
+          lm: LM.openai(options), model: 'openai/gpt-6-luna', response: openai,
+          events: [{ type: 'response.completed', response: openai }],
+        },
+        anthropic: {
+          lm: LM.anthropic(options), model: 'anthropic/claude-sonnet-5', response: anthropic,
+          events: [
+            { type: 'message_start', message: { usage: { input_tokens: 5 } } },
+            { type: 'message_delta', usage: anthropic.usage },
+            { type: 'message_delta', usage: { output_tokens: 1 } },
+          ],
+        },
+        google: {
+          lm: LM.google(options), model: 'google/gemini-3.5-flash', response: google,
+          events: [google, google],
+        },
+      }[provider];
+      const request = { model, messages: [{ role: 'user' as const, content: 'Search the web.' }] };
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(response))));
+      expect((await lm.generate(request)).usage?.webSearchRequests).toBe(2);
+
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(
+        events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''),
+      )));
+      const callback = vi.fn();
+      await lm.stream(request, callback);
+      expect(callback).toHaveBeenLastCalledWith(expect.objectContaining({
+        chunkType: 'completed', response: expect.objectContaining({
+          usage: expect.objectContaining({ webSearchRequests: 2 }),
+        }),
+      }));
+    },
+  );
+
   it('maps Gemini functions and hosted search on the edge path', async () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({
       responseId: 'gemini_123',

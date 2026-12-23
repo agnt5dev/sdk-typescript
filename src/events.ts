@@ -1067,6 +1067,7 @@ export function lmCompleted(
     outputTokens: number;
     totalTokens: number;
     cachedTokens?: number;
+    webSearchRequests?: number;
     durationMs: number;
     finishReason?: string;
     source?: string;
@@ -1082,6 +1083,7 @@ export function lmCompleted(
       output_tokens: String(opts.outputTokens),
       total_tokens: String(opts.totalTokens),
       cached_tokens: String(opts.cachedTokens ?? 0),
+      ...(opts.webSearchRequests ? { web_search_requests: String(opts.webSearchRequests) } : {}),
       duration_ms: String(opts.durationMs),
       ...captureMetadata(opts.source, opts.captureMode),
     }),
