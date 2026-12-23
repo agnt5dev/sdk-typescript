@@ -7,8 +7,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-23
+
 ### Added
 
+- `usage.webSearchRequests` counts the provider-hosted web searches a model call is billed for, from OpenAI, Anthropic and Google, on the native worker and on edge runtimes. The count also goes with the model call's completion event and its durable record, so a run's cost can include search fees. Google may leave uncited queries out of its response, so its count can be low.
 - Step writes. When the runtime offers `activation_writes_v1` and assigns a run with nothing recorded (`activations_recorded=none`), an ordinary durable step (`ctx.step`, string or declared) no longer calls `BeginActivation` before it runs and `CompleteActivation` or `FailActivation` after. The worker runs the step, then sends one `WriteActivations` write with the step's identity, the attempt it ran, its start time and its outcome, and the runtime records the same `started` and settled records in one append. Writes from every run on the worker share sdk-core's write queue, which batches them into calls and resends a write the runtime asks to retry.
   - A step still running after 1 s has its start written on its own, so it shows as running; its outcome follows once that write is answered. A child run started inside such a step first has its parent's start written; if the runtime doesn't record it, the parent step is begun with `BeginActivation` before the child starts. Model calls and tools inside a step don't need this.
   - When the runtime says the step already has a recorded state (`DECIDED`), or doesn't take step writes (`UNSUPPORTED`, or `UNIMPLEMENTED` from the call), the step goes to the classic calls. The output the body already produced is recorded only if `BeginActivation` admits the attempt that ran; a recorded result is returned in its place, and any other attempt runs the body again, as an ordinary retry would. This holds when an earlier send of the write may have landed, too, and then a long step whose start was written is begun again rather than settled under its start: the landed outcome is replayed, not sent a second time. The invocation then uses the classic calls for the rest of its steps. `REFUSED` raises the error the classic call would have.
@@ -19,7 +22,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Changed
 
-- Update the native worker to SDK Core 0.7.2, which adds `WriteActivations` and the shared step write queue.
+- Update the native worker to SDK Core 0.7.3, which adds `WriteActivations`, the shared step write queue and web search usage.
 
 ### Fixed
 

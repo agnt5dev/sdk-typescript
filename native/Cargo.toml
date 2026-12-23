@@ -1,6 +1,6 @@
 [package]
 name = "agnt5-sdk-native"
-version = "0.13.3"
+version = "0.14.0"
 edition = "2021"
 publish = false
 
@@ -13,9 +13,7 @@ napi = { version = "2", features = ["async", "tokio_rt"] }
 napi-derive = "2"
 
 # Shared AGNT5 runtime foundation
-# Pinned to the commit on sdk-core's main that reads provider web search usage.
-# Moves to a tagged sdk-core release.
-agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "178d94553711c009b89c0fd9ea1eeb4b0c007dc6" }
+agnt5-sdk-core = "0.7.3"
 
 # Async runtime
 tokio = { version = "1.0", features = ["full"] }
