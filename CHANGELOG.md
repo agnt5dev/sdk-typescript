@@ -7,6 +7,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+- Step writes. When the runtime offers `activation_writes_v1` and assigns a run with nothing recorded (`activations_recorded=none`), an ordinary durable step (`ctx.step`, string or declared) no longer calls `BeginActivation` before it runs and `CompleteActivation` or `FailActivation` after. The worker runs the step, then sends one `WriteActivations` write with the step's identity, the attempt it ran, its start time and its outcome, and the runtime records the same `started` and settled records in one append. Writes from every run on the worker share sdk-core's write queue, which batches them into calls and resends a write the runtime asks to retry.
+  - A step still running after 1 s has its start written on its own, so it shows as running; its outcome follows once that write is answered. A child run started inside such a step first has its parent's start written; if the runtime doesn't record it, the parent step is begun with `BeginActivation` before the child starts. Model calls and tools inside a step don't need this.
+  - When the runtime says the step already has a recorded state (`DECIDED`), or doesn't take step writes (`UNSUPPORTED`, or `UNIMPLEMENTED` from the call), the step goes to the classic calls. The output the body already produced is recorded only if `BeginActivation` admits the attempt that ran; a recorded result is returned in its place, and any other attempt runs the body again, as an ordinary retry would. This holds when an earlier send of the write may have landed, too, and then a long step whose start was written is begun again rather than settled under its start: the landed outcome is replayed, not sent a second time. The invocation then uses the classic calls for the rest of its steps. `REFUSED` raises the error the classic call would have.
+  - A runtime that doesn't take step writes turns them off for the worker session, with one warning in the log from sdk-core naming what triggered it; a session that registers again uses them if the runtime offers them. sdk-core's queue logs a `DECIDED` fallback at info; the SDK adds no line of its own.
+  - sdk-core's queue drops a waiting write once its caller stops waiting for the answer. The TypeScript SDK can't do that: a native call runs to completion once it starts, so a write handed to the queue is always sent, and the runtime decides it.
+  - A failed attempt the runtime leaves retry-ready is written again as the next attempt.
+  - A run assigned without the mark, such as a retry or a resume, model calls, tools, functions, children and timers always use the classic calls. `AGNT5_ACTIVATION_WRITES=classic` stops advertising the capability and keeps every step on the classic calls.
+
+### Changed
+
+- Update the native worker to SDK Core 0.7.2, which adds `WriteActivations` and the shared step write queue.
+
 ### Fixed
 
 - An `llm_judge` whose prompt template uses `{{context}}` gets the run's trace: which steps ran, in what order, and their errors. It got `undefined` unless the judge was configured with a context, so a judge made in Studio couldn't see what the agent did. A configured context is still used first. The trace has no tool arguments or results, and is cut at `max_evidence_chars` (20,000 characters by default). `{{context.field}}` picks one value from the full trace, with the same limit.
