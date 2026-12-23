@@ -13,6 +13,8 @@ napi = { version = "2", features = ["async", "tokio_rt"] }
 napi-derive = "2"
 
 # Shared AGNT5 runtime foundation
+# Pinned to the commit on sdk-core's main that reads provider web search usage.
+# Moves to a tagged sdk-core release.
 agnt5-sdk-core = { git = "https://github.com/agnt5dev/sdk-core.git", rev = "178d94553711c009b89c0fd9ea1eeb4b0c007dc6" }
 
 # Async runtime

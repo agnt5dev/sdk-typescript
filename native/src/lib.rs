@@ -11,13 +11,17 @@ use agnt5_sdk_core::worker::{Worker as CoreWorker, WorkerConfig};
 use agnt5_sdk_core::{JournalEventMessage, JournalEventQueue, RuntimeLagReporter};
 
 #[cfg(feature = "durable-activation-v1")]
+use agnt5_sdk_core::activation_writes::{
+    ActivationWriteQueue, ActivationWriteReply, RunWriteScope,
+};
+#[cfg(feature = "durable-activation-v1")]
 use agnt5_sdk_core::client::EngineClient;
 #[cfg(feature = "durable-activation-v1")]
-use agnt5_sdk_core::error::{ErrorCode as CoreErrorCode, SdkError};
+use agnt5_sdk_core::error::SdkError;
 #[cfg(feature = "durable-activation-v1")]
 use agnt5_sdk_core::pb::{
     activation_payload, ActivationEvidence, ActivationExternalOutcomeCertainty, ActivationPayload,
-    ActivationUsage, BeginActivationRequest, ChildActivationLinkage, CompleteActivationRequest,
+    ActivationUsage, ActivationWrite, BeginActivationRequest, CompleteActivationRequest,
     FailActivationRequest,
 };
 #[cfg(feature = "durable-activation-v1")]
@@ -219,6 +223,7 @@ mod memory;
 
 // Sandbox module (WasmSandbox + RemoteSandbox)
 mod sandbox;
+mod step_write_bridge;
 mod workflow_state;
 
 /// Worker configuration options
@@ -257,63 +262,28 @@ pub struct CheckpointBatchEvent {
 }
 
 #[cfg(feature = "durable-activation-v1")]
-const NATIVE_ACTIVATION_ERROR_PREFIX: &str = "AGNT5_ACTIVATION_ERROR:";
-
-#[cfg(feature = "durable-activation-v1")]
-fn native_activation_error_code(code: CoreErrorCode) -> &'static str {
-    match code {
-        CoreErrorCode::DurabilityUnavailable => "DURABILITY_UNAVAILABLE",
-        CoreErrorCode::NondeterministicReplay => "NON_DETERMINISTIC_REPLAY",
-        CoreErrorCode::StaleAuthority => "STALE_AUTHORITY",
-        CoreErrorCode::ActivationCancelled => "CANCELLED",
-        CoreErrorCode::ActivationContended => "CONTENDED",
-        CoreErrorCode::PayloadConflict => "PAYLOAD_CONFLICT",
-        CoreErrorCode::IllegalTransition => "ILLEGAL_TRANSITION",
-        CoreErrorCode::StateVersionConflict => "STATE_VERSION_CONFLICT",
-        CoreErrorCode::RequiredChildUnresolved => "REQUIRED_CHILD_UNRESOLVED",
-        CoreErrorCode::InvalidInput
-        | CoreErrorCode::InvalidMessage
-        | CoreErrorCode::InvalidState => "INVALID_ARGUMENT",
-        _ => "UNKNOWN_OUTCOME",
-    }
-}
-
-#[cfg(feature = "durable-activation-v1")]
 fn native_activation_bridge_error(
     code: &str,
     message: impl Into<String>,
     activation_id: &str,
     attempt: u32,
 ) -> napi::Error {
-    let payload = serde_json::json!({
-        "code": code,
-        "message": message.into(),
-        "activationId": activation_id,
-        "attempt": attempt,
-    });
-    napi::Error::new(
-        napi::Status::GenericFailure,
-        format!("{NATIVE_ACTIVATION_ERROR_PREFIX}{payload}"),
-    )
+    napi_bridge_error(step_write_bridge::BridgeError::new(
+        code,
+        message,
+        activation_id,
+        attempt,
+    ))
+}
+
+#[cfg(feature = "durable-activation-v1")]
+fn napi_bridge_error(error: step_write_bridge::BridgeError) -> napi::Error {
+    napi::Error::new(napi::Status::GenericFailure, error.reason())
 }
 
 #[cfg(feature = "durable-activation-v1")]
 fn native_activation_error(error: SdkError) -> napi::Error {
-    let code = native_activation_error_code(error.code());
-    let (message, activation_id, attempt) = match error {
-        SdkError::Activation {
-            message,
-            activation_id,
-            attempt,
-            ..
-        } => (
-            message,
-            activation_id.unwrap_or_default(),
-            attempt.unwrap_or_default(),
-        ),
-        other => (other.to_string(), String::new(), 0),
-    };
-    native_activation_bridge_error(code, message, &activation_id, attempt)
+    napi_bridge_error(error.into())
 }
 
 #[cfg(feature = "durable-activation-v1")]
@@ -421,6 +391,60 @@ pub struct NativeActivationFailureReceipt {
     pub accepted_journal_offset: String,
     pub status: String,
     pub replayed: bool,
+}
+
+/// One ordinary step, recorded with one `WriteActivations` write after it ran.
+/// With no outcome it records only that the step started (the late begin of a
+/// step still running).
+#[cfg(feature = "durable-activation-v1")]
+#[napi(object)]
+pub struct NativeActivationWrite {
+    pub begin: NativeBeginActivationRequest,
+    pub attempt: u32,
+    pub started_at_ms: i64,
+    pub completed: Option<NativeStepWriteCompletion>,
+    pub failed: Option<NativeStepWriteFailure>,
+}
+
+#[cfg(feature = "durable-activation-v1")]
+#[napi(object)]
+pub struct NativeStepWriteCompletion {
+    pub output: Buffer,
+    pub output_digest: Buffer,
+    pub latency_ms: i64,
+}
+
+#[cfg(feature = "durable-activation-v1")]
+#[napi(object)]
+pub struct NativeStepWriteFailure {
+    pub error_code: String,
+    pub error_data: Buffer,
+    pub retryable: bool,
+    pub latency_ms: i64,
+}
+
+/// What the runtime did with one step write. `outcome` is the wire outcome
+/// without its prefix (`WRITTEN`, `REPLAYED`, `DECIDED`, `REFUSED`), or
+/// `UNSUPPORTED` when the runtime doesn't take step writes from this worker
+/// session. sdk-core's queue resends `RETRY` and `NOT_ATTEMPTED` itself.
+#[cfg(feature = "durable-activation-v1")]
+#[napi(object)]
+pub struct NativeActivationWriteResult {
+    pub outcome: String,
+    pub activation_id: String,
+    pub attempt: u32,
+    pub accepted_journal_offset: String,
+    pub status: String,
+    pub fence_token: Option<Buffer>,
+    /// What `BeginActivation` would answer, for `DECIDED`.
+    pub decision: Option<NativeActivationDecision>,
+    /// The activation error code, for `REFUSED`.
+    pub error_code: Option<String>,
+    pub message: Option<String>,
+    /// For `UNSUPPORTED`: an earlier send of the write got `RETRY`, no answer
+    /// or a timeout, so it may have been recorded. TypeScript records the
+    /// step with the classic calls either way; the classic begin decides.
+    pub maybe_written: bool,
 }
 
 /// Component type enum matching protobuf
@@ -652,6 +676,10 @@ pub struct Worker {
     emit_worker: Arc<StdMutex<Option<CoreWorker>>>,
     #[cfg(feature = "durable-activation-v1")]
     activation_adapter: Arc<TokioMutex<Option<ActivationAdapter>>>,
+    /// The worker's one step write queue, shared by every run so their writes
+    /// go out together. Started on the first write.
+    #[cfg(feature = "durable-activation-v1")]
+    activation_writes: Arc<tokio::sync::OnceCell<ActivationWriteQueue>>,
 }
 
 #[cfg(feature = "durable-activation-v1")]
@@ -674,11 +702,7 @@ impl Worker {
     async fn connected_activation_adapter(&self) -> napi::Result<ActivationAdapter> {
         let mut adapter = self.activation_adapter.lock().await;
         if adapter.is_none() {
-            let endpoint = self
-                .config
-                .engine_endpoint
-                .clone()
-                .unwrap_or_else(|| self.config.coordinator_endpoint.clone());
+            let endpoint = self.engine_endpoint();
             let client = EngineClient::connect(&endpoint)
                 .await
                 .map_err(native_activation_error)?;
@@ -690,6 +714,29 @@ impl Worker {
             .as_ref()
             .expect("activation adapter initialized")
             .clone())
+    }
+
+    fn engine_endpoint(&self) -> String {
+        self.config
+            .engine_endpoint
+            .clone()
+            .unwrap_or_else(|| self.config.coordinator_endpoint.clone())
+    }
+
+    /// The shared step write queue, connected on first use. The queue keeps
+    /// its own engine client, so its calls never wait on the classic calls'
+    /// connection.
+    async fn activation_write_queue(&self) -> napi::Result<ActivationWriteQueue> {
+        let endpoint = self.engine_endpoint();
+        self.activation_writes
+            .get_or_try_init(|| async move {
+                let client = EngineClient::connect(&endpoint)
+                    .await
+                    .map_err(native_activation_error)?;
+                Ok::<_, napi::Error>(ActivationWriteQueue::new(Arc::new(TokioMutex::new(client))))
+            })
+            .await
+            .cloned()
     }
 
     /// Runs one activation call and turns a panic inside it into an activation
@@ -772,6 +819,36 @@ impl Worker {
         )
         .await
     }
+
+    /// Record one ordinary step with a `WriteActivations` write, through the
+    /// worker's shared queue. The queue resends a write the runtime asks to
+    /// retry or didn't attempt, so the answer is `WRITTEN`, `REPLAYED`,
+    /// `DECIDED`, `REFUSED` or `UNSUPPORTED`; a write it gives up on fails
+    /// with `UNKNOWN_OUTCOME`, naming the run, step, attempts and last cause.
+    #[napi]
+    pub async fn write_activation(
+        &self,
+        write: NativeActivationWrite,
+    ) -> Result<NativeActivationWriteResult> {
+        let run_id = write.begin.run_id.clone();
+        self.guard_activation_panic(
+            "write_activation",
+            &run_id,
+            self.write_activation_unguarded(write),
+        )
+        .await
+    }
+
+    /// Whether the runtime said it doesn't take step writes from this worker
+    /// session. A step that would use one then begins with the classic call
+    /// instead of running first. A session that registers again gets a new
+    /// ID, so writes come back on once a new session negotiates them.
+    #[napi]
+    pub fn activation_writes_unsupported(&self, worker_session_id: String) -> bool {
+        self.activation_writes
+            .get()
+            .is_some_and(|queue| queue.is_unsupported_for(&worker_session_id))
+    }
 }
 
 /// Awaits `call`, returning the message of any panic raised while polling it.
@@ -817,131 +894,43 @@ fn native_activation_evidence(entries: Vec<NativeActivationEvidence>) -> Vec<Act
 fn native_activation_decision(
     decision: ActivationDecision,
 ) -> napi::Result<NativeActivationDecision> {
-    match decision {
-        ActivationDecision::Execute(receipt) => Ok(NativeActivationDecision {
-            kind: "EXECUTE".to_string(),
-            activation_id: receipt.activation_id,
-            attempt: receipt.attempt,
-            accepted_journal_offset: receipt.accepted_journal_offset.to_string(),
-            fence_token: Some(receipt.fence_token.into()),
-            replay_output: None,
-            message: None,
-        }),
-        ActivationDecision::Replay(receipt) => {
-            let replay_output = match receipt.result.value {
-                Some(activation_payload::Value::InlineData(value)) => value,
-                Some(activation_payload::Value::Reference(_)) => {
-                    return Err(native_activation_bridge_error(
-                        "REFERENCE_REQUIRED",
-                        "TypeScript activation replay does not yet support referenced payloads",
-                        &receipt.activation_id,
-                        receipt.attempt,
-                    ));
-                }
-                None => {
-                    return Err(native_activation_bridge_error(
-                        "UNKNOWN_OUTCOME",
-                        "activation replay receipt has no canonical payload",
-                        &receipt.activation_id,
-                        receipt.attempt,
-                    ));
-                }
-            };
-            Ok(NativeActivationDecision {
-                kind: "REPLAY".to_string(),
-                activation_id: receipt.activation_id,
-                attempt: receipt.attempt,
-                accepted_journal_offset: receipt.accepted_journal_offset.to_string(),
-                fence_token: None,
-                replay_output: Some(replay_output.into()),
-                message: None,
-            })
-        }
-        ActivationDecision::Wait {
-            activation_id,
-            receipt,
-        } => Ok(NativeActivationDecision {
-            kind: "WAIT".to_string(),
-            activation_id,
-            attempt: receipt.attempt,
-            accepted_journal_offset: receipt.accepted_journal_offset.to_string(),
-            fence_token: None,
-            replay_output: None,
-            message: Some("activation attempt is owned by another worker session".to_string()),
-        }),
-        ActivationDecision::Conflict {
-            activation_id,
-            receipt,
-        } => Ok(NativeActivationDecision {
-            kind: "CONFLICT".to_string(),
-            activation_id,
-            attempt: 0,
-            accepted_journal_offset: "0".to_string(),
-            fence_token: None,
-            replay_output: None,
-            message: Some(receipt.message),
-        }),
-        ActivationDecision::Cancelled {
-            activation_id,
-            attempt,
-            accepted_journal_offset,
-        } => Ok(NativeActivationDecision {
-            kind: "CANCELLED".to_string(),
-            activation_id,
-            attempt,
-            accepted_journal_offset: accepted_journal_offset.to_string(),
-            fence_token: None,
-            replay_output: None,
-            message: Some("activation is cancelled".to_string()),
-        }),
-        ActivationDecision::UnknownOutcome {
-            activation_id,
-            receipt,
-        } => Ok(NativeActivationDecision {
-            kind: "UNKNOWN_OUTCOME".to_string(),
-            activation_id,
-            attempt: 0,
-            accepted_journal_offset: receipt.accepted_journal_offset.to_string(),
-            fence_token: None,
-            replay_output: None,
-            message: Some(receipt.error_code),
-        }),
-        // A decision this binding doesn't handle yet, such as the tool
-        // policy's APPROVAL_REQUIRED and DENIED in newer sdk-core releases.
-        // This worker never advertises tool_policy_v1, so the runtime doesn't
-        // send them; refuse one rather than run a call the runtime held.
-        #[allow(unreachable_patterns)]
-        _ => Err(native_activation_bridge_error(
-            "UNSUPPORTED_DECISION",
-            "the runtime returned an activation decision this TypeScript SDK doesn't support",
-            "",
-            0,
-        )),
-    }
+    step_write_bridge::decision_fields(decision)
+        .map(Into::into)
+        .map_err(napi_bridge_error)
+}
+
+#[cfg(feature = "durable-activation-v1")]
+fn native_begin_request(request: NativeBeginActivationRequest) -> BeginActivationRequest {
+    step_write_bridge::begin_request(request.into())
+}
+
+#[cfg(feature = "durable-activation-v1")]
+fn native_activation_write(write: NativeActivationWrite) -> napi::Result<ActivationWrite> {
+    step_write_bridge::activation_write(write.into()).map_err(napi_bridge_error)
+}
+
+#[cfg(feature = "durable-activation-v1")]
+fn native_activation_write_result(
+    reply: ActivationWriteReply,
+) -> napi::Result<NativeActivationWriteResult> {
+    step_write_bridge::write_result(reply)
+        .map(Into::into)
+        .map_err(napi_bridge_error)
 }
 
 #[cfg(feature = "durable-activation-v1")]
 fn native_activation_status(status: agnt5_sdk_core::pb::ActivationStatus) -> &'static str {
-    match status {
-        agnt5_sdk_core::pb::ActivationStatus::Active => "ACTIVE",
-        agnt5_sdk_core::pb::ActivationStatus::RetryReady => "RETRY_READY",
-        agnt5_sdk_core::pb::ActivationStatus::Completed => "COMPLETED",
-        agnt5_sdk_core::pb::ActivationStatus::Failed => "FAILED",
-        agnt5_sdk_core::pb::ActivationStatus::Suspended => "SUSPENDED",
-        agnt5_sdk_core::pb::ActivationStatus::Cancelled => "CANCELLED",
-        agnt5_sdk_core::pb::ActivationStatus::UnknownOutcome => "UNKNOWN_OUTCOME",
-        agnt5_sdk_core::pb::ActivationStatus::Unspecified => "UNSPECIFIED",
-    }
+    step_write_bridge::activation_status_name(status)
 }
 
+// Each napi value is copied field for field into or out of its plain
+// counterpart in `step_write_bridge`, where the mapping to sdk-core's
+// messages is tested.
+
 #[cfg(feature = "durable-activation-v1")]
-impl Worker {
-    async fn begin_activation_unguarded(
-        &self,
-        request: NativeBeginActivationRequest,
-    ) -> Result<NativeActivationDecision> {
-        self.flush_activation_boundary(&request.run_id).await?;
-        let request = BeginActivationRequest {
+impl From<NativeBeginActivationRequest> for step_write_bridge::BeginFields {
+    fn from(request: NativeBeginActivationRequest) -> Self {
+        Self {
             project_id: request.project_id,
             run_id: request.run_id,
             parent_activation_id: request.parent_activation_id,
@@ -953,7 +942,7 @@ impl Worker {
             worker_session_id: request.worker_session_id,
             run_authority: request.run_authority.to_vec(),
             lease_authority: request.lease_authority.to_vec(),
-            child: request.child.map(|child| ChildActivationLinkage {
+            child: request.child.map(|child| step_write_bridge::ChildFields {
                 child_key: child.child_key,
                 child_run_id: child.child_run_id,
                 child_session_id: child.child_session_id,
@@ -961,23 +950,107 @@ impl Worker {
                 join_policy: child.join_policy,
             }),
             display_name: request.display_name,
-            input_data: request
-                .input_data
-                .map(|data| data.to_vec())
-                .unwrap_or_default(),
-            display_parent_correlation_id: request
-                .display_parent_correlation_id
-                .unwrap_or_default(),
-            // Fields newer sdk-core releases add, such as the tool policy's
-            // requires_confirmation, keep their defaults.
-            ..Default::default()
-        };
+            input_data: request.input_data.map(|data| data.to_vec()),
+            display_parent_correlation_id: request.display_parent_correlation_id,
+        }
+    }
+}
+
+#[cfg(feature = "durable-activation-v1")]
+impl From<NativeActivationWrite> for step_write_bridge::StepWriteFields {
+    fn from(write: NativeActivationWrite) -> Self {
+        Self {
+            begin: write.begin.into(),
+            attempt: write.attempt,
+            started_at_ms: write.started_at_ms,
+            completed: write
+                .completed
+                .map(|completed| step_write_bridge::CompletionFields {
+                    output: completed.output.to_vec(),
+                    output_digest: completed.output_digest.to_vec(),
+                    latency_ms: completed.latency_ms,
+                }),
+            failed: write.failed.map(|failed| step_write_bridge::FailureFields {
+                error_code: failed.error_code,
+                error_data: failed.error_data.to_vec(),
+                retryable: failed.retryable,
+                latency_ms: failed.latency_ms,
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "durable-activation-v1")]
+impl From<step_write_bridge::DecisionFields> for NativeActivationDecision {
+    fn from(decision: step_write_bridge::DecisionFields) -> Self {
+        Self {
+            kind: decision.kind,
+            activation_id: decision.activation_id,
+            attempt: decision.attempt,
+            accepted_journal_offset: decision.accepted_journal_offset,
+            fence_token: decision.fence_token.map(Into::into),
+            replay_output: decision.replay_output.map(Into::into),
+            message: decision.message,
+        }
+    }
+}
+
+#[cfg(feature = "durable-activation-v1")]
+impl From<step_write_bridge::WriteResultFields> for NativeActivationWriteResult {
+    fn from(result: step_write_bridge::WriteResultFields) -> Self {
+        Self {
+            outcome: result.outcome,
+            activation_id: result.activation_id,
+            attempt: result.attempt,
+            accepted_journal_offset: result.accepted_journal_offset,
+            status: result.status,
+            fence_token: result.fence_token.map(Into::into),
+            decision: result.decision.map(Into::into),
+            error_code: result.error_code,
+            message: result.message,
+            maybe_written: result.maybe_written,
+        }
+    }
+}
+
+#[cfg(feature = "durable-activation-v1")]
+impl Worker {
+    async fn begin_activation_unguarded(
+        &self,
+        request: NativeBeginActivationRequest,
+    ) -> Result<NativeActivationDecision> {
+        self.flush_activation_boundary(&request.run_id).await?;
+        let request = native_begin_request(request);
         let mut adapter = self.connected_activation_adapter().await?;
         let decision = adapter
             .begin(request)
             .await
             .map_err(native_activation_error)?;
         native_activation_decision(decision)
+    }
+
+    async fn write_activation_unguarded(
+        &self,
+        write: NativeActivationWrite,
+    ) -> Result<NativeActivationWriteResult> {
+        // Lifecycle events the run emitted go first, as before every other
+        // durable write for the run.
+        self.flush_activation_boundary(&write.begin.run_id).await?;
+        let write = native_activation_write(write)?;
+        let begin = write.begin.as_ref().expect("step write carries its begin");
+        let scope = RunWriteScope {
+            worker_session_id: begin.worker_session_id.clone(),
+            project_id: begin.project_id.clone(),
+            run_id: begin.run_id.clone(),
+            run_authority: begin.run_authority.clone(),
+            lease_authority: begin.lease_authority.clone(),
+        };
+        let queue = self.activation_write_queue().await?;
+        let reply = queue
+            .submit(scope, write)
+            .await
+            .map_err(native_activation_error)?;
+        native_activation_write_result(reply)
     }
 
     async fn complete_activation_unguarded(
@@ -1148,6 +1221,8 @@ impl Worker {
             emit_worker: Arc::new(StdMutex::new(Some(emit_worker))),
             #[cfg(feature = "durable-activation-v1")]
             activation_adapter: Arc::new(TokioMutex::new(None)),
+            #[cfg(feature = "durable-activation-v1")]
+            activation_writes: Arc::new(tokio::sync::OnceCell::new()),
         })
     }
 
@@ -2408,7 +2483,9 @@ mod tests {
     #[test]
     fn preserves_required_child_activation_error_code() {
         assert_eq!(
-            native_activation_error_code(CoreErrorCode::RequiredChildUnresolved),
+            step_write_bridge::activation_error_code(
+                agnt5_sdk_core::error::ErrorCode::RequiredChildUnresolved
+            ),
             "REQUIRED_CHILD_UNRESOLVED"
         );
     }
