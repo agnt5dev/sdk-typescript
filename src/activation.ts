@@ -1196,7 +1196,8 @@ export class ActivationClient {
    *
    * `beforeChild` records the start at once, for a child run that needs its
    * parent active. If the runtime doesn't record it under this attempt, the
-   * step is begun with the classic call instead. `stop` cancels the timer
+   * step is begun with the classic call instead, and if that begin fails too,
+   * `beforeChild` rejects and the child never begins. `stop` cancels the timer
    * and says how the start was recorded, if it was.
    */
   private scheduleLateBegin(
@@ -1239,16 +1240,22 @@ export class ActivationClient {
         // parent inactive. Begin the step with the classic call. A begin that
         // doesn't admit it isn't kept: the child's own begin goes ahead and
         // the runtime decides it, and this step's outcome write later gets
-        // the same decision.
+        // the same decision. A begin that fails fails the child call, since
+        // the runtime may not have the parent as active; the next child
+        // begins the step again.
         classic ??= this.begin(request).then(
           decision => (decision.kind === 'EXECUTE' ? decision : undefined),
-          () => undefined,
+          error => {
+            classic = undefined;
+            throw error;
+          },
         );
         await classic;
       },
       stop: async () => {
         clearTimeout(timer);
-        const decision = await classic;
+        // The child call already raised a begin that failed.
+        const decision = await classic?.catch(() => undefined);
         if (decision) return { kind: 'classic', decision };
         const result = await sent;
         return result && started(result) ? { kind: 'written', result } : undefined;

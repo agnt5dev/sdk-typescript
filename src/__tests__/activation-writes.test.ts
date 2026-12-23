@@ -609,6 +609,25 @@ describe('step writes', () => {
     });
 
     it.each([
+      ['an error', () => { throw new Error('connection reset'); }],
+      ['REFUSED', () => ({ outcome: 'REFUSED' as const, errorCode: 'INVALID_ARGUMENT', message: 'no' })],
+    ] as const)('writes the outcome of a long step whose start write answers %s', async (_name, answer) => {
+      const transport = new WriteTransport([answer as Answer]);
+      const body = heldBody('long');
+      const execute = vi.fn(body.run);
+      const running = writing(transport, { lateBeginAfterMs: 1000 }).run(request(), execute, runOptions());
+      await until(body.started);
+      await vi.advanceTimersByTimeAsync(1000);
+      await until(() => transport.writes.length === 1);
+      body.finish();
+      await expect(running).resolves.toMatchObject({ result: 'long' });
+      expect(execute).toHaveBeenCalledOnce();
+      expect(transport.writes).toHaveLength(2);
+      expect(transport.writes[1].completed).toBeDefined();
+      expect(transport.beginRequests).toHaveLength(0);
+    });
+
+    it.each([
       ['DECIDED', (_write: ActivationWrite, id: string) => ({
         outcome: 'DECIDED' as const,
         decision: { kind: 'EXECUTE' as const, activationId: id, attempt: 1, acceptedJournalOffset: 9n },
@@ -703,6 +722,79 @@ describe('step writes', () => {
       expect(transport.beginRequests.map(value => value.kind)).toEqual([ActivationKind.Step, ActivationKind.Child]);
       expect(transport.writes).toHaveLength(2);
       expect(transport.writes[1].completed).toBeDefined();
+    });
+
+    describe('when the parent step cannot be started', () => {
+      /** The parent's start write gets no answer, and its classic begin fails `failures` times. */
+      async function unstartableParent(failures: number) {
+        const transport = new WriteTransport([() => { throw new Error('connection reset'); }]);
+        const parent = request();
+        const parentId = await idOf(parent);
+        const begin = transport.begin.bind(transport);
+        let left = failures;
+        transport.begin = async value => {
+          const decision = await begin(value);
+          if (value.kind === ActivationKind.Step && left > 0) {
+            left -= 1;
+            throw new ActivationError(ActivationErrorCode.UnknownOutcome, 'runtime unreachable', parentId);
+          }
+          return decision;
+        };
+        return { transport, parent, child: childRequest(parentId), client: writing(transport) };
+      }
+
+      it('fails the child call, and never begins the child or runs its body', async () => {
+        const { transport, parent, child, client } = await unstartableParent(Infinity);
+        const childBody = vi.fn(() => 'child result');
+        await expect(client.run(parent, async () => (await client.run(child, childBody, runOptions())).result, runOptions()))
+          .rejects.toMatchObject({ code: ActivationErrorCode.UnknownOutcome, message: expect.stringContaining('runtime unreachable') });
+        expect(childBody).not.toHaveBeenCalled();
+        expect(transport.beginRequests.map(value => value.kind)).toEqual([ActivationKind.Step]);
+        // Only the start went: the runtime resolves the step, as it does when
+        // the child's own begin has no answer.
+        expect(transport.writes).toHaveLength(1);
+      });
+
+      it('writes the outcome of a step that handles the failed child call', async () => {
+        const { transport, parent, child, client } = await unstartableParent(Infinity);
+        const execute = vi.fn(async () => {
+          try {
+            return (await client.run(child, () => 'child result', runOptions())).result;
+          } catch {
+            return 'without the child';
+          }
+        });
+        await expect(client.run(parent, execute, runOptions())).resolves.toMatchObject({ result: 'without the child' });
+        expect(execute).toHaveBeenCalledOnce();
+        expect(transport.writes).toHaveLength(2);
+        expect(transport.writes[1].completed).toBeDefined();
+        expect(transport.completeRequests).toHaveLength(0);
+      });
+
+      it('begins the parent again for the next child call', async () => {
+        const { transport, parent, child, client } = await unstartableParent(1);
+        const response = await client.run(parent, async () => {
+          await expect(client.run(child, () => 'first', runOptions())).rejects.toThrow('runtime unreachable');
+          return (await client.run(child, () => 'second', runOptions())).result;
+        }, runOptions());
+        expect(response.result).toBe('second');
+        expect(transport.beginRequests.map(value => value.kind))
+          .toEqual([ActivationKind.Step, ActivationKind.Step, ActivationKind.Child]);
+        // The parent settles under the begin that admitted it.
+        expect(transport.writes).toHaveLength(1);
+        expect(transport.completeRequests.map(value => value.activationId)).toContain(await idOf(parent));
+      });
+
+      it('fails every child call waiting on the same begin', async () => {
+        const { transport, parent, child, client } = await unstartableParent(1);
+        const other = { ...child, stableKey: 'child:other' };
+        const settled = await client.run(parent, async () => {
+          const calls = await Promise.allSettled([child, other].map(value => client.run(value, () => 'child', runOptions())));
+          return calls.map(call => call.status);
+        }, runOptions());
+        expect(settled.result).toEqual(['rejected', 'rejected']);
+        expect(transport.beginRequests.map(value => value.kind)).toEqual([ActivationKind.Step]);
+      });
     });
 
     it('does not write the parent start early for a model call inside it', async () => {
