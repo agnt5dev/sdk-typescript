@@ -167,6 +167,27 @@ describe('LM durable activation', () => {
     expect(generate).toHaveBeenCalledOnce();
   });
 
+  it('sends kept reasoning to the model and leaves it out of the shown record', async () => {
+    generate.mockClear();
+    const transport = new ModelActivationTransport();
+    const context = durableContext(transport);
+    const providerData = { anthropic: { layout: [{ type: 'thinking', thinking: '', signature: 'sig-1' }] } };
+
+    await runWithContext({ runId: context.runId, executionContext: context }, () => LM.openai().generate({
+      model: 'openai/gpt-4o-mini',
+      messages: [
+        { role: 'user', content: 'Weather?' },
+        { role: 'assistant', content: '', toolCalls: [{ id: 'call-1', name: 'weather', arguments: '{}', providerData }] },
+        { role: 'user', content: '20C', toolCallId: 'call-1' },
+      ],
+    }));
+
+    expect(JSON.parse(generate.mock.calls[0][0].messages[1].toolCalls[0].providerData)).toEqual(providerData);
+    const shown = new TextDecoder().decode(transport.beginRequests[0].inputData);
+    expect(shown).toContain('call-1');
+    expect(shown).not.toContain('sig-1');
+  });
+
   it('replays an accepted final without another provider call', async () => {
     generate.mockClear();
     const transport = new ModelActivationTransport({

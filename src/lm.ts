@@ -654,7 +654,12 @@ function nativeLmError(error: unknown): unknown {
  * its media type, filename and size but not its bytes, which would render
  * as one JSON key per byte and crowd out the rest of the record.
  */
-function messageForRecord(message: Message): unknown {
+function messageForRecord(original: Message): unknown {
+  // A provider's own state, such as encrypted reasoning, says nothing to a
+  // reader and can push the record past its size limit.
+  const message = original.toolCalls?.some(call => call.providerData !== undefined)
+    ? { ...original, toolCalls: original.toolCalls.map(({ providerData: _state, ...call }) => call) }
+    : original;
   if (!Array.isArray(message.content)) return message;
   return {
     ...message,
