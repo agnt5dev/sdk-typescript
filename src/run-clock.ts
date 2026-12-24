@@ -4,6 +4,7 @@ import {
   ActivationKind,
   ActivationRecoveryPolicy,
   activationRequestFromContext,
+  currentActivation,
   nextActivationOrdinal,
 } from './activation.js';
 import { decodeCheckpointOutput, encodeCheckpointOutput } from './activation-output.js';
@@ -62,15 +63,15 @@ export class RunClock {
   }
 }
 
-const enclosingStep = new AsyncLocalStorage<{ path: string; reads: number }>();
+const enclosingStep = new AsyncLocalStorage<{ path: string; reads: number; activation: unknown }>();
 
 /**
  * Run a step's body with a count of its own for the reads inside it. A replayed
  * step skips its body, which must not shift the reads after it. Only for steps
- * remembered by name: an activation keeps its own count.
+ * remembered by name, or by an entity: an activation keeps its own count.
  */
 export function runCountingReads<T>(path: string, body: () => T): T {
-  return enclosingStep.run({ path, reads: 0 }, body);
+  return enclosingStep.run({ path, reads: 0, activation: currentActivation() }, body);
 }
 
 const callingRun = new AsyncLocalStorage<{ now(): Promise<Date> }>();
@@ -109,9 +110,14 @@ export async function readRunTime(
     }
     return instant(clock.read());
   }
+  // A step that began inside the entity's step has its own activation, and count.
+  const step = enclosingStep.getStore();
+  const position = step && step.activation === currentActivation()
+    ? positionIn(step)
+    : `${NAMESPACE}:${nextActivationOrdinal(NAMESPACE) ?? clock.nextOrdinal()}`;
   const request = await activationRequestFromContext(ctx, {
     kind: ActivationKind.Step,
-    stableKey: `${NAMESPACE}:${nextActivationOrdinal(NAMESPACE) ?? clock.nextOrdinal()}`,
+    stableKey: position,
     input: null,
     recoveryPolicy: ActivationRecoveryPolicy.DurableSteps,
     displayName: 'now',
@@ -130,9 +136,11 @@ export async function readRunTimeByName(
   record: (name: string, read: () => string) => Promise<string>,
 ): Promise<Date> {
   const step = enclosingStep.getStore();
-  const name = step ? `${step.path}/${NAMESPACE}:${step.reads++}` : `${NAMESPACE}:${clock.nextOrdinal()}`;
+  const name = step ? positionIn(step) : `${NAMESPACE}:${clock.nextOrdinal()}`;
   return observed(clock, await record(name, () => String(clock.read())));
 }
+
+const positionIn = (step: { path: string; reads: number }) => `${step.path}/${NAMESPACE}:${step.reads++}`;
 
 /** Recorded as text, because nanoseconds don't fit a number. */
 function observed(clock: RunClock, recorded: string): Date {

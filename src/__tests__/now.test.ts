@@ -316,6 +316,39 @@ describe('ctx.now() on the other contexts', () => {
     expect((await invoke(first.checkpoint)).output).toEqual(first.output);
   });
 
+  it.each(['activations', 'checkpoints'])('does not shift later reads when an entity skips its finished step (%s)', async kind => {
+    process.env.AGNT5_STORAGE = 'memory';
+    _setEntityStorage(null);
+    const Clock = entity('SteppedClock');
+    let failures = 1;
+    Clock.method('read', ctx => ctx.step('once', async () => {
+      const read = (await ctx.now()).getTime();
+      advance(SECOND);
+      if (failures-- > 0) throw new Error('again');
+      return read;
+    }));
+    const journal = new Journal();
+    let checkpoints: Record<string, unknown> = {};
+    const run = async () => {
+      const ctx = kind === 'activations' ? runContext(journal, RUN_TIME_NS)
+        : new WorkerlessContext('i', 'r', 0, 'w', { metadata: { run_time_ns: RUN_TIME_NS }, checkpoints });
+      const call = () => runWithContext({ runId: 'run-1', executionContext: ctx }, () => Clock.call('k').invoke<number>('read'));
+      try {
+        return [await call(), (await ctx.now()).getTime()];
+      } finally {
+        if (ctx instanceof WorkerlessContext) checkpoints = ctx.checkpointSnapshot();
+      }
+    };
+    await expect(run()).rejects.toThrow('again');
+    advance(HOUR);
+    // The step that failed runs again and reads its first time.
+    const values = await run();
+    expect(values[0]).toBe(RUN_TIME);
+    expect(values[1]).toBeGreaterThan(RUN_TIME);
+    advance(HOUR);
+    expect(await run()).toEqual(values);
+  });
+
   it('keeps each read apart in PlatformContext', async () => {
     const ctx = new PlatformContext('i', 'r', 0, 's');
     const first = await ctx.now();

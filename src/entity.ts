@@ -15,7 +15,7 @@ import { isLogLevelEnabled } from './logging.js';
 import { progressReport } from './progress.js';
 import type { ProgressOptions } from './progress.js';
 import { getCurrentContext } from './async-context.js';
-import { currentCaller, readRunTime, RunClock } from './run-clock.js';
+import { currentCaller, readRunTime, runCountingReads, RunClock } from './run-clock.js';
 
 /**
  * Entity storage backend interface
@@ -424,7 +424,9 @@ class EntityContext implements Context {
     }
 
     // Execute step
-    const result = await fn(input);
+    // The entity keeps this step's result for later calls and runs, so reads
+    // inside it have keys of their own in the calling run.
+    const result = await runCountingReads(`entity:${this.entityKey}/${cacheKey}`, () => fn(input));
 
     // Save checkpoint
     await this.storage.set(this.entityKey, checkpointKey, result);
