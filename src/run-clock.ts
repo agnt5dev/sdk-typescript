@@ -1,0 +1,128 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import {
+  ActivationClient,
+  ActivationKind,
+  ActivationRecoveryPolicy,
+  activationRequestFromContext,
+  nextActivationOrdinal,
+} from './activation.js';
+import { decodeCheckpointOutput, encodeCheckpointOutput } from './activation-output.js';
+import { throwIfAborted } from './cancellation.js';
+import { ActivationError, ActivationErrorCode } from './errors.js';
+
+/** What names a recorded read in the run: its kind and name, before its position. */
+const NAMESPACE = 'now:clock';
+const NS_PER_MS = 1_000_000n;
+const I64_MAX = 2n ** 63n - 1n;
+
+/** The steady clock, which a wrong or changed machine clock doesn't move. */
+export const steadyNowMs = (): number => performance.now();
+
+/** The time `ns` nanoseconds after the epoch, to the millisecond. */
+export const instant = (ns: bigint): Date => new Date(Number(ns / NS_PER_MS));
+
+function runTimeNs(metadata?: Record<string, string>): bigint | undefined {
+  const value = metadata?.run_time_ns;
+  // BigInt() also takes signs, spaces, an empty string and hex.
+  if (typeof value !== 'string' || !/^[0-9]{1,19}$/.test(value)) return undefined;
+  const ns = BigInt(value);
+  return ns > I64_MAX ? undefined : ns;
+}
+
+/** One dispatch's clock. The run's time never goes back between its reads. */
+export class RunClock {
+  private readonly runTimeNs?: bigint;
+  private lastNs = 0n;
+  private reads = 0;
+
+  /** `arrivedMs` is the steady clock when the run's time was handed over. */
+  constructor(metadata?: Record<string, string>, private readonly arrivedMs = steadyNowMs()) {
+    this.runTimeNs = runTimeNs(metadata);
+  }
+
+  /**
+   * The run's time now, cut to the millisecond as it is recorded, so the first
+   * read returns exactly what a replay of it does.
+   */
+  read(): bigint {
+    const now = this.runTimeNs === undefined
+      ? BigInt(Date.now()) * NS_PER_MS
+      : this.runTimeNs + BigInt(Math.round((steadyNowMs() - this.arrivedMs) * 1e6));
+    this.observe(now - now % NS_PER_MS);
+    return this.lastNs;
+  }
+
+  /** Take `ns` as read, so no later read is before it. */
+  observe(ns: bigint): void {
+    if (ns > this.lastNs) this.lastNs = ns;
+  }
+
+  nextOrdinal(): number {
+    return this.reads++;
+  }
+}
+
+const enclosingStep = new AsyncLocalStorage<{ path: string; reads: number }>();
+
+/**
+ * Run a step's body with a count of its own for the reads inside it. A replayed
+ * step skips its body, which must not shift the reads after it. Only for steps
+ * remembered by name: an activation keeps its own count.
+ */
+export function runCountingReads<T>(path: string, body: () => T): T {
+  return enclosingStep.run({ path, reads: 0 }, body);
+}
+
+/** `ctx.now()` where the runtime records the run's steps, or nothing does. */
+export async function readRunTime(
+  ctx: {
+    invocationId: string;
+    runId: string;
+    serviceName: string;
+    metadata?: Record<string, string>;
+    signal?: AbortSignal;
+  },
+  clock: RunClock,
+  client: ActivationClient | undefined,
+): Promise<Date> {
+  throwIfAborted(ctx.signal);
+  if (!client) {
+    if (ctx.metadata?.durable_activation_v1 === 'true') {
+      throw new ActivationError(
+        ActivationErrorCode.DurabilityUnavailable,
+        'runtime negotiated durable_activation_v1 but no activation client is available',
+      );
+    }
+    return instant(clock.read());
+  }
+  const request = await activationRequestFromContext(ctx, {
+    kind: ActivationKind.Step,
+    stableKey: `${NAMESPACE}:${nextActivationOrdinal(NAMESPACE) ?? clock.nextOrdinal()}`,
+    input: null,
+    recoveryPolicy: ActivationRecoveryPolicy.DurableSteps,
+    displayName: 'now',
+  });
+  const { result } = await client.run<string>(request, async () => String(clock.read()), {
+    encodeOutput: encodeCheckpointOutput,
+    decodeOutput: value => decodeCheckpointOutput<string>(value),
+    latencyMs: () => 0,
+  });
+  return observed(clock, result);
+}
+
+/** `ctx.now()` where steps are remembered by name, so the name holds the read's position. */
+export async function readRunTimeByName(
+  clock: RunClock,
+  record: (name: string, read: () => string) => Promise<string>,
+): Promise<Date> {
+  const step = enclosingStep.getStore();
+  const name = step ? `${step.path}/${NAMESPACE}:${step.reads++}` : `${NAMESPACE}:${clock.nextOrdinal()}`;
+  return observed(clock, await record(name, () => String(clock.read())));
+}
+
+/** Recorded as text, because nanoseconds don't fit a number. */
+function observed(clock: RunClock, recorded: string): Date {
+  const ns = BigInt(recorded);
+  clock.observe(ns);
+  return instant(ns);
+}

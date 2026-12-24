@@ -13,6 +13,8 @@ import { callerFromMetadata } from './caller.js';
 import type { Caller } from './caller.js';
 import { progressReport } from './progress.js';
 import type { ProgressOptions } from './progress.js';
+import { throwIfAborted } from './cancellation.js';
+import { readRunTimeByName, runCountingReads, RunClock } from './run-clock.js';
 
 export interface WorkerlessContextOptions {
   checkpoints?: Record<string, unknown>;
@@ -20,6 +22,8 @@ export interface WorkerlessContextOptions {
   workerlessDeadlineMs?: number;
   workerlessYieldBeforeMs?: number;
   metadata?: Record<string, string>;
+  /** @internal The steady clock when the invocation arrived. */
+  arrivedMs?: number;
 }
 
 export interface WorkerlessEmittedEvent {
@@ -48,6 +52,7 @@ export class WorkerlessContext implements Context {
   private stepCounter = 0;
   private readonly activationSequences = new Map<string, number>();
   private readonly abortController = new AbortController();
+  private readonly runClock: RunClock;
   readonly metadata?: Record<string, string>;
   readonly runtime: RuntimeContext;
   readonly signal: AbortSignal = this.abortController.signal;
@@ -61,6 +66,7 @@ export class WorkerlessContext implements Context {
   ) {
     this.runtime = options.runtime ?? emptyRuntimeContext();
     this.metadata = options.metadata ? { ...options.metadata } : undefined;
+    this.runClock = new RunClock(this.metadata, options.arrivedMs);
     this.workerlessDeadlineMs = options.workerlessDeadlineMs;
     this.workerlessYieldBeforeMs = options.workerlessYieldBeforeMs ?? 1000;
     for (const [key, value] of Object.entries(options.checkpoints || {})) {
@@ -127,7 +133,9 @@ export class WorkerlessContext implements Context {
     }
     this.warnIfPotentialUnsafeStepChange(stepName, checkpointKey);
 
-    const result = await runInWorkflowStep(() => (fn as (input: I) => T | Promise<T>)(input));
+    const path = checkpointKey.slice('step:'.length);
+    const result = await runInWorkflowStep(() =>
+      runCountingReads(path, () => (fn as (input: I) => T | Promise<T>)(input)));
     this.checkpoints.set(checkpointKey, result);
     return result;
   }
@@ -147,6 +155,11 @@ export class WorkerlessContext implements Context {
       deadlineMs: this.workerlessDeadlineMs,
       stepEvents: this.stepEventsSnapshot(),
     });
+  }
+
+  async now(): Promise<Date> {
+    throwIfAborted(this.signal);
+    return readRunTimeByName(this.runClock, (name, read) => this.step(name, read));
   }
 
   async sleep(durationMs: number, name?: string): Promise<void> {

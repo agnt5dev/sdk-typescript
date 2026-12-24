@@ -14,6 +14,8 @@ import { mkdirSync, existsSync } from 'fs';
 import { isLogLevelEnabled } from './logging.js';
 import { progressReport } from './progress.js';
 import type { ProgressOptions } from './progress.js';
+import { getCurrentContext } from './async-context.js';
+import { readRunTime, RunClock } from './run-clock.js';
 
 /**
  * Entity storage backend interface
@@ -361,6 +363,7 @@ class EntityContext implements Context {
   private storage: EntityStorageBackend;
   private entityKey: string;
   private checkpointCache: Map<string, any> = new Map();
+  private readonly runClock = new RunClock();
 
   readonly invocationId: string;
   readonly runId: string;
@@ -432,6 +435,16 @@ class EntityContext implements Context {
 
   async yieldIfNeeded(_reason?: string): Promise<void> {
     // Entity methods run on the persistent worker path.
+  }
+
+  /**
+   * The time of the run this method is called in, recorded there. An entity's
+   * own steps are stored with the entity, so a time recorded among them would
+   * be returned to every later call.
+   */
+  async now(): Promise<Date> {
+    const run = getCurrentContext()?.executionContext;
+    return run ? run.now() : readRunTime(this, this.runClock, undefined);
   }
 
   async sleep(durationMs: number, _name?: string): Promise<void> {
