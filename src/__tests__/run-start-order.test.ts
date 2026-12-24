@@ -6,8 +6,8 @@ import { Worker } from '../worker.js';
  * What sdk-core relies on when it commits `run.started` itself.
  *
  * With that turned on, the native worker commits the run's start before it
- * hands the job to JavaScript, then drops the `run.started` the SDK sends so a
- * lease has one. That holds only while the SDK sends its start to the native
+ * hands the job to JavaScript, then drops the `run.started` the SDK sends, so
+ * the worker adds no second one. That holds only while the SDK sends its start to the native
  * worker before user code, and while component events name the run by the first
  * 8 characters of its id, the correlation id sdk-core gives the start.
  */
