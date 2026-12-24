@@ -293,6 +293,28 @@ The shared Rust foundation lives in
 adapters live in
 [`agnt5dev/sdk-integrations`](https://github.com/agnt5dev/sdk-integrations).
 
+## Connect a user's accounts (preview)
+
+Your backend can ask for a link where one of your users connects their own
+account at a provider, and list what they connected. Both calls need an API key
+with the `accounts` scope.
+
+```typescript
+import { Client } from '@agnt5/sdk';
+
+const sam = new Client().principal('u_sam');
+
+const link = await sam.connectLink('github', { returnTo: 'https://app.example.com/settings' });
+// Send Sam to link.url. It is a secret for Sam alone, so don't log it.
+
+for (const account of await sam.accounts.list()) {
+  console.log(account.provider, account.state, account.scopes);
+}
+```
+
+`ConnectLinkError.reason` says why a link can't be made. Any other refusal is a
+`CredentialBrokerError` with a `code`.
+
 ## Managed evaluation
 
 Use `client.eval()` to run a registered component and score its output through

@@ -388,6 +388,42 @@ export class AuthorizationError extends AGNT5Error {
 }
 
 /**
+ * A refused call on `client.principal(userId)` (preview), such as
+ * `scope_required` for an API key without the `accounts` scope.
+ */
+export class CredentialBrokerError extends AGNT5Error {
+  /** What went wrong, as a stable name. */
+  public readonly code: string;
+  /** Whether the same request can succeed later, with no risk of doing its work twice. */
+  public readonly retryable: boolean;
+
+  constructor(message: string, options: AGNT5ErrorOptions & { code: string; retryable?: boolean }) {
+    super(message, options);
+    this.name = 'CredentialBrokerError';
+    this.code = options.code;
+    this.retryable = options.retryable ?? false;
+  }
+}
+
+/** A connect link can't be made (preview). Not retryable. */
+export class ConnectLinkError extends CredentialBrokerError {
+  /**
+   * `provider_not_supported` for a provider AGNT5 doesn't have, or one your
+   * users can't connect; `no_oauth_app` where the project has no OAuth app for
+   * the provider; or `return_to_not_allowed` for an address that isn't on one
+   * of the environment's allowed redirect hosts. A newer runtime can answer
+   * other reasons.
+   */
+  public readonly reason: 'no_oauth_app' | 'return_to_not_allowed' | 'provider_not_supported' | (string & {});
+
+  constructor(message: string, options: AGNT5ErrorOptions & { reason: ConnectLinkError['reason'] }) {
+    super(message, { ...options, code: 'CONNECT_LINK_REFUSED' });
+    this.name = 'ConnectLinkError';
+    this.reason = options.reason;
+  }
+}
+
+/**
  * Type guard to check if an error is an AGNT5Error
  */
 export function isAGNT5Error(error: unknown): error is AGNT5Error {
