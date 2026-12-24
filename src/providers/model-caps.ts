@@ -27,6 +27,23 @@ function bareModel(model: string): string {
  * parameter degrades quietly while sending one fails the call (AGNT5-1403).
  */
 export function claudeRejectsSamplingParams(model: string): boolean {
+  return claudeIsNewerThan(model, family => (family === 'haiku' ? 5 : 6));
+}
+
+/**
+ * Claude models that take `output_config.effort`: Opus from 4.5, Sonnet from
+ * 4.6, Haiku from 5, and every later family. Older ones fail the call.
+ */
+export function claudeAcceptsEffort(model: string): boolean {
+  return claudeIsNewerThan(model, family => (family === 'opus' ? 4 : 5));
+}
+
+/**
+ * Whether a Claude model is newer than its family's cutoff, a minor version
+ * of Claude 4. A new or unrecognised Claude model counts as newer; any other
+ * model doesn't. Version-first ids (claude-3-5-haiku) are all 3.x or older.
+ */
+function claudeIsNewerThan(model: string, lastMinor: (family: string | undefined) => number): boolean {
   const name = bareModel(model);
   if (!name.startsWith('claude-')) return false;
 
@@ -43,11 +60,8 @@ export function claudeRejectsSamplingParams(model: string): boolean {
   }
 
   if (version.length === 0) return true;
-  // Newest accepting version per family: Haiku 4.5, Opus/Sonnet 4.6.
-  // Version-first ids (claude-3-5-haiku) are all 3.x or older.
-  const lastMinor = family === 'haiku' ? 5 : 6;
   const minor = version[1] ?? 0;
-  return version[0] > 4 || (version[0] === 4 && minor > lastMinor);
+  return version[0] > 4 || (version[0] === 4 && minor > lastMinor(family));
 }
 
 /** Default output budget for a Claude model; thinking counts toward it. */

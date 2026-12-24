@@ -15,6 +15,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - A child run fails to start when its parent step can't be started, as in the Python and Go SDKs. Under a step write, the parent's start is recorded before the child begins. When both that write and the `BeginActivation` that replaces it failed, the SDK ignored the error and began the child anyway, under a parent the runtime might not have as active. The child call now rejects with the parent's error, and the child's function doesn't run. The next child call in the step tries the parent again.
 
+### Fixed
+
+- A model keeps its reasoning between the steps of an agent's tool loop, on the native worker and on edge runtimes. Claude's thinking and OpenAI's reasoning now go back to the model with the result of the call they led to. Before, they were dropped, so the model started each step without the reasoning behind its last call. The earlier reasoning counts as input tokens. A run started on an older version resumes as it would have there. The native worker needs sdk-core with this change.
+- A streamed Claude tool call on the native worker has its arguments. They were always `{}`.
+- `reasoningEffort` reaches the Claude models that take it. It was dropped before. `none` and `minimal` are sent as `low`, Claude's lowest level.
+
 ## [0.14.0] - 2026-12-23
 
 ### Added

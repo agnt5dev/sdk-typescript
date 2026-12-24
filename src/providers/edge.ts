@@ -1,5 +1,14 @@
 import { contentText, type Content, type ContentPart } from '../content.js';
-import { claudeDefaultMaxTokens, claudeRejectsSamplingParams } from './model-caps.js';
+import { claudeAcceptsEffort, claudeDefaultMaxTokens, claudeRejectsSamplingParams } from './model-caps.js';
+import {
+  claudeContentWithThinking,
+  isReasoningRefusal,
+  keepClaudeThinking,
+  keepOpenAIReasoning,
+  openAIItemsWithReasoning,
+  warnReasoningRefused,
+  withoutKeptReasoning,
+} from './kept-reasoning.js';
 import {
   checkMedia,
   dataUrl,
@@ -346,7 +355,10 @@ async function apiError(response: Response, provider: string): Promise<Error> {
     const parsed = JSON.parse(body);
     message = parsed?.error?.message ?? parsed?.message ?? body;
   } catch {}
-  return new Error(`${provider} API request failed (${response.status}): ${message || response.statusText}`);
+  return Object.assign(
+    new Error(`${provider} API request failed (${response.status}): ${message || response.statusText}`),
+    { status: response.status },
+  );
 }
 
 async function postJson(
@@ -677,13 +689,13 @@ class OpenAIResponsesEdgeProvider implements EdgeLanguageModel {
 
   async generate(request: GenerateRequest): Promise<GenerateResponse> {
     const files = checkMedia(request, 'openai_responses', 'openai');
-    const response = await postJson(this.url(), this.headers(), this.payload(request, false, files), 'openai', request.signal);
+    const response = await this.send(request, false, files);
     return responseFromOpenAI(await response.json() as JsonObject);
   }
 
   async stream(request: GenerateRequest, callback: (chunk: StreamChunk) => void): Promise<void> {
     const files = checkMedia(request, 'openai_responses', 'openai');
-    const response = await postJson(this.url(), this.headers(), this.payload(request, true, files), 'openai', request.signal);
+    const response = await this.send(request, true, files);
     let terminal: JsonObject | undefined;
     let text = '';
     let id = '';
@@ -735,6 +747,25 @@ class OpenAIResponsesEdgeProvider implements EdgeLanguageModel {
         }) as GenerateResponse;
     if (!completed.text && text) completed.text = text;
     callback({ chunkType: 'completed', response: completed });
+  }
+
+  /**
+   * Sends the request, and sends it once more without the reasoning of
+   * earlier steps if OpenAI refuses that, as when an endpoint in front of it
+   * doesn't take reasoning items.
+   */
+  private async send(request: GenerateRequest, stream: boolean, files: CheckedFiles): Promise<Response> {
+    const post = (body: JsonObject) => postJson(this.url(), this.headers(), body, 'openai', request.signal);
+    try {
+      return await post(this.payload(request, stream, files));
+    } catch (error) {
+      if (!isReasoningRefusal(error, ['reasoning', 'encrypted', "'rs_", "'include'"])) throw error;
+      const without = withoutKeptReasoning('openai', request);
+      if (!without && !isReasoningRefusal(error, ['encrypted', "'include'"])) throw error;
+      warnReasoningRefused('openai', error);
+      const { include: _include, ...body } = this.payload(without ?? request, stream, files);
+      return post(body);
+    }
   }
 
   private url(): string {
@@ -814,6 +845,9 @@ class OpenAIResponsesEdgeProvider implements EdgeLanguageModel {
         ? { effort: request.config.reasoningEffort }
         : undefined,
       text: textFormat,
+      // Reasoning in a form that can be sent back whether or not OpenAI
+      // stored the response.
+      include: reasoningModel && request.tools?.length ? ['reasoning.encrypted_content'] : undefined,
     });
   }
 }
@@ -843,6 +877,11 @@ function openAIResponsesInput(
     }
     if (message.toolCalls?.length) {
       const text = plainContent(message.content);
+      const items = openAIItemsWithReasoning(text, message.toolCalls);
+      if (items) {
+        input.push(...items);
+        continue;
+      }
       if (text) {
         input.push({ type: 'message', role: 'assistant', content: text });
       }
@@ -905,7 +944,7 @@ function responseFromOpenAI(value: JsonObject): GenerateResponse {
       webSearchRequests: webSearchRequests || undefined,
     }) : undefined,
     finishReason: value.status,
-    toolCalls: toolCalls.length ? toolCalls : undefined,
+    toolCalls: toolCalls.length ? keepOpenAIReasoning(value.output ?? [], text, toolCalls) : undefined,
     raw: JSON.stringify(value),
   }) as GenerateResponse;
 }
@@ -955,13 +994,13 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
 
   async generate(request: GenerateRequest): Promise<GenerateResponse> {
     const files = checkMedia(request, 'anthropic', 'anthropic');
-    const response = await postJson(this.url(), this.headers(), this.payload(request, false, files), 'anthropic', request.signal);
+    const response = await this.send(request, false, files);
     return responseFromAnthropic(await response.json() as JsonObject);
   }
 
   async stream(request: GenerateRequest, callback: (chunk: StreamChunk) => void): Promise<void> {
     const files = checkMedia(request, 'anthropic', 'anthropic');
-    const response = await postJson(this.url(), this.headers(), this.payload(request, true, files), 'anthropic', request.signal);
+    const response = await this.send(request, true, files);
     const state = {
       id: '', model: modelWithoutProvider(request.model, 'anthropic'), text: '',
       finishReason: undefined as string | undefined,
@@ -971,12 +1010,23 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
       cacheCreationTokens: undefined as number | undefined,
       webSearchRequests: undefined as number | undefined,
       tools: new Map<number, { id: string; name: string; arguments: string }>(),
+      blocks: new Map<number, JsonObject>(),
       citations: [] as Citation[],
     };
     for await (const event of readSse(response)) {
       const value = JSON.parse(event.data) as JsonObject;
       const type = event.event ?? value.type;
       if (type === 'error') throw new Error(value.error?.message ?? 'Anthropic streaming request failed');
+      if (type === 'content_block_start' && value.content_block) {
+        state.blocks.set(value.index ?? 0, { ...value.content_block });
+      } else if (type === 'content_block_delta') {
+        const block = state.blocks.get(value.index ?? 0);
+        for (const field of ['text', 'thinking', 'signature']) {
+          if (block && typeof value.delta?.[field] === 'string') {
+            block[field] = (block[field] ?? '') + value.delta[field];
+          }
+        }
+      }
       if (type === 'message_start') {
         state.id = value.message?.id ?? state.id;
         state.model = value.message?.model ?? state.model;
@@ -1029,10 +1079,31 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
         text: state.text,
         usage: Object.keys(usage).length ? usage : undefined,
         finishReason: state.finishReason,
-        toolCalls: state.tools.size ? Array.from(state.tools.values()) : undefined,
+        toolCalls: state.tools.size
+          ? keepClaudeThinking(Array.from(state.blocks.values()), state.text, Array.from(state.tools.values()))
+          : undefined,
         citations: state.citations.length ? state.citations : undefined,
       }) as GenerateResponse,
     });
+  }
+
+  /**
+   * Sends the request, and sends it once more without the thinking of
+   * earlier steps if Claude refuses that. It does when the conversation
+   * before a thinking block changed, as when old messages are trimmed.
+   */
+  private async send(request: GenerateRequest, stream: boolean, files: CheckedFiles): Promise<Response> {
+    const post = (body: JsonObject) => postJson(this.url(), this.headers(), body, 'anthropic', request.signal);
+    try {
+      return await post(this.payload(request, stream, files));
+    } catch (error) {
+      const without = isReasoningRefusal(error, ['thinking'])
+        ? withoutKeptReasoning('anthropic', request)
+        : undefined;
+      if (!without) throw error;
+      warnReasoningRefused('anthropic', error);
+      return post(this.payload(without, stream, files));
+    }
   }
 
   private url(): string {
@@ -1090,9 +1161,20 @@ class AnthropicEdgeProvider implements EdgeLanguageModel {
       top_p: rejectsSampling ? undefined : request.config?.topP,
       tools: tools.length ? tools : undefined,
       tool_choice: toolChoice,
+      output_config: claudeOutputConfig(request),
       stream: stream || undefined,
     });
   }
+}
+
+/**
+ * The effort to ask Claude for, or undefined when the model takes no such
+ * setting. Claude has no level under `low`, so the lower ones ask for that.
+ */
+function claudeOutputConfig(request: GenerateRequest): JsonObject | undefined {
+  const effort = request.config?.reasoningEffort;
+  if (!effort || !claudeAcceptsEffort(request.model)) return undefined;
+  return { effort: effort === 'none' || effort === 'minimal' ? 'low' : effort };
 }
 
 /** Anthropic content blocks, as sdk-core's `ContentBlock::from_part` writes them. */
@@ -1121,16 +1203,17 @@ function anthropicMessages(
     }
     if (message.toolCalls?.length) {
       const text = plainContent(message.content);
+      const toolUse = (call: ToolCall): JsonObject => ({
+        type: 'tool_use',
+        id: call.id,
+        name: call.name,
+        input: parseJsonObject(call.arguments),
+      });
       return {
         role: 'assistant',
-        content: [
+        content: claudeContentWithThinking(text, message.toolCalls, toolUse) ?? [
           ...(text ? [{ type: 'text', text }] : []),
-          ...message.toolCalls.map(call => ({
-            type: 'tool_use',
-            id: call.id,
-            name: call.name,
-            input: parseJsonObject(call.arguments),
-          })),
+          ...message.toolCalls.map(toolUse),
         ],
       };
     }
@@ -1179,7 +1262,7 @@ function responseFromAnthropic(value: JsonObject): GenerateResponse {
       webSearchRequests: usage.server_tool_use?.web_search_requests,
     }),
     finishReason: value.stop_reason,
-    toolCalls: toolCalls.length ? toolCalls : undefined,
+    toolCalls: toolCalls.length ? keepClaudeThinking(value.content, text, toolCalls) : undefined,
     citations: citations.length ? citations : undefined,
     raw: JSON.stringify(value),
   }) as GenerateResponse;
