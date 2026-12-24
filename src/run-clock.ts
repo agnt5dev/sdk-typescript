@@ -73,6 +73,20 @@ export function runCountingReads<T>(path: string, body: () => T): T {
   return enclosingStep.run({ path, reads: 0 }, body);
 }
 
+const callingRun = new AsyncLocalStorage<{ now(): Promise<Date> }>();
+
+/**
+ * Run a serverless handler so that entity methods it calls read its time. The
+ * propagated context would do, but model calls and the framework integrations
+ * act on that one too, and serverless runs don't record those.
+ */
+export function runAsCaller<T>(run: { now(): Promise<Date> }, body: () => T): T {
+  return callingRun.run(run, body);
+}
+
+/** The serverless run the current code was called in. */
+export const currentCaller = () => callingRun.getStore();
+
 /** `ctx.now()` where the runtime records the run's steps, or nothing does. */
 export async function readRunTime(
   ctx: {

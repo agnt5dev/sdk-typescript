@@ -8,7 +8,7 @@ import { ToolRegistry } from './tool.js';
 import type { FunctionHandler, ToolHandler, WorkflowHandler } from './types.js';
 import type { FunctionOptions } from './types.js';
 import type { WorkerlessFlowControlPolicy } from './flow-control.js';
-import { steadyNowMs } from './run-clock.js';
+import { runAsCaller, steadyNowMs } from './run-clock.js';
 import { WorkerlessContext } from './workerless-context.js';
 import type { WorkerlessEmittedEvent } from './workerless-context.js';
 import { WorkflowRegistry } from './workflow-registry.js';
@@ -647,7 +647,7 @@ async function handleInvoke<Env, RuntimeContext>(
   );
 
   try {
-    const output = await component.invoke(ctx, input.value);
+    const output = await runAsCaller(ctx, () => component.invoke(ctx, input.value));
     assertWorkflowStreamsClosed(ctx);
     const checkpoint = checkpointPayloadFromStorage(ctx.checkpointSnapshot());
     const events = ctx.eventsSnapshot();

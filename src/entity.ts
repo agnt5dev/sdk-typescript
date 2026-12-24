@@ -15,7 +15,7 @@ import { isLogLevelEnabled } from './logging.js';
 import { progressReport } from './progress.js';
 import type { ProgressOptions } from './progress.js';
 import { getCurrentContext } from './async-context.js';
-import { readRunTime, RunClock } from './run-clock.js';
+import { currentCaller, readRunTime, RunClock } from './run-clock.js';
 
 /**
  * Entity storage backend interface
@@ -443,7 +443,7 @@ class EntityContext implements Context {
    * be returned to every later call.
    */
   async now(): Promise<Date> {
-    const run = getCurrentContext()?.executionContext;
+    const run = getCurrentContext()?.executionContext ?? currentCaller();
     return run ? run.now() : readRunTime(this, this.runClock, undefined);
   }
 

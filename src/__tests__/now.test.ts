@@ -289,6 +289,33 @@ describe('ctx.now() on the other contexts', () => {
     expect(journal.keys).toEqual(['now:clock:0']);
   });
 
+  it('records an entity method\'s read in the serverless run that called it', async () => {
+    process.env.AGNT5_STORAGE = 'memory';
+    _setEntityStorage(null);
+    const Clock = entity('ServerlessClock');
+    Clock.method('read', async ctx => (await ctx.now()).getTime());
+    workflow('serverless-entity-clock', async ctx => [
+      await Clock.call('k').invoke<number>('read'),
+      await ctx.step('inside', () => Clock.call('k').invoke<number>('read')),
+      (await ctx.now()).getTime(),
+    ]);
+    const invoke = async (checkpoint?: unknown) => {
+      const response = await serve({ allowUnsigned: true }).fetch(new Request('http://localhost/agnt5/invoke', {
+        method: 'POST',
+        body: JSON.stringify({
+          protocol_version: 'workerless.v1', run_id: 'r', component_type: 'workflow',
+          component_name: 'serverless-entity-clock', input: {}, metadata: { run_time_ns: RUN_TIME_NS }, checkpoint,
+        }),
+      }));
+      return await response.json() as { output: number[]; checkpoint: { steps: Record<string, unknown> } };
+    };
+    const first = await invoke();
+    expect(first.output).toEqual([RUN_TIME, RUN_TIME, RUN_TIME]);
+    expect(Object.keys(first.checkpoint.steps)).toEqual(['now:clock:0', 'inside/now:clock:0', 'inside', 'now:clock:1']);
+    advance(HOUR);
+    expect((await invoke(first.checkpoint)).output).toEqual(first.output);
+  });
+
   it('keeps each read apart in PlatformContext', async () => {
     const ctx = new PlatformContext('i', 'r', 0, 's');
     const first = await ctx.now();
