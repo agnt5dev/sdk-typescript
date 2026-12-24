@@ -444,7 +444,7 @@ const storeMemory = tool({
     return {
       status: 'stored',
       key,
-      timestamp: ctx.now(),
+      timestamp: (await ctx.now()).toISOString(),
     };
   },
 });

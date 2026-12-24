@@ -34,6 +34,7 @@ import type { Caller } from './caller.js';
 import { progressReport } from './progress.js';
 import type { ProgressOptions } from './progress.js';
 import { abortable, throwIfAborted } from './cancellation.js';
+import { readRunTime, RunClock } from './run-clock.js';
 
 function getNativeLogFn() {
   const native = getLoadedNativeBindings();
@@ -211,6 +212,7 @@ export class ContextImpl implements Context {
   private _activationClient?: ActivationClient;
   private _activationStepCounter = 0;
   private _activationSequences = new Map<string, number>();
+  private _runClock: RunClock;
   /** Caller cancellation, or a never-aborted signal for standalone contexts. */
   readonly signal: AbortSignal;
 
@@ -234,6 +236,7 @@ export class ContextImpl implements Context {
     this.signal = options?.signal ?? new AbortController().signal;
     this.runtime = options?.runtime ?? emptyRuntimeContext();
     this.metadata = options?.metadata;
+    this._runClock = new RunClock(this.metadata);
     this._checkpointSnapshot = new Map(Object.entries(options?.checkpoints || {}));
     this._workerlessDeadlineMs = options?.workerlessDeadlineMs;
     this._workerlessYieldBeforeMs = options?.workerlessYieldBeforeMs ?? 1000;
@@ -375,6 +378,14 @@ export class ContextImpl implements Context {
       checkpointState: this.checkpointSnapshot(),
       deadlineMs: this._workerlessDeadlineMs,
     });
+  }
+
+  /**
+   * Recorded only through activations. This context's own storage can be a
+   * file that outlives the run, where a recorded time would be read by the next.
+   */
+  async now(): Promise<Date> {
+    return readRunTime(this, this._runClock, this._activationClient);
   }
 
   async sleep(durationMs: number, _name?: string): Promise<void> {

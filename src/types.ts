@@ -169,6 +169,22 @@ export interface Context {
   yieldIfNeeded(reason?: string): Promise<void>;
   /** Sleep until a future time, using durable suspension when supported. */
   sleep(durationMs: number, name?: string): Promise<void>;
+  /**
+   * The run's current time, to the millisecond. The read is recorded like a
+   * step, so a retry or a replay of the run returns the same time instead of a
+   * new one. `Date.now()` reads the machine's clock and isn't recorded.
+   *
+   * ```ts
+   * const openedAt = await ctx.now();
+   * ```
+   *
+   * Within a run it never returns a time earlier than one it returned before.
+   * Like an unnamed step, a read is known by its position in the run: call
+   * this before starting parallel branches, not inside them. In code run
+   * without a worker, such as a unit test, it is the machine's time and isn't
+   * recorded.
+   */
+  now(): Promise<Date>;
   /** Pause workflow execution until a user response is supplied. */
   waitForUser(
     question: string,
