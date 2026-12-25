@@ -47,6 +47,7 @@ export {
   TimeoutError,
   ValidationError,
   AuthorizationError,
+  ConnectedAccountNotFoundError,
   ConnectLinkError,
   CredentialBrokerError,
   InvalidDataContentError,

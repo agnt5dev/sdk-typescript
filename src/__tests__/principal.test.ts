@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AGNT5Error,
   Client,
+  ConnectedAccountNotFoundError,
   ConnectLinkError,
   CredentialBrokerError,
   PrincipalAccounts,
@@ -76,6 +77,7 @@ async function rejection(call: Promise<unknown>): Promise<any> {
 const calls = [
   ['connectLink', (principal: PrincipalProxy, signal?: AbortSignal) => principal.connectLink('github', { signal })],
   ['accounts.list', (principal: PrincipalProxy, signal?: AbortSignal) => principal.accounts.list({ signal })],
+  ['accounts.revoke', (principal: PrincipalProxy, signal?: AbortSignal) => principal.accounts.revoke('account-1', { signal })],
 ] as const;
 
 describe('connectLink', () => {
@@ -186,6 +188,34 @@ describe('accounts.list', () => {
   );
 });
 
+describe('accounts.revoke', () => {
+  it('ends one account', async () => {
+    answers(200, { connected_account_id: 'a/b', state: 'revoked', key_still_valid: true });
+    expect(await sam().accounts.revoke(' a/b ')).toBeUndefined();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ method: 'DELETE', path: '/v1/principals/u_sam/accounts/a%2Fb', body: '' });
+    expect(sent[0].headers['x-api-key']).toBe(KEY);
+  });
+
+  it('rejects for an account the person does not have', async () => {
+    answers(404, { error: 'No such account.', error_code: 'CONNECTED_ACCOUNT_NOT_FOUND' });
+    const error = await rejection(sam().accounts.revoke('someone-elses'));
+    expect(error).toBeInstanceOf(ConnectedAccountNotFoundError);
+    expect(error).toBeInstanceOf(CredentialBrokerError);
+    expect(error).toMatchObject({ code: 'connected_account_not_found', connectedAccountId: 'someone-elses', retryable: false, message: 'No such account.' });
+  });
+
+  it.each([['{'], [{}], [{ state: 'active' }]])('rejects an answer that does not say revoked: %j', async body => {
+    answers(200, body);
+    expect(await rejection(sam().accounts.revoke('account-1'))).toMatchObject({ code: 'invalid_response' });
+  });
+
+  it.each(['', ' ', '..', undefined])('refuses an id it cannot send: %j', async id => {
+    expect(await rejection(sam().accounts.revoke(id as string))).toBeInstanceOf(ValidationError);
+    expect(sent).toHaveLength(0);
+  });
+});
+
 describe('principal', () => {
   it.each([
     ['u/sam', 'u%2Fsam'],
@@ -215,7 +245,7 @@ describe('principal', () => {
   it('gives typed handles and nothing that is not built', () => {
     expect(sam()).toBeInstanceOf(PrincipalProxy);
     expect(sam().accounts).toBeInstanceOf(PrincipalAccounts);
-    expect('revoke' in sam().accounts || 'audit' in sam().accounts).toBe(false);
+    expect('audit' in sam().accounts).toBe(false);
   });
 });
 
@@ -264,7 +294,7 @@ describe.each(calls)('%s', (_name, ask) => {
 
   it('is not pinned to the ambient deployment', async () => {
     vi.stubEnv('AGNT5_DEPLOYMENT_ID', 'dep-ambient');
-    answers(200, { ...LINK, accounts: [] });
+    answers(200, { ...LINK, accounts: [], state: 'revoked' });
     await ask(sam());
     expect(sent[0].headers).not.toHaveProperty('x-deployment-id');
   });

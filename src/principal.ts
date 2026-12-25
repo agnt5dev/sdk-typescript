@@ -3,11 +3,11 @@
  *
  * `client.principal(userId)` names one of your own users. `connectLink` makes
  * a link where that person connects their account at a provider, such as
- * GitHub, and `accounts` lists the accounts they connected.
+ * GitHub, and `accounts` lists and revokes the accounts they connected.
  */
 
 import type { Client } from './client.js';
-import { ConnectLinkError, CredentialBrokerError, ValidationError } from './errors.js';
+import { ConnectedAccountNotFoundError, ConnectLinkError, CredentialBrokerError, ValidationError } from './errors.js';
 
 /** A one-time link where one person connects their account. */
 export interface ConnectLink {
@@ -47,7 +47,7 @@ export class PrincipalProxy {
 
   /** @internal */
   constructor(private readonly client: Client, userId: string) {
-    this.path = `/v1/principals/${userIdSegment(userId)}`;
+    this.path = `/v1/principals/${pathSegment(userId, 'userId')}`;
     this.accounts = new PrincipalAccounts(client, this.path);
   }
 
@@ -100,33 +100,52 @@ export class PrincipalAccounts {
   async list(options: { signal?: AbortSignal } = {}): Promise<ConnectedAccountInfo[]> {
     return request(this.client, 'GET', `${this.path}/accounts`, 'the list of connected accounts', parseAccounts, options.signal);
   }
+
+  /**
+   * Disconnect one of the person's accounts, by its id from `list`.
+   *
+   * AGNT5 stops using the account within 30 seconds, in runs under way too,
+   * deletes its copy of the token and asks the provider to revoke it. A key
+   * the person pasted keeps working at its provider until they delete it
+   * there. Revoking a revoked account changes nothing, and connecting again
+   * makes a new account with a new id.
+   *
+   * Rejects with {@link ConnectedAccountNotFoundError} when the person has no
+   * connected account with this id, and with {@link CredentialBrokerError}
+   * for any other refusal, as `list` does.
+   */
+  async revoke(connectedAccountId: string, options: { signal?: AbortSignal } = {}): Promise<void> {
+    const account = pathSegment(connectedAccountId, 'connectedAccountId');
+    return request(this.client, 'DELETE', `${this.path}/accounts/${account}`, 'revoking the connected account', checkRevoked, options.signal, undefined, connectedAccountId.trim());
+  }
 }
 
-function userIdSegment(userId: string): string {
-  const trimmed = typeof userId === 'string' ? userId.trim() : '';
+function pathSegment(id: string, name: string): string {
+  const trimmed = typeof id === 'string' ? id.trim() : '';
   if (!trimmed) {
-    throw new ValidationError('userId must be a string that is not empty', 'userId', userId);
+    throw new ValidationError(`${name} must be a string that is not empty`, name, id);
   }
   // fetch() resolves "." and ".." in a path even when they are encoded, so
   // these two would reach another route.
   if (trimmed === '.' || trimmed === '..') {
-    throw new ValidationError(`userId can't be ${JSON.stringify(trimmed)}`, 'userId', userId);
+    throw new ValidationError(`${name} can't be ${JSON.stringify(trimmed)}`, name, id);
   }
   try {
     return encodeURIComponent(trimmed);
   } catch {
-    throw new ValidationError('userId must be valid Unicode text', 'userId', userId);
+    throw new ValidationError(`${name} must be valid Unicode text`, name, id);
   }
 }
 
 async function request<T>(
   client: Client,
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'DELETE',
   path: string,
   what: string,
   parse: (body: any) => T,
   signal: AbortSignal | undefined,
   body?: Record<string, unknown>,
+  accountId?: string,
 ): Promise<T> {
   return client['withRequestSignal'](client['timeout'], signal, async requestSignal => {
     const response = await fetch(`${client['gatewayUrl']}${path}`, {
@@ -149,11 +168,11 @@ async function request<T>(
     if (response.ok) {
       throw new CredentialBrokerError(`The gateway's answer to ${what} can't be read`, { code: 'invalid_response' });
     }
-    throw refusal(response.status, answer, what);
+    throw refusal(response.status, answer, what, accountId);
   });
 }
 
-function refusal(status: number, answer: unknown, what: string): CredentialBrokerError {
+function refusal(status: number, answer: unknown, what: string, accountId = ''): CredentialBrokerError {
   const body = (answer ?? {}) as Record<string, unknown>;
   let said = typeof body.error === 'string' ? body.error : '';
   let code = typeof body.error_code === 'string' ? body.error_code : '';
@@ -162,9 +181,14 @@ function refusal(status: number, answer: unknown, what: string): CredentialBroke
       reason: typeof body.reason === 'string' ? body.reason : '',
     });
   }
+  if (code === 'CONNECTED_ACCOUNT_NOT_FOUND') {
+    return new ConnectedAccountNotFoundError(said || 'This person has no connected account with that id', {
+      connectedAccountId: accountId,
+    });
+  }
   if (code === 'INSUFFICIENT_SCOPES') {
     return new CredentialBrokerError(
-      "This API key can't make connect links or list connected accounts. Use a key with the `accounts` scope.",
+      "This API key can't make connect links, or list or revoke connected accounts. Use a key with the `accounts` scope.",
       { code: 'scope_required' },
     );
   }
@@ -199,6 +223,10 @@ function parseConnectLink(body: any): ConnectLink {
     value: () => ({ url: '<redacted>', expiresAt: link.expiresAt }),
   });
   return link;
+}
+
+function checkRevoked(body: any): void {
+  if (body.state !== 'revoked') throw new TypeError("the account isn't revoked");
 }
 
 function parseAccounts(body: any): ConnectedAccountInfo[] {

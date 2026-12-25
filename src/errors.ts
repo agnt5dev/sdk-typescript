@@ -405,6 +405,18 @@ export class CredentialBrokerError extends AGNT5Error {
   }
 }
 
+/** The person has no connected account with this id (preview). Not retryable. */
+export class ConnectedAccountNotFoundError extends CredentialBrokerError {
+  /** The id that names no account. */
+  public readonly connectedAccountId: string;
+
+  constructor(message: string, options: AGNT5ErrorOptions & { connectedAccountId: string }) {
+    super(message, { ...options, code: 'connected_account_not_found' });
+    this.name = 'ConnectedAccountNotFoundError';
+    this.connectedAccountId = options.connectedAccountId;
+  }
+}
+
 /** A connect link can't be made (preview). Not retryable. */
 export class ConnectLinkError extends CredentialBrokerError {
   /**

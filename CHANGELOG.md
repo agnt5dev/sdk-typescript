@@ -10,6 +10,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Added
 
 - `client.principal(userId)` (preview) names one of your own users. `connectLink('github', { returnTo })` makes a one-time link where that person connects their account at a provider, and `accounts.list()` lists the accounts they connected, with each one's state and scopes and never a token. Both need an API key with the new `accounts` scope. The link's `url` is a secret for that person, so `console.log` hides it; `JSON.stringify` doesn't.
+- `client.principal(userId).accounts.revoke(connectedAccountId)` (preview) disconnects one of a person's accounts. AGNT5 stops using it within 30 seconds, deletes its copy of the token and asks the provider to revoke it. A key the person pasted keeps working at its provider until they delete it there. Revoking twice changes nothing, and an id the person has no account with rejects with `ConnectedAccountNotFoundError`.
 - `CredentialBrokerError`, with a `code` and `retryable`, for a refused call: `code` is `'scope_required'` for a key without the `accounts` scope. Its subclass `ConnectLinkError` has the `reason` a link can't be made: `'provider_not_supported'`, `'no_oauth_app'` or `'return_to_not_allowed'`.
 
 ### Changed
