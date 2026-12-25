@@ -26,7 +26,7 @@ function getSandbox(ctx: Context, sandbox?: Sandbox): Sandbox {
 export function sandboxTools(options: SandboxToolsOptions = {}): Tool[] {
   const sandbox = options.sandbox;
 
-  return [
+  const tools = [
     new Tool(
       'sandbox_execute_code',
       'Execute code in a sandboxed environment. Returns stdout, stderr, and exit code.',
@@ -136,4 +136,9 @@ export function sandboxTools(options: SandboxToolsOptions = {}): Tool[] {
       },
     ),
   ];
+  // What these change, the calls after them may read.
+  for (const tool of tools) {
+    tool.runsInOrder = tool.name === 'sandbox_execute_code' || tool.name === 'sandbox_write_file';
+  }
+  return tools;
 }

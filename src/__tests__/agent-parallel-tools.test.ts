@@ -1,0 +1,328 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { Agent, AgentRegistry } from '../agent.js';
+import { ActivationClient, activationId, type ActivationDecision, type BeginActivationRequest } from '../activation.js';
+import { runWithContext } from '../async-context.js';
+import { ContextImpl } from '../context.js';
+import { ActivationError, ActivationErrorCode } from '../errors.js';
+import { LM } from '../lm.js';
+import { sandboxTools } from '../sandbox-tools.js';
+import { Tool } from '../tool.js';
+import { groupToolCalls } from '../tool-calls.js';
+import type { ToolOptions } from '../types.js';
+
+vi.mock('#native-loader', () => ({
+  getLoadedNativeBindings: () => null,
+  tryLoadNativeBindings: () => null,
+}));
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Answers activations as the runtime does: one that finished is replayed. */
+class Journal {
+  readonly records = new Map<string, { key: string; input: string; output?: Uint8Array; error?: string }>();
+  readonly completed: string[] = [];
+  /** Asked before each begin and complete; may wait or throw. */
+  onBegin: (request: BeginActivationRequest) => Promise<void> | void = () => {};
+  onComplete: (key: string) => Promise<void> | void = () => {};
+
+  async begin(request: BeginActivationRequest): Promise<ActivationDecision> {
+    await this.onBegin(request);
+    const id = await activationId(
+      request.projectId, request.runId, request.parentActivationId, request.kind, request.stableKey,
+    );
+    const input = Buffer.from(request.inputDigest).toString('hex');
+    const seen = this.records.get(id);
+    const base = { activationId: id, attempt: 1, acceptedJournalOffset: 1n };
+    if (seen && seen.input !== input) throw new ActivationError(ActivationErrorCode.NonDeterministicReplay, `${seen.key} has another input`);
+    if (seen?.output) return { ...base, kind: 'REPLAY', replayOutput: seen.output } as ActivationDecision;
+    this.records.set(id, { key: request.stableKey, input });
+    return { ...base, kind: 'EXECUTE', fenceToken: new Uint8Array([1]) };
+  }
+
+  async complete(request: { activationId: string; attempt: number; output: Uint8Array }) {
+    const record = this.records.get(request.activationId)!;
+    await this.onComplete(record.key);
+    record.output = request.output;
+    this.completed.push(record.key);
+    return { activationId: request.activationId, attempt: request.attempt, acceptedJournalOffset: 2n };
+  }
+
+  async fail(request: { activationId: string; attempt: number }) {
+    return { ...request, acceptedJournalOffset: 2n, status: 'UNKNOWN_OUTCOME' };
+  }
+}
+
+/** The context of one attempt of the run `journal` keeps. */
+function attempt(journal: Journal): ContextImpl {
+  return new ContextImpl('invocation', 'run', 0, 'assistant', {
+    storage: 'memory',
+    metadata: {
+      durable_activation_v1: 'true',
+      project_id: 'project',
+      worker_session_id: 'worker',
+      run_authority: 'fixture-run-authority',
+      lease_authority: 'fixture-lease-authority',
+      activation_definition_version: 'v1',
+      activation_artifact_sha256: '00'.repeat(32),
+      activation_definition_config: '["object",[]]',
+    },
+    activationClient: new ActivationClient(journal as any),
+  });
+}
+
+type Call = [id: string, name: string, args: Record<string, unknown>];
+
+/** Asks for `calls` first, then answers with the results it was sent. */
+function modelAskingFor(...calls: Call[]): LM {
+  const generate = async (request: any) => {
+    const results = request.messages.filter((m: any) => m.toolCallId).map((m: any) => m.content);
+    const first = results.length === 0;
+    return {
+      id: 'response', model: request.model, text: first ? '' : results.join(' '),
+      toolCalls: first ? calls.map(([id, name, args]) => ({ id, name, arguments: JSON.stringify(args) })) : [],
+      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+      finishReason: first ? 'tool_calls' : 'stop',
+    };
+  };
+  const model = Object.create(LM.prototype) as LM;
+  Object.assign(model, { providerName: 'openai', model: {
+    generate,
+    async stream(request: any, callback: (chunk: unknown) => void) {
+      callback({ chunkType: 'completed', response: await generate(request) });
+    },
+  } });
+  return model;
+}
+
+function agent(name: string, model: LM, tools: any[], options: Record<string, any> = {}): Agent {
+  return new Agent({ name, instructions: 'go', model, modelName: 'openai/fixture', tools, ...options });
+}
+
+function run(target: Agent, context: ContextImpl) {
+  return runWithContext(
+    { runId: context.runId, executionContext: context },
+    () => target.run('question', context),
+  );
+}
+
+/** Settles once `size` calls are waiting in it at the same time. */
+function meeting(size: number) {
+  let arrived = 0;
+  let open!: () => void;
+  const everyone = new Promise<void>(resolve => { open = resolve; });
+  return async () => {
+    if (++arrived === size) open();
+    await Promise.race([everyone, sleep(1000).then(() => { throw new Error('the calls did not overlap'); })]);
+  };
+}
+
+const plain = (name: string, options: Partial<ToolOptions> = {}) =>
+  new Tool(name, name, async (_ctx, { x }) => x, options);
+
+describe('tool calls of one reply', () => {
+  beforeEach(() => AgentRegistry.clear());
+
+  it('run together and reach the model in call order', async () => {
+    const together = meeting(3);
+    const journal = new Journal();
+    const look = new Tool('look', 'Look', async (_ctx, { x }) => {
+      await together();
+      await sleep({ a: 30, b: 15, c: 0 }[x as 'a']);
+      return x;
+    });
+    const calls = ['a', 'b', 'c'].map((x): Call => [`call-${x}`, 'look', { x }]);
+
+    const result = await run(agent('assistant', modelAskingFor(...calls), [look]), attempt(journal));
+
+    expect(result.output).toBe('"a" "b" "c"');
+    expect(journal.completed.filter(key => key.startsWith('tool:'))).toEqual([
+      'tool:look:call-c', 'tool:look:call-b', 'tool:look:call-a',
+    ]);
+  });
+
+  it('are replayed by a replacement worker, which runs only the one that was lost', async () => {
+    const journal = new Journal();
+    const ran: string[] = [];
+    let lost = true;
+    const look = new Tool('look', 'Look', async (_ctx, { x }) => { ran.push(x); return x; });
+    journal.onComplete = key => {
+      if (key === 'tool:look:call-b' && lost) throw new ActivationError(ActivationErrorCode.DurabilityUnavailable, 'worker lost');
+    };
+    const calls = ['a', 'b', 'c'].map((x): Call => [`call-${x}`, 'look', { x }]);
+    const assistant = agent('assistant', modelAskingFor(...calls), [look]);
+
+    await expect(run(assistant, attempt(journal))).rejects.toThrow();
+    // The others finished and were recorded before the run failed.
+    expect(journal.completed).toEqual(expect.arrayContaining(['tool:look:call-a', 'tool:look:call-c']));
+    lost = false;
+
+    expect((await run(assistant, attempt(journal))).output).toBe('"a" "b" "c"');
+    expect(ran.slice(0, 3).sort()).toEqual(['a', 'b', 'c']);
+    expect(ran.slice(3)).toEqual(['b']);
+  });
+
+  it('keep their results when one of them fails', async () => {
+    const together = meeting(2);
+    const look = new Tool('look', 'Look', async (_ctx, { x }) => {
+      await together();
+      if (x === 'a') throw new Error('no such page');
+      return x;
+    });
+    const model = modelAskingFor(['1', 'look', { x: 'a' }], ['2', 'look', { x: 'b' }]);
+    const result = await run(agent('assistant', model, [look]), attempt(new Journal()));
+    expect(result.output).toBe('{"error":"Error: no such page"} "b"');
+  });
+
+  it('give two calls to one agent their own answers on replay, whichever starts first', async () => {
+    const journal = new Journal();
+    const together = meeting(2);
+    const ran: string[] = [];
+    const answer = new Tool('answer', 'Answer', async () => { ran.push('answer'); await together(); return 'ok'; });
+    const specialist = agent('specialist', modelAskingFor(['c', 'answer', {}]), [answer]);
+    const model = modelAskingFor(
+      ['1', 'specialist', { message: 'cats' }], ['2', 'specialist', { message: 'dogs' }],
+    );
+    const inputs: Record<string, any> = {};
+    let slow = 'cats';
+    let crash = true;
+    let modelCalls = 0;
+    journal.onBegin = async request => {
+      const input = request.inputData as any;
+      if (request.stableKey.startsWith('child:')) {
+        inputs[request.stableKey] ??= JSON.stringify(input);
+        if (JSON.stringify(input).includes(slow)) await sleep(20);
+      }
+      if (request.stableKey.startsWith('model:') && !request.parentActivationId && ++modelCalls === 2 && crash) {
+        throw new ActivationError(ActivationErrorCode.DurabilityUnavailable, 'worker lost');
+      }
+    };
+    const parent = agent('parent', model, [specialist]);
+
+    await expect(run(parent, attempt(journal))).rejects.toThrow('worker lost');
+    crash = false;
+    slow = 'dogs';
+
+    expect((await run(parent, attempt(journal))).output).toBe('"\\"ok\\"" "\\"ok\\""');
+    expect(ran).toEqual(['answer', 'answer']);
+    expect(Object.keys(inputs).sort()).toEqual(['child:specialist:0', 'child:specialist:1']);
+  });
+
+  it('are prepared in call order, and finished in call order when there is an afterTool', async () => {
+    const log: string[] = [];
+    const look = new Tool('look', 'Look', async (_ctx, { x }) => {
+      log.push(`run ${x}`);
+      await sleep(x === 'a' ? 20 : 0);
+      return x;
+    });
+    const model = modelAskingFor(
+      ['1', 'look', { x: 'a' }], ['2', 'look', { x: 'b' }], ['3', 'look', { x: 'c' }],
+    );
+    const assistant = agent('assistant', model, [look], { callbacks: {
+      beforeTool: async ({ args }: any) => {
+        await sleep(args.x === 'a' ? 10 : 0);
+        log.push(`before ${args.x}`);
+        return args.x === 'b' ? 'blocked' : undefined;
+      },
+      afterTool: ({ args }: any) => { log.push(`after ${args.x}`); },
+    } });
+    const result = await run(assistant, attempt(new Journal()));
+    expect(result.output).toBe('"a" "blocked" "c"');
+    expect(log.slice(0, 3)).toEqual(['before a', 'before b', 'before c']);
+    expect(log.slice(3, 5).sort()).toEqual(['run a', 'run c']);
+    expect(log.slice(5)).toEqual(['after a', 'after c']);
+  });
+
+  it('wait for a handoff to be reached, and stop at it', async () => {
+    const ran: string[] = [];
+    const look = new Tool('look', 'Look', async (_ctx, { x }) => { await sleep(5); ran.push(x); return x; });
+    const writer = agent('writer', modelAskingFor(['c', 'look', { x: 'inner' }]), [look]);
+    const model = modelAskingFor(
+      ['1', 'look', { x: 'a' }], ['2', 'transfer_to_writer', { message: 'go' }], ['3', 'look', { x: 'b' }],
+    );
+    const result = await agent('router', model, [look], { handoffs: [writer] }).run('question');
+    expect(result.handoffTo).toBe('writer');
+    expect(ran).toEqual(['a', 'inner']);
+  });
+
+  it('give each agent its own sandbox', async () => {
+    const together = meeting(2);
+    const used: Record<string, string> = {};
+    const which = new Tool('which', 'Which', async (ctx: any, { me }) => {
+      await together();
+      used[me] = ctx.sandbox.name;
+      return ctx.sandbox.name;
+    });
+    const child = (name: string) => agent(name, modelAskingFor(['c', 'which', { me: name }]), [which], {
+      sandbox: { name: `box-${name}`, close: async () => {} },
+    });
+    const model = modelAskingFor(['1', 'left', { message: 'go' }], ['2', 'right', { message: 'go' }]);
+    await agent('parent', model, [child('left'), child('right')]).run('question');
+    expect(used).toEqual({ left: 'box-left', right: 'box-right' });
+  });
+
+  it('stop when the caller stops reading', async () => {
+    let stopped = false;
+    const look = new Tool('look', 'Look', async (ctx, { x }) => {
+      if (x === 'quick') return x;
+      await new Promise<void>(resolve => ctx.signal!.addEventListener('abort', () => { stopped = true; resolve(); }));
+      return x;
+    });
+    const model = modelAskingFor(['1', 'look', { x: 'quick' }], ['2', 'look', { x: 'slow' }]);
+    for await (const event of agent('assistant', model, [look]).stream('question')) {
+      if ((event as any).eventType === 'agent.tool_call.completed' || (event as any).eventType === 'tool_call.completed') break;
+    }
+    await sleep(5);
+    expect(stopped).toBe(true);
+  });
+});
+
+describe('groupToolCalls', () => {
+  const names = (tools: any[], context = new ContextImpl('i', 'r', 0, 's'), ids?: string[]) => {
+    const caller = agent('caller', modelAskingFor(), tools);
+    const map = (caller as any).tools as Map<string, Tool>;
+    const calls = [...map.keys()].map((name, n) => ({ id: ids?.[n] ?? name, name, arguments: '{}' }));
+    return groupToolCalls(calls, map, context).map(group => group.map(({ call }) => call.name));
+  };
+  const child = (name: string, tools: any[] = [], options = {}) => agent(name, modelAskingFor(), tools, options);
+  const box = () => ({ close: async () => {} });
+
+  it.each([
+    ['plain tools', () => [plain('a'), plain('b')], [['a', 'b']]],
+    ['a tool a person approves', () => [plain('a'), plain('b', { confirmation: true })], [['a'], ['b']]],
+    ['an unrecorded tool', () => [plain('a'), plain('b', { durable: false })], [['a'], ['b']]],
+    ['agents', () => [child('a'), child('b')], [['a', 'b']]],
+    ['an agent that can pause', () => [child('a'), child('b', [plain('c', { confirmation: true })])], [['a'], ['b']]],
+    ['an agent working in the caller\'s sandbox', () => [child('a'), child('b', sandboxTools())], [['a'], ['b']]],
+    ['an agent with its own sandbox', () => [child('a'), child('b', [], { sandbox: box() })], [['a', 'b']]],
+    ['sandbox tools', () => sandboxTools(), [
+      ['sandbox_execute_code'], ['sandbox_write_file'], ['sandbox_read_file', 'sandbox_list_files'],
+    ]],
+  ])('%s', (_name, tools, expected) => {
+    AgentRegistry.clear();
+    expect(names(tools())).toEqual(expected);
+  });
+
+  it('keeps two calls to an agent with a sandbox apart', () => {
+    const shared = box();
+    expect(names([child('a', [], { sandbox: shared }), child('b', [], { sandbox: shared })])).toEqual([['a'], ['b']]);
+  });
+
+  it("keeps an agent that brings the caller's sandbox apart", () => {
+    const shared = box();
+    const context = Object.assign(new ContextImpl('i', 'r', 0, 's'), { sandbox: shared });
+    expect(names([plain('a'), child('b', [], { sandbox: shared })], context)).toEqual([['a'], ['b']]);
+  });
+
+  it('keeps recorded calls apart when their ids are missing or repeated', () => {
+    const context = attempt(new Journal());
+    expect(names([plain('a'), plain('b')], context)).toEqual([['a', 'b']]);
+    expect(names([plain('a'), plain('b')], context, ['same', 'same'])).toEqual([['a'], ['b']]);
+    expect(names([plain('a'), plain('b')], context, ['', '1'])).toEqual([['a'], ['b']]);
+  });
+
+  it('keeps calls in order in a hosted run that records none of them', () => {
+    const context = new ContextImpl('i', 'r', 0, 's', { metadata: { project_id: 'p' } });
+    expect(names([plain('a'), plain('b')], context)).toEqual([['a'], ['b']]);
+  });
+});
