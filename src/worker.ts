@@ -92,6 +92,7 @@ import { decodeCheckpointOutput, decodeCheckpointRecord, encodeCheckpointOutput,
 import { runInWorkflowStep, assertWorkflowWaitBoundary, assertWorkflowStreamsClosed } from './step-scope.js';
 import { errorDetails } from './error-details.js';
 import { startEventLoopLagProbe } from './event-loop-lag.js';
+import { readRunTime, readRunTimeByName, runCountingReads, RunClock, steadyNowMs } from './run-clock.js';
 
 // Dispatch metadata key set when the session negotiated this capability: the
 // runtime serves earlier step results to resume, so a pause need not carry them.
@@ -386,7 +387,8 @@ class SimpleContext implements Context {
     public readonly serviceName: string,
     public readonly runtime: RuntimeContext = emptyRuntimeContext(),
     private state: Map<string, any> = new Map(),
-    public readonly metadata: Record<string, string> = {}
+    public readonly metadata: Record<string, string> = {},
+    private readonly runClock: RunClock = new RunClock(metadata),
   ) {}
 
   // AbortSignal for cooperative cancellation. Set by Worker.processMessage to
@@ -426,6 +428,16 @@ class SimpleContext implements Context {
 
   async yieldIfNeeded(_reason?: string): Promise<void> {
     // Persistent workers do not need cooperative workerless suspension.
+  }
+
+  async now(): Promise<Date> {
+    if (this._activationClient || !this._nativeWorker || this.metadata.durable_activation_v1 === 'true') {
+      return readRunTime(this, this.runClock, this._activationClient);
+    }
+    // A runtime without durable activations keeps steps by key. Reads have keys
+    // of their own, so they don't renumber the workflow's steps.
+    throwIfAborted(this._signal);
+    return readRunTimeByName(this.runClock, (key, read) => this.runCachedStep(key, 'now', read));
   }
 
   async sleep(durationMs: number, name?: string): Promise<void> {
@@ -1080,6 +1092,11 @@ class SimpleContext implements Context {
       return result;
     }
 
+    return this.runCachedStep(stepKey, stepName, body);
+  }
+
+  /** A step on a runtime without durable activations, kept by its key. */
+  private async runCachedStep<T>(stepKey: string, stepName: string, body: () => T | Promise<T>): Promise<T> {
     // Cache hit: either same-run (local) or cross-dispatch (rehydrated from
     // workflow.paused metadata by loadReplayState). On a hit, emit a
     // workflow.step.completed event with cache_hit=true so downstream
@@ -1124,7 +1141,7 @@ class SimpleContext implements Context {
 
     // Execute the step
     const startMs = Date.now();
-    const result = await this.runStepSpan(stepName, body);
+    const result = await this.runStepSpan(stepName, () => runCountingReads(stepKey, body));
     const durationMs = Date.now() - startMs;
 
     // Cache locally
@@ -1325,6 +1342,8 @@ export class Worker {
     inputJson: string;
     metadata: Record<string, string>;
   }): Promise<string> {
+    // The run's time was sent with the dispatch, so it counts from here.
+    const arrivedMs = steadyNowMs();
     const runId = message.metadata?.run_id || message.invocationId;
     const runtime = runtimeContextFromMetadata(message.metadata);
     const isPullDispatch = message.metadata?.dispatch_mode === 'pull';
@@ -1455,6 +1474,7 @@ export class Worker {
             runtime,
             undefined,
             contextMetadata,
+            new RunClock(contextMetadata, arrivedMs),
           );
           ctx.setEmitter(emitter);
           ctx.setSignal(abortController.signal);

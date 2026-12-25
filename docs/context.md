@@ -494,6 +494,7 @@ export interface Context {
   signal<T>(options: SignalOptions): Promise<T>;
   timer(options: TimerOptions): Promise<void>;
   sleep(seconds: number): Promise<void>;
+  now(): Promise<Date>;
 
   // AI Integration
   readonly llm: LLMClient;

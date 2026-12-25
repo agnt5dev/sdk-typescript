@@ -14,6 +14,7 @@ import type { RuntimeContext } from './runtime-context.js';
 import { isLogLevelEnabled, sendNativeLog } from './logging.js';
 import { progressReport } from './progress.js';
 import type { ProgressOptions } from './progress.js';
+import { readRunTimeByName, runCountingReads, RunClock } from './run-clock.js';
 
 function validateSleepDuration(durationMs: number): void {
   if (!Number.isSafeInteger(durationMs) || durationMs < 0) {
@@ -28,6 +29,7 @@ export class PlatformContext implements Context {
   private stateManager: any; // StateManager from native bindings
   private span: any; // Span from native bindings
   private checkpointCounter = 0;
+  private readonly runClock = new RunClock();
   /** Cancellation signal (never aborted on this adapter path). */
   readonly signal: AbortSignal = new AbortController().signal;
   readonly runtime: RuntimeContext = emptyRuntimeContext();
@@ -151,7 +153,8 @@ export class PlatformContext implements Context {
       this.span.addEvent('step.started', { step: stepName });
 
       // Execute step
-      const result = await (fn as (input: I) => T | Promise<T>)(input);
+      const path = options?.key ? `${stepName}:${options.key}` : stepName;
+      const result = await runCountingReads(path, () => (fn as (input: I) => T | Promise<T>)(input));
 
       // Checkpoint result
       const json = JSON.stringify(result);
@@ -177,6 +180,10 @@ export class PlatformContext implements Context {
 
   async yieldIfNeeded(_reason?: string): Promise<void> {
     // Persistent workers are not bounded by an outbound serverless request budget.
+  }
+
+  async now(): Promise<Date> {
+    return readRunTimeByName(this.runClock, (name, read) => this.step(name, read));
   }
 
   async sleep(durationMs: number, _name?: string): Promise<void> {

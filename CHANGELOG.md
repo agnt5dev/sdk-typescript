@@ -13,6 +13,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `client.principal(userId).accounts.revoke(connectedAccountId)` (preview) disconnects one of a person's accounts. AGNT5 stops using it within 30 seconds, deletes its copy of the token and asks the provider to revoke it. A key the person pasted keeps working at its provider until they delete it there. Revoking twice changes nothing, and an id the person has no account with rejects with `ConnectedAccountNotFoundError`.
 - `accounts.list()` (preview) says why an account can't be used: `reason`, such as `'access_removed'` or `'permission_missing'`, `reasonSince` and `missingScopes`. An account that lacks a scope one agent needs stays `'active'`, because it still works for the others.
 - `CredentialBrokerError`, with a `code` and `retryable`, for a refused call: `code` is `'scope_required'` for a key without the `accounts` scope. Its subclass `ConnectLinkError` has the `reason` a link can't be made: `'provider_not_supported'`, `'no_oauth_app'` or `'return_to_not_allowed'`.
+- `await ctx.now()` returns the run's current time as a `Date` and records it, so a replay reads the same time.
 
 ### Changed
 

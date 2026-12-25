@@ -8,6 +8,7 @@ import { ToolRegistry } from './tool.js';
 import type { FunctionHandler, ToolHandler, WorkflowHandler } from './types.js';
 import type { FunctionOptions } from './types.js';
 import type { WorkerlessFlowControlPolicy } from './flow-control.js';
+import { runAsCaller, steadyNowMs } from './run-clock.js';
 import { WorkerlessContext } from './workerless-context.js';
 import type { WorkerlessEmittedEvent } from './workerless-context.js';
 import { WorkflowRegistry } from './workflow-registry.js';
@@ -576,6 +577,8 @@ async function handleInvoke<Env, RuntimeContext>(
   allowUnsigned = false,
   warnMissingSigningSecret?: () => void,
 ): Promise<Response> {
+  // Reading the input can take a while, and the run's time was sent before it.
+  const arrivedMs = steadyNowMs();
   let bodyText: string;
   try {
     bodyText = await request.text();
@@ -639,11 +642,12 @@ async function handleInvoke<Env, RuntimeContext>(
       workerlessDeadlineMs: payload.budget?.deadline_ms,
       workerlessYieldBeforeMs: payload.budget?.yield_before_timeout_ms,
       metadata: { ...payload.metadata, component_type: componentType, component_name: componentName },
+      arrivedMs,
     },
   );
 
   try {
-    const output = await component.invoke(ctx, input.value);
+    const output = await runAsCaller(ctx, () => component.invoke(ctx, input.value));
     assertWorkflowStreamsClosed(ctx);
     const checkpoint = checkpointPayloadFromStorage(ctx.checkpointSnapshot());
     const events = ctx.eventsSnapshot();
