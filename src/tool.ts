@@ -27,6 +27,7 @@ import {
 import type { ActivationDecision } from './activation.js';
 import { normalizeStepInput } from './step-input.js';
 import { inWorkflowStep } from './step-scope.js';
+import type { NestedAgent } from './tool-calls.js';
 
 type EvalToolFaultSpec = {
   tool?: string;
@@ -111,6 +112,15 @@ export class Tool<TInput = any, TOutput = any> {
    * @internal
    */
   waitsForUser = false;
+  /**
+   * An agent runs one reply's tool calls together. A tool that changes a
+   * workspace its other calls read, such as a sandbox's files, keeps its place
+   * instead: "write the file" then "run it" only works in that order.
+   * @internal
+   */
+  runsInOrder = false;
+  /** @internal The agent this tool runs, when it was made from one. */
+  wrappedAgent?: NestedAgent;
 
   constructor(
     name: string,
