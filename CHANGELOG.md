@@ -9,10 +9,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `client.principal(userId)` (preview) names one of your own users. `connectLink('github', { returnTo })` makes a one-time link where that person connects their account at a provider, and `accounts.list()` lists the accounts they connected, with each one's state and scopes and never a token. Both need an API key with the new `accounts` scope. The link's `url` is a secret for that person, so `console.log` hides it; `JSON.stringify` doesn't.
+- `client.principal(userId).accounts.revoke(connectedAccountId)` (preview) disconnects one of a person's accounts. AGNT5 stops using it within 30 seconds, deletes its copy of the token and asks the provider to revoke it. A key the person pasted keeps working at its provider until they delete it there. Revoking twice changes nothing, and an id the person has no account with rejects with `ConnectedAccountNotFoundError`.
+- `accounts.list()` (preview) says why an account can't be used: `reason`, such as `'access_removed'` or `'permission_missing'`, `reasonSince` and `missingScopes`. An account that lacks a scope one agent needs stays `'active'`, because it still works for the others.
+- `CredentialBrokerError`, with a `code` and `retryable`, for a refused call: `code` is `'scope_required'` for a key without the `accounts` scope. Its subclass `ConnectLinkError` has the `reason` a link can't be made: `'provider_not_supported'`, `'no_oauth_app'` or `'return_to_not_allowed'`.
 - `await ctx.now()` returns the run's current time as a `Date` and records it, so a replay reads the same time.
 
 ### Changed
 
+- Update the native worker to SDK Core 0.7.4. A workflow's saved state is read under its run and lease, as it was already written. A finished run's result is kept and sent again while the runtime can't take it, instead of being dropped after about 9 seconds and the run executed again. A run carries on when the worker's session expires, which happens once an hour.
 - A child run fails to start when its parent step can't be started, as in the Python and Go SDKs. Under a step write, the parent's start is recorded before the child begins. When both that write and the `BeginActivation` that replaces it failed, the SDK ignored the error and began the child anyway, under a parent the runtime might not have as active. The child call now rejects with the parent's error, and the child's function doesn't run. The next child call in the step tries the parent again.
 
 ## [0.14.0] - 2026-12-23

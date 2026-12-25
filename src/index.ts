@@ -18,6 +18,8 @@ export { PlatformContext } from './platform-context.js';
 // Client exports
 export { Client, RunResponse, WorkflowProxy, SessionProxy } from './client.js';
 export type { ClientOptions, InvocationOptions, RunOptions, RunStatus, RunErrorDetail, OutputRef, SubmitResponse, ReceivedEvent, EventRecord, EventsResponse, SignalReceipt, RunEvent, FollowEventsOptions } from './client.js';
+export { PrincipalAccounts, PrincipalProxy } from './principal.js';
+export type { ConnectedAccountInfo, ConnectLink } from './principal.js';
 
 // Batch exports
 export { BatchResult, BatchStatusResult } from './batch.js';
@@ -45,6 +47,9 @@ export {
   TimeoutError,
   ValidationError,
   AuthorizationError,
+  ConnectedAccountNotFoundError,
+  ConnectLinkError,
+  CredentialBrokerError,
   InvalidDataContentError,
   UnsupportedFunctionalityError,
   FileTooLargeError,

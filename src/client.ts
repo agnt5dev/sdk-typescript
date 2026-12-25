@@ -16,6 +16,7 @@ import { EvalResponse, BatchEvalResult, BatchEvalItemResult, LLMJudge, Evaluator
 import type { BatchEvalItem } from './eval.js';
 import { abortable, combineSignals, throwIfAborted } from './cancellation.js';
 import { resolveGatewayUrl } from './gateway-url.js';
+import { PrincipalProxy } from './principal.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1078,6 +1079,25 @@ export class Client {
    */
   workflow(workflowName: string): WorkflowProxy {
     return new WorkflowProxy(this, workflowName);
+  }
+
+  /**
+   * One of your users, by your own id for them (preview). Sends nothing.
+   *
+   * `connectLink(provider)` makes a link where that person connects their
+   * account at a provider, and `accounts.list()` lists the ones they
+   * connected. Both need an API key with the `accounts` scope.
+   *
+   * Throws {@link ValidationError} for a user id that is empty after trimming,
+   * or that can't be sent: `.`, `..` or invalid Unicode.
+   *
+   * @example
+   * ```typescript
+   * const accounts = await client.principal('u_sam').accounts.list();
+   * ```
+   */
+  principal(userId: string): PrincipalProxy {
+    return new PrincipalProxy(this, userId);
   }
 
   /**
