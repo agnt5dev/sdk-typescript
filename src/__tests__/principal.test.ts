@@ -155,6 +155,7 @@ describe('accounts.list', () => {
         scopes: ['read:user', 'repo'],
         providerAccountId: 'octocat',
         connectedAt: new Date('2026-12-23T18:00:00Z'),
+        missingScopes: [],
       },
       {
         connectedAccountId: GITHUB.connected_account_id,
@@ -163,10 +164,21 @@ describe('accounts.list', () => {
         scopes: [],
         providerAccountId: undefined,
         connectedAt: new Date('2026-12-23T18:00:00.123Z'),
+        missingScopes: [],
       },
     ]);
     expect(sent[0]).toMatchObject({ method: 'GET', path: '/v1/principals/u_sam/accounts', body: '' });
     expect(sent[0].headers['x-api-key']).toBe(KEY);
+  });
+
+  it("says why an account can't be used", async () => {
+    const lacksScope = { ...GITHUB, reason: 'permission_missing', reason_since: '2026-12-24T09:30:00Z', missing_scopes: ['gist'] };
+    answers(200, { accounts: [lacksScope, { ...GITHUB, reason: null, reason_since: null, missing_scopes: [] }] });
+    const [first, second] = await sam().accounts.list();
+    expect(first).toMatchObject({
+      state: 'active', reason: 'permission_missing', reasonSince: new Date('2026-12-24T09:30:00Z'), missingScopes: ['gist'],
+    });
+    expect([second.reason, second.reasonSince, second.missingScopes]).toEqual([undefined, undefined, []]);
   });
 
   it('is empty for a principal with no accounts', async () => {

@@ -37,6 +37,18 @@ export interface ConnectedAccountInfo {
   readonly providerAccountId?: string;
   /** When the person last connected it. */
   readonly connectedAt: Date;
+  /**
+   * Why it can't be used now, or missing: `'access_removed'`, `'access_lost'`
+   * or `'permission_missing'`, which connecting again fixes; `'setup_broken'`,
+   * when your OAuth app has to be fixed in Studio first; or `'revoked'`. An
+   * `'active'` account can have one: with `'permission_missing'` it still works
+   * for agents that need less. A newer runtime can answer other reasons.
+   */
+  readonly reason?: string;
+  /** When that began. Missing with no `reason`. */
+  readonly reasonSince?: Date;
+  /** The scopes your agents need and the person hasn't granted, for `'permission_missing'`. */
+  readonly missingScopes: readonly string[];
 }
 
 /** One of your users. Get it from {@link Client.principal} (preview). */
@@ -237,5 +249,8 @@ function parseAccounts(body: any): ConnectedAccountInfo[] {
     scopes: account.scopes ?? [],
     providerAccountId: account.provider_account_id || undefined,
     connectedAt: date(account.connected_at),
+    reason: account.reason || undefined,
+    reasonSince: account.reason_since ? date(account.reason_since) : undefined,
+    missingScopes: account.missing_scopes ?? [],
   }));
 }
