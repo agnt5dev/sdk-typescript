@@ -113,6 +113,12 @@ fn snapshot_requests(
         entity_key,
         scope: scope.into(),
         scope_id,
+        // Named so the runtime takes the environment from the run.
+        run_id: snapshot.run_id.clone(),
+        worker_id: required("worker_id")?,
+        worker_session_id: required("worker_session_id")?,
+        lease_id: required("lease_id")?,
+        attempt: Some(attempt),
     };
     let write = PutEntityStateRequest {
         project_id: read.project_id.clone(),
@@ -122,9 +128,9 @@ fn snapshot_requests(
         scope_id: read.scope_id.clone(),
         state_json: snapshot.state_json.as_bytes().to_vec(),
         expected_version: 0,
-        worker_id: required("worker_id")?,
-        worker_session_id: required("worker_session_id")?,
-        lease_id: required("lease_id")?,
+        worker_id: read.worker_id.clone(),
+        worker_session_id: read.worker_session_id.clone(),
+        lease_id: read.lease_id.clone(),
         attempt: Some(attempt),
         run_id: snapshot.run_id.clone(),
         operation_id: uuid::Uuid::new_v4().to_string(),
@@ -161,6 +167,10 @@ mod tests {
         assert_eq!(read.entity_type, "WorkflowEntity");
         assert_eq!(read.entity_key, "run:run-1");
         assert_eq!(read.scope_id, "run-1");
+        assert_eq!(read.run_id, "run-1");
+        assert_eq!(read.worker_session_id, "session-1");
+        assert_eq!(read.lease_id, "lease-1");
+        assert_eq!(read.attempt, Some(2));
         assert_eq!(write.project_id, "project-1");
         assert_eq!(write.worker_id, "worker-1");
         assert_eq!(write.worker_session_id, "session-1");
