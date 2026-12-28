@@ -74,14 +74,22 @@ export function runCountingReads<T>(path: string, body: () => T): T {
   return enclosingStep.run({ path, reads: 0, activation: currentActivation() }, body);
 }
 
-const callingRun = new AsyncLocalStorage<{ now(): Promise<Date> }>();
+/** The run a serverless handler is called for. */
+interface CallingRun {
+  now(): Promise<Date>;
+  runId?: string;
+  metadata?: Record<string, string>;
+}
+
+const callingRun = new AsyncLocalStorage<CallingRun>();
 
 /**
- * Run a serverless handler so that entity methods it calls read its time. The
+ * Run a serverless handler so that entity methods it calls read its time, and
+ * the runs it starts name it as their parent. The
  * propagated context would do, but model calls and the framework integrations
  * act on that one too, and serverless runs don't record those.
  */
-export function runAsCaller<T>(run: { now(): Promise<Date> }, body: () => T): T {
+export function runAsCaller<T>(run: CallingRun, body: () => T): T {
   return callingRun.run(run, body);
 }
 

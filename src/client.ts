@@ -17,6 +17,25 @@ import type { BatchEvalItem } from './eval.js';
 import { abortable, combineSignals, throwIfAborted } from './cancellation.js';
 import { resolveGatewayUrl } from './gateway-url.js';
 import { PrincipalProxy } from './principal.js';
+import { getCurrentContext } from './async-context.js';
+import { currentCaller } from './run-clock.js';
+
+/**
+ * Name the run a call is made from, and that run's root, when it is made from
+ * inside one. The runtime then knows the new run is its child. A run the
+ * caller names itself wins.
+ */
+function callingRunHeaders(named: { parentRunId?: string; rootRunId?: string } = {}): Record<string, string> {
+  const run = getCurrentContext() ?? currentCaller();
+  const parentRunId = named.parentRunId || run?.runId;
+  // The root of a parent the caller named isn't this run's.
+  const rootRunId = named.rootRunId
+    || (parentRunId && parentRunId === run?.runId ? run?.metadata?.root_run_id || parentRunId : undefined);
+  return {
+    ...(parentRunId ? { 'X-Parent-Run-ID': parentRunId } : {}),
+    ...(rootRunId ? { 'X-Root-Run-ID': rootRunId } : {}),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -549,7 +568,7 @@ export class Client {
       const componentType = options.componentType || 'function';
       const url = `${this.gatewayUrl}/v1/${componentType}s/${component}/run`;
 
-      const extra: Record<string, string> = {};
+      const extra: Record<string, string> = callingRunHeaders(options);
       if (options.sessionId) {
         extra['X-Session-ID'] = options.sessionId;
       }
@@ -598,8 +617,7 @@ export class Client {
         headers: this.buildHeaders(
           {
             ...(options.idempotencyKey !== undefined ? { 'Idempotency-Key': options.idempotencyKey } : {}),
-            ...(options.parentRunId ? { 'X-Parent-Run-ID': options.parentRunId } : {}),
-            ...(options.rootRunId ? { 'X-Root-Run-ID': options.rootRunId } : {}),
+            ...callingRunHeaders(options),
             ...(options.traceparent ? { traceparent: options.traceparent } : {}),
           },
           options.tenant,
@@ -816,7 +834,10 @@ export class Client {
       method: 'POST',
       headers: {
         ...this.buildHeaders(
-          options.idempotencyKey !== undefined ? { 'Idempotency-Key': options.idempotencyKey } : undefined,
+          {
+            ...callingRunHeaders(),
+            ...(options.idempotencyKey !== undefined ? { 'Idempotency-Key': options.idempotencyKey } : {}),
+          },
           options.tenant,
           { deploymentId: options.deploymentId, includeAmbientDeploymentId: false },
         ),
@@ -1146,8 +1167,24 @@ export class Client {
       return { input: item, index: i };
     });
 
+    // A header would win over every parent named in the metadata, so when an
+    // item names its own, the others carry the calling run in theirs.
+    const callingRun = options.metadata?.parent_run_id ? {} : callingRunHeaders();
+    const namesParent = (item: BatchItemInput) => Boolean(item.metadata?.parent_run_id);
+    const mixed = normalizedItems.some(item => namesParent(item as BatchItemInput));
+    const batchItems = mixed && callingRun['X-Parent-Run-ID']
+      ? (normalizedItems as BatchItemInput[]).map(item => namesParent(item) ? item : {
+        ...item,
+        metadata: {
+          ...item.metadata,
+          parent_run_id: callingRun['X-Parent-Run-ID'],
+          root_run_id: callingRun['X-Root-Run-ID'],
+        },
+      })
+      : normalizedItems;
+
     const body: Record<string, any> = {
-      items: normalizedItems,
+      items: batchItems,
       config: {
         max_concurrency: options.maxConcurrency ?? 10,
         continue_on_failure: options.continueOnFailure ?? true,
@@ -1163,9 +1200,10 @@ export class Client {
     const response = await fetch(url, {
       method: 'POST',
       headers: this.buildHeaders(
-        options.idempotencyKey !== undefined
-          ? { 'Idempotency-Key': options.idempotencyKey }
-          : undefined,
+        {
+          ...(mixed ? {} : callingRun),
+          ...(options.idempotencyKey !== undefined ? { 'Idempotency-Key': options.idempotencyKey } : {}),
+        },
         undefined,
         {
           deploymentId: options.deploymentId,
