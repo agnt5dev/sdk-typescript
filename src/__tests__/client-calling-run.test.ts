@@ -65,4 +65,19 @@ describe('a run started from inside a run', () => {
     });
     expect(named(seen)).toEqual([[null, null], [null, null]]);
   });
+
+  it('gives a batch\'s other items the calling run when one names its own parent', async () => {
+    const seen = stubGateway();
+    const client = new Client({ gatewayUrl: 'http://gateway.test' });
+    const kept = { input: {}, metadata: { tag: 'a' } };
+    await runWithContext({ runId: 'run-1', metadata: { root_run_id: 'run-0' } }, () =>
+      client.batch('report', [{ input: {}, metadata: { parent_run_id: 'run-9' } }, kept, { plain: true }]));
+    expect(named(seen)).toEqual([[null, null]]);
+    const { items } = JSON.parse(vi.mocked(fetch).mock.calls[0][1]!.body as string);
+    const calling = { parent_run_id: 'run-1', root_run_id: 'run-0' };
+    expect(items.map((item: any) => item.metadata)).toEqual([
+      { parent_run_id: 'run-9' }, { ...calling, tag: 'a' }, calling,
+    ]);
+    expect(kept.metadata).toEqual({ tag: 'a' });
+  });
 });

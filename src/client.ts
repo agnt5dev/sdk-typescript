@@ -1167,8 +1167,24 @@ export class Client {
       return { input: item, index: i };
     });
 
+    // A header would win over every parent named in the metadata, so when an
+    // item names its own, the others carry the calling run in theirs.
+    const callingRun = options.metadata?.parent_run_id ? {} : callingRunHeaders();
+    const namesParent = (item: BatchItemInput) => Boolean(item.metadata?.parent_run_id);
+    const mixed = normalizedItems.some(item => namesParent(item as BatchItemInput));
+    const batchItems = mixed && callingRun['X-Parent-Run-ID']
+      ? (normalizedItems as BatchItemInput[]).map(item => namesParent(item) ? item : {
+        ...item,
+        metadata: {
+          ...item.metadata,
+          parent_run_id: callingRun['X-Parent-Run-ID'],
+          root_run_id: callingRun['X-Root-Run-ID'],
+        },
+      })
+      : normalizedItems;
+
     const body: Record<string, any> = {
-      items: normalizedItems,
+      items: batchItems,
       config: {
         max_concurrency: options.maxConcurrency ?? 10,
         continue_on_failure: options.continueOnFailure ?? true,
@@ -1180,15 +1196,12 @@ export class Client {
     if (options.metadata) {
       body.metadata = options.metadata;
     }
-    // A header would win over a parent named in the metadata.
-    const namesParent = [options.metadata, ...normalizedItems.map(item => (item as BatchItemInput).metadata)]
-      .some(metadata => metadata?.parent_run_id);
 
     const response = await fetch(url, {
       method: 'POST',
       headers: this.buildHeaders(
         {
-          ...(namesParent ? {} : callingRunHeaders()),
+          ...(mixed ? {} : callingRun),
           ...(options.idempotencyKey !== undefined ? { 'Idempotency-Key': options.idempotencyKey } : {}),
         },
         undefined,
