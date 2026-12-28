@@ -18,6 +18,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 ### Changed
 
 - Update the native worker to SDK Core 0.7.4. A workflow's saved state is read under its run and lease, as it was already written. A finished run's result is kept and sent again while the runtime can't take it, instead of being dropped after about 9 seconds and the run executed again. A run carries on when the worker's session expires, which happens once an hour.
+- `agent_judge` tells the model which fields to return and that the score runs from 0 to 1. It did neither, so a model could score on a larger scale, and a failing verdict was then capped to 1 and passed.
+- `agent_judge` reports an error when the model's score is outside 0 to 1, instead of capping it. If your own prompt, criteria or `output_schema` asks for a larger scale, such as 1 to 5, change it to 0 to 1 or use `choice_scores`. Other judges still cap the score.
 - A child run fails to start when its parent step can't be started, as in the Python and Go SDKs. Under a step write, the parent's start is recorded before the child begins. When both that write and the `BeginActivation` that replaces it failed, the SDK ignored the error and began the child anyway, under a parent the runtime might not have as active. The child call now rejects with the parent's error, and the child's function doesn't run. The next child call in the step tries the parent again.
 
 ## [0.14.0] - 2026-12-23
