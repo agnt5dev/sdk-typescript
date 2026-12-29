@@ -33,6 +33,8 @@ export async function runChildWorkflow<T>(ctx: Context, name: string, input: unk
   if (!managed) {
     throwIfAborted(ctx.signal);
     const child = new ContextImpl(`child:${ctx.invocationId}:${key}`, `child:${ctx.runId}:${key}`, 0, name, { signal: ctx.signal });
+    // The child runs inside its caller's run, so its time is read and recorded there.
+    child.now = () => ctx.now();
     try { return await abortable(() => handler(child, input), ctx.signal); }
     finally { child.close(); }
   }
