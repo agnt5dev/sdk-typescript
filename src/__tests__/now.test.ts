@@ -402,8 +402,40 @@ describe('ctx.now() on the other contexts', () => {
     const first = await invoke();
     expect(first.output).toEqual(Array(5).fill(RUN_TIME));
     expect(Object.keys(first.checkpoint.steps)).toEqual([
-      'first/now:clock:0', 'first/now:clock:1', 'first', 'now:clock:0', 'now:clock:1', 'now:clock:2',
+      'first/child:0/now:clock:0', 'first/child:0/step:inside/now:clock:0', 'first',
+      'child:0/now:clock:0', 'child:0/step:inside/now:clock:0', 'now:clock:0',
     ]);
+    advance(HOUR);
+    expect((await invoke(first.checkpoint)).output).toEqual(first.output);
+  });
+
+  it("does not shift later reads when a child workflow skips its finished step", async () => {
+    const saved = new Map<string, unknown>();
+    const child = workflow('clock-child-saved', async ctx => {
+      // What SQLite storage does: a finished step outlives the invocation.
+      const storage = (ctx as any).storage;
+      storage.hasCheckpoint = async (key: string) => saved.has(key);
+      storage.getCheckpoint = async (key: string) => saved.get(key);
+      storage.setCheckpoint = async (key: string, value: unknown) => { saved.set(key, value); };
+      return ctx.step('inside', async () => (await ctx.now()).getTime());
+    });
+    fn('clock-parent-saved').run(async ctx => {
+      const inside = await executeChildWorkflow<unknown, number>(ctx, child, {});
+      advance(SECOND);
+      return [inside, (await ctx.now()).getTime()];
+    });
+    const invoke = async (checkpoint?: unknown) => {
+      const response = await serve({ allowUnsigned: true }).fetch(new Request('http://localhost/agnt5/invoke', {
+        method: 'POST',
+        body: JSON.stringify({
+          protocol_version: 'workerless.v1', run_id: 'r', component_type: 'function',
+          component_name: 'clock-parent-saved', input: {}, metadata: { run_time_ns: RUN_TIME_NS }, checkpoint,
+        }),
+      }));
+      return await response.json() as { output: number[]; checkpoint: unknown };
+    };
+    const first = await invoke();
+    expect(first.output).toEqual([RUN_TIME, RUN_TIME + SECOND]);
     advance(HOUR);
     expect((await invoke(first.checkpoint)).output).toEqual(first.output);
   });

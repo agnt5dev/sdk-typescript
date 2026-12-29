@@ -8,6 +8,7 @@ import {
   nextActivationOrdinal,
 } from './activation.js';
 import { decodeCheckpointOutput, encodeCheckpointOutput } from './activation-output.js';
+import { getCurrentContext } from './async-context.js';
 import { throwIfAborted } from './cancellation.js';
 import { ActivationError, ActivationErrorCode } from './errors.js';
 
@@ -72,6 +73,28 @@ const enclosingStep = new AsyncLocalStorage<{ path: string; reads: number; activ
  */
 export function runCountingReads<T>(path: string, body: () => T): T {
   return enclosingStep.run({ path, reads: 0, activation: currentActivation() }, body);
+}
+
+const childCounts = new WeakMap<object, number>();
+
+/**
+ * Run a child workflow that has no run of its own, with a count of its own for
+ * the reads inside it. Its name counts the children started from the same
+ * place, so one inside a step that a replay skips doesn't rename the others.
+ */
+export function runChildCountingReads<T>(ctx: object, body: () => T): T {
+  const step = enclosingStep.getStore();
+  // A function's context can be a wrapper, so count on the run's own.
+  const run = step ?? getCurrentContext()?.executionContext ?? currentCaller() ?? ctx;
+  const child = childCounts.get(run) ?? 0;
+  childCounts.set(run, child + 1);
+  return runCountingReads(`${step ? `${step.path}/` : ''}child:${child}`, body);
+}
+
+/** Run a step's body as {@link runCountingReads} does, named under what it is inside. */
+export function runNestedCountingReads<T>(path: string, body: () => T): T {
+  const step = enclosingStep.getStore();
+  return runCountingReads(step ? `${step.path}/${path}` : path, body);
 }
 
 /** The run a serverless handler is called for. */
