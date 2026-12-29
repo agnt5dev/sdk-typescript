@@ -327,6 +327,8 @@ pub struct NativeActivationDecision {
     pub fence_token: Option<Buffer>,
     pub replay_output: Option<Buffer>,
     pub message: Option<String>,
+    pub error_code: Option<String>,
+    pub error_data: Option<Buffer>,
 }
 
 #[cfg(feature = "durable-activation-v1")]
@@ -991,6 +993,8 @@ impl From<step_write_bridge::DecisionFields> for NativeActivationDecision {
             fence_token: decision.fence_token.map(Into::into),
             replay_output: decision.replay_output.map(Into::into),
             message: decision.message,
+            error_code: decision.error_code,
+            error_data: decision.error_data.map(Into::into),
         }
     }
 }

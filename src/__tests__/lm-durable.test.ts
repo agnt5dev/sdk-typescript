@@ -377,6 +377,47 @@ describe('LM durable activation', () => {
     expect(transport.completeRequests).toHaveLength(0);
   });
 
+  it.each(['generate', 'stream'] as const)('throws the recorded error of a failed %s call again, without calling the model', async method => {
+    const model = method === 'generate' ? generate : stream;
+    model.mockReset();
+    model.mockRejectedValueOnce(new TypeError('provider refused'));
+    const transport = new ModelActivationTransport();
+    const call = async () => {
+      const context = durableContext(transport);
+      const request = { model: 'openai/gpt-4o-mini', messages: [{ role: 'user' as const, content: 'hello' }] };
+      return runWithContext({ runId: context.runId, executionContext: context }, async () =>
+        (method === 'generate' ? LM.openai().generate(request) : LM.openai().stream(request, () => {})));
+    };
+    await expect(call()).rejects.toThrow('provider refused');
+
+    const [{ activationId: id, errorCode, errorData }] = transport.failRequests;
+    const recorded = { kind: 'UNKNOWN_OUTCOME' as const, activationId: id, attempt: 0, acceptedJournalOffset: 9n, message: errorCode, errorCode };
+    transport.begin = async () => ({ ...recorded, errorData });
+    const replayed = await call().catch(error => error);
+    expect(replayed).toBeInstanceOf(TypeError);
+    expect(replayed).toMatchObject({ message: 'provider refused', code: errorCode });
+    expect(model).toHaveBeenCalledOnce();
+
+    transport.begin = async () => recorded;
+    await expect(call()).rejects.toMatchObject({ name: 'ActivationError', code: 'UNKNOWN_OUTCOME' });
+  });
+
+  it('keeps an unknown outcome when a stream ended without a response', async () => {
+    stream.mockReset();
+    stream.mockResolvedValueOnce(undefined);
+    const transport = new ModelActivationTransport();
+    const call = async () => {
+      const context = durableContext(transport);
+      return runWithContext({ runId: context.runId, executionContext: context }, () => LM.openai().stream({
+        model: 'openai/gpt-4o-mini', messages: [{ role: 'user', content: 'hello' }],
+      }, () => {}));
+    };
+    await expect(call()).rejects.toMatchObject({ name: 'ActivationError', code: 'UNKNOWN_OUTCOME' });
+    const [{ activationId: id, errorCode, errorData }] = transport.failRequests;
+    transport.begin = async () => ({ kind: 'UNKNOWN_OUTCOME', activationId: id, attempt: 0, acceptedJournalOffset: 9n, message: errorCode, errorCode, errorData });
+    await expect(call()).rejects.toMatchObject({ name: 'ActivationError', code: 'UNKNOWN_OUTCOME' });
+  });
+
   it('classifies an interrupted stream with bounded non-text evidence', async () => {
     stream.mockReset();
     stream.mockImplementationOnce(async (_request, callback) => {

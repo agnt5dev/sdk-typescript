@@ -21,6 +21,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Update the native worker to SDK Core 0.7.4. A workflow's saved state is read under its run and lease, as it was already written. A finished run's result is kept and sent again while the runtime can't take it, instead of being dropped after about 9 seconds and the run executed again. A run carries on when the worker's session expires, which happens once an hour.
 - A child run fails to start when its parent step can't be started, as in the Python and Go SDKs. Under a step write, the parent's start is recorded before the child begins. When both that write and the `BeginActivation` that replaces it failed, the SDK ignored the error and began the child anyway, under a parent the runtime might not have as active. The child call now rejects with the parent's error, and the child's function doesn't run. The next child call in the step tries the parent again.
 
+### Fixed
+
+- A step, tool, child, function or model call that failed earlier throws its recorded error when the run is retried or replayed, as in the Python SDK, instead of an `ActivationError` that says `activation has an unknown external outcome`. A workflow that catches the error takes the same branch, and a saga runs its compensations. The error has the recorded `message` and class name, and its `code` is the code the failure was recorded under, such as `STEP_FAILED`. `instanceof` works for JavaScript's own error classes and the SDK's, but not for yours, so check `name` or `message` for those. A call whose worker was lost still throws the `ActivationError`.
+
 ## [0.14.0] - 2026-12-23
 
 ### Added

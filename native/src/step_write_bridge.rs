@@ -240,6 +240,9 @@ pub(crate) struct DecisionFields {
     pub fence_token: Option<Vec<u8>>,
     pub replay_output: Option<Vec<u8>>,
     pub message: Option<String>,
+    /// The code and inline data of the error an unknown outcome recorded.
+    pub error_code: Option<String>,
+    pub error_data: Option<Vec<u8>>,
 }
 
 /// What a begin decided, as TypeScript reads it.
@@ -253,6 +256,7 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
             fence_token: Some(receipt.fence_token),
             replay_output: None,
             message: None,
+            ..DecisionFields::default()
         }),
         ActivationDecision::Replay(receipt) => {
             let replay_output = match receipt.result.value {
@@ -282,6 +286,7 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
                 fence_token: None,
                 replay_output: Some(replay_output),
                 message: None,
+                ..DecisionFields::default()
             })
         }
         ActivationDecision::Wait {
@@ -295,6 +300,7 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
             fence_token: None,
             replay_output: None,
             message: Some("activation attempt is owned by another worker session".to_string()),
+            ..DecisionFields::default()
         }),
         ActivationDecision::Conflict {
             activation_id,
@@ -307,6 +313,7 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
             fence_token: None,
             replay_output: None,
             message: Some(receipt.message),
+            ..DecisionFields::default()
         }),
         ActivationDecision::Cancelled {
             activation_id,
@@ -320,6 +327,7 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
             fence_token: None,
             replay_output: None,
             message: Some("activation is cancelled".to_string()),
+            ..DecisionFields::default()
         }),
         ActivationDecision::UnknownOutcome {
             activation_id,
@@ -331,7 +339,14 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
             accepted_journal_offset: receipt.accepted_journal_offset.to_string(),
             fence_token: None,
             replay_output: None,
-            message: Some(receipt.error_code),
+            message: Some(receipt.error_code.clone()),
+            error_code: Some(receipt.error_code),
+            // Data kept by reference isn't fetched here: without it the
+            // outcome stays unknown, as it would with no recorded error.
+            error_data: match receipt.error_data.and_then(|data| data.value) {
+                Some(activation_payload::Value::InlineData(value)) => Some(value),
+                Some(activation_payload::Value::Reference(_)) | None => None,
+            },
         }),
         // A decision this binding doesn't handle yet, such as the tool
         // policy's APPROVAL_REQUIRED and DENIED in newer sdk-core releases.
@@ -403,6 +418,7 @@ fn written_decision(response: BeginActivationResponse) -> Result<DecisionFields,
             fence_token: None,
             replay_output: None,
             message: None,
+            ..DecisionFields::default()
         });
     }
     decision_fields(activation_decision(response)?)
@@ -474,7 +490,9 @@ pub(crate) fn write_result(reply: ActivationWriteReply) -> Result<WriteResultFie
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agnt5_sdk_core::pb::{ActivationErrorDetail, ActivationWriteResult};
+    use agnt5_sdk_core::pb::{
+        ActivationErrorDetail, ActivationUnknownOutcomeReceipt, ActivationWriteResult,
+    };
 
     fn bytes(value: &str) -> Vec<u8> {
         value.as_bytes().to_vec()
@@ -734,6 +752,44 @@ mod tests {
         let decision = replay.decision.expect("decision");
         assert_eq!(decision.kind, "REPLAY");
         assert_eq!(decision.replay_output.as_deref(), Some(b"\"r\"".as_slice()));
+    }
+
+    #[test]
+    fn an_unknown_outcome_has_the_error_it_recorded() {
+        let decided = |error_data| {
+            let result = write_result(ActivationWriteReply::Result(Box::new(
+                ActivationWriteResult {
+                    decision: Some(BeginActivationResponse {
+                        outcome: BeginActivationOutcome::UnknownOutcome as i32,
+                        activation_id: "actv1_a".into(),
+                        unknown_outcome: Some(ActivationUnknownOutcomeReceipt {
+                            error_code: "STEP_FAILED".into(),
+                            error_data,
+                            accepted_journal_offset: 42,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..result(ActivationWriteOutcome::Decided)
+                },
+            )))
+            .unwrap();
+            result.decision.expect("decision")
+        };
+
+        let decision = decided(Some(ActivationPayload {
+            value: Some(activation_payload::Value::InlineData(
+                b"{\"message\":\"boom\"}".to_vec(),
+            )),
+        }));
+        assert_eq!(decision.kind, "UNKNOWN_OUTCOME");
+        assert_eq!(decision.message.as_deref(), Some("STEP_FAILED"));
+        assert_eq!(decision.error_code.as_deref(), Some("STEP_FAILED"));
+        assert_eq!(
+            decision.error_data.as_deref(),
+            Some(b"{\"message\":\"boom\"}".as_slice())
+        );
+
+        assert!(decided(None).error_data.is_none());
     }
 
     #[test]

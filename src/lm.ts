@@ -50,6 +50,7 @@ import type {
   ActivationDecision,
   ActivationEvidence,
 } from './activation.js';
+import { recordedFailure } from './recorded-failure.js';
 import { tryLoadNativeBindings } from '#native-loader';
 import {
   createEdgeLanguageModel,
@@ -1344,7 +1345,13 @@ export class LM {
       callback({ chunkType: 'completed', response: replayed });
       return;
     }
-    if (decision.kind !== 'EXECUTE') throw activationDecisionError(decision);
+    if (decision.kind !== 'EXECUTE') {
+      const failed = recordedFailure(decision, 'MODEL_STREAM_INTERRUPTED');
+      // A stream that ended without a response failed with an unknown outcome
+      // the first time too.
+      if (failed && !(failed.error instanceof ActivationError)) throw failed.error;
+      throw activationDecisionError(decision);
+    }
 
     const partialHash = createHash('sha256');
     let partialChunks = 0;

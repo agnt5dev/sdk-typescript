@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { ActivationError, ActivationErrorCode, ToolCannotPauseError } from './errors.js';
 import { measureBusiness } from './core-metrics.js';
 import { isControlFlow } from './control-flow.js';
+import { recordedFailure } from './recorded-failure.js';
 import { currentDisplayParentCorrelationId, runWithDisplayParent } from './display-parent-context.js';
 import { normalizeStepInput } from './step-input.js';
 
@@ -160,6 +161,9 @@ export interface ActivationDecision {
   fenceToken?: Uint8Array;
   replayOutput?: Uint8Array;
   message?: string;
+  /** On `UNKNOWN_OUTCOME`: the code the failure was recorded under, and its error as JSON. */
+  errorCode?: string;
+  errorData?: Uint8Array;
 }
 
 export interface ActivationCompletionReceipt {
@@ -379,6 +383,8 @@ export class NativeActivationTransport implements ActivationTransport {
       fenceToken: optionalBytes(response.fenceToken),
       replayOutput: optionalBytes(response.replayOutput),
       message: response.message,
+      errorCode: response.errorCode ?? undefined,
+      errorData: optionalBytes(response.errorData),
     };
   }
 
@@ -444,6 +450,8 @@ export class NativeActivationTransport implements ActivationTransport {
         fenceToken: optionalBytes(decision.fenceToken),
         replayOutput: optionalBytes(decision.replayOutput),
         message: decision.message,
+        errorCode: decision.errorCode ?? undefined,
+        errorData: optionalBytes(decision.errorData),
       } : undefined,
       errorCode: response.errorCode ?? undefined,
       message: response.message ?? undefined,
@@ -712,6 +720,16 @@ function failureData(error: unknown): Uint8Array {
     message: error instanceof Error ? error.message : String(error),
     type: error instanceof Error ? error.constructor.name : typeof error,
   }));
+}
+
+/**
+ * What to throw for a decision that neither runs the work nor has a result:
+ * the work's own error when it already failed, so code that caught it the
+ * first time catches it again.
+ */
+function refusedDecision<T>(decision: ActivationDecision, options: ActivationRunOptions<T>): unknown {
+  const failed = recordedFailure(decision, options.failureErrorCode ?? 'STEP_FAILED');
+  return failed ? failed.error : activationDecisionError(decision);
 }
 
 /** A REFUSED write raises the error the classic call would have. */
@@ -1175,7 +1193,7 @@ export class ActivationClient {
         // admits the attempt that ran.
         if (decision.kind === 'EXECUTE') return this.runAdmitted(request, execute, options, { run: ran, attempt });
         if (decision.kind === 'REPLAY') return this.replay(decision, options);
-        throw activationDecisionError(decision);
+        throw refusedDecision(decision, options);
       }
       case 'REFUSED':
         throw activationWriteRefusal(result, id, attempt);
@@ -1326,7 +1344,7 @@ export class ActivationClient {
     admitted = undefined;
     if (decision.kind === 'REPLAY') return this.replay(decision, options);
     if (decision.kind !== 'EXECUTE') {
-      throw activationDecisionError(decision);
+      throw refusedDecision(decision, options);
     }
     const prior = ran?.attempt === decision.attempt ? ran.run : undefined;
     ran = undefined;
