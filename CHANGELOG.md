@@ -23,7 +23,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
-- A step, tool, child, function or model call that failed earlier throws its recorded error when the run is retried or replayed, as in the Python SDK, instead of an `ActivationError` that says `activation has an unknown external outcome`. A workflow that catches the error takes the same branch, and a saga runs its compensations. The error has the recorded `message` and class name, and its `code` is the code the failure was recorded under, such as `STEP_FAILED`. `instanceof` works for JavaScript's own error classes and the SDK's, but not for yours, so check `name` or `message` for those. A call whose worker was lost still throws the `ActivationError`.
+- A step, tool, child, function or model call that failed earlier throws its recorded error when the run is retried or replayed, as in the Python SDK, instead of an `ActivationError` that says `activation has an unknown external outcome`. A workflow that catches the error takes the same branch, and a saga runs its compensations. The error has the recorded `message` and class name, and its `code` is the code the failure was recorded under, such as `STEP_FAILED`. `instanceof` works for JavaScript's own error classes and the SDK's, but not for yours, so check `message` for those. The name is the class's: a `name` set another way, such as a step timeout's `TimeoutError`, isn't kept. A call whose worker was lost still throws the `ActivationError`.
 
 ## [0.14.0] - 2026-12-23
 

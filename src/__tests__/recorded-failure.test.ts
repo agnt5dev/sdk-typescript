@@ -19,6 +19,7 @@ import {
 import { isControlFlow } from '../control-flow.js';
 import { step } from '../step.js';
 import { Tool } from '../tool.js';
+import { saga } from '../workflow-utils.js';
 
 const encoder = new TextEncoder();
 
@@ -134,6 +135,41 @@ describe('a recorded failure', () => {
     expect(await workflow(context(journal))).toBe(recorded);
   });
 
+  it('is recorded under its own class when it fails the step around it', async () => {
+    const journal = new FailureJournal();
+    const charge = vi.fn(decline);
+    const run = () => thrown(() => {
+      const ctx = context(journal);
+      return ctx.step('outer', () => ctx.step('charge', charge));
+    });
+    const outerType = () => JSON.parse(new TextDecoder().decode([...journal.failures.values()].at(-1)!.errorData)).type;
+    await run();
+    expect(journal.failures.size).toBe(2);
+    expect(outerType()).toBe('CardDeclined');
+
+    // The worker stopped before it recorded that the outer step failed.
+    journal.failures.delete([...journal.failures.keys()].at(-1)!);
+    journal.replaying = true;
+    await run();
+    expect(charge).toHaveBeenCalledOnce();
+    expect(journal.failures.size).toBe(2);
+    expect(outerType()).toBe('CardDeclined');
+  });
+
+  it('rolls a saga back', async () => {
+    const journal = new FailureJournal();
+    const refund = vi.fn(async () => {});
+    await thrown(() => context(journal).step('ship', decline));
+    journal.replaying = true;
+    const ctx = context(journal);
+    const error = await thrown(() => saga(ctx as any, [
+      [async () => 'charged', refund],
+      [async () => ctx.step('ship', decline), async () => {}],
+    ]));
+    expect(error.message).toBe('card declined');
+    expect(refund).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ['a built-in error', () => new TypeError('not a number')],
     ['an SDK error', () => new ConnectionError('refused')],
@@ -148,7 +184,21 @@ describe('a recorded failure', () => {
     const replayed = await run();
     expect(String(replayed)).toBe(String(first));
     expect(Object.getPrototypeOf(replayed)).toBe(Object.getPrototypeOf(first));
+    if (first instanceof ToolCannotPauseError) expect(replayed.code).toBe(first.code);
     if (first instanceof AggregateError) expect(replayed.errors).toEqual([]);
+  });
+
+  // Only an error's class name is recorded. A step's timeout is a plain Error
+  // that was given a name, so the name is lost. This shows the gap. It isn't
+  // wanted behavior.
+  it('loses the name of a step timeout, but keeps its message', async () => {
+    const journal = new FailureJournal();
+    const slow = step('slow', (ctx: any) => new Promise<void>(resolve => ctx.signal.addEventListener('abort', () => resolve())), { timeoutMs: 5 });
+    const first = await thrown(() => context(journal).step(slow));
+    journal.replaying = true;
+    const replayed = await thrown(() => context(journal).step(slow));
+    expect([first.name, replayed.name]).toEqual(['TimeoutError', 'Error']);
+    expect(replayed.message).toBe(first.message);
   });
 
   it.each<[string, Failure]>([

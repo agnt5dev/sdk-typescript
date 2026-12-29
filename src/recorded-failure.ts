@@ -12,6 +12,12 @@ function sdkErrorClass(type: string): { prototype: Error } | undefined {
   return typeof found === 'function' && found.prototype instanceof Error ? found as unknown as { prototype: Error } : undefined;
 }
 
+function namedErrorClass(name: string): new (message: string) => Error {
+  const named = class extends Error {};
+  Object.defineProperty(named, 'name', { value: name });
+  return named;
+}
+
 /**
  * What the work itself threw when it failed earlier, if that is what
  * `decision` reports, in a box because work can throw any value.
@@ -34,21 +40,23 @@ export function recordedFailure(decision: ActivationDecision, errorCode: string)
   const type = typeof data.type === 'string' ? data.type : '';
   if (type === 'string') return { error: message };
 
-  const error = new Error(message);
   const builtIn = Object.prototype.hasOwnProperty.call(BUILT_IN_ERRORS, type) ? BUILT_IN_ERRORS[type] : undefined;
-  const sdkClass = builtIn ? undefined : sdkErrorClass(type);
-  const known = builtIn ?? sdkClass;
+  const known = builtIn ?? sdkErrorClass(type);
+  // A user's own class is only known by its name. The stand-in has that name,
+  // so the type is recorded unchanged if this error fails the work around it.
+  const error = known || !type ? new Error(message) : new (namedErrorClass(type))(message);
   // `instanceof` works again for these classes. Their constructors don't run,
   // because their arguments aren't recorded: a field one would have set is
-  // missing instead of wrong. A user's own class is only known by its name.
+  // missing instead of wrong.
   if (known) Object.setPrototypeOf(error, known.prototype);
+  // The one SDK class with a fixed code, and with its parent's name.
+  const cannotPause = type === 'ToolCannotPauseError';
   if (!builtIn && type) {
     Object.defineProperty(error, 'name', {
-      // The one SDK class that keeps its parent's name.
-      value: type === 'ToolCannotPauseError' ? 'ConfigurationError' : type,
+      value: cannotPause ? 'ConfigurationError' : type,
       configurable: true, enumerable: false, writable: true,
     });
   }
   if (error instanceof AggregateError) error.errors = [];
-  return { error: Object.assign(error, { code: errorCode }) };
+  return { error: Object.assign(error, { code: cannotPause ? 'TOOL_CANNOT_PAUSE' : errorCode }) };
 }
