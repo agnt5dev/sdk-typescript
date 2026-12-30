@@ -1485,13 +1485,15 @@ impl Worker {
         // Shared response map for the handler closure
         let response_map = self.response_map.clone();
         let worker_id = self.config.worker_id.clone();
+        let workflow_state = self.workflow_state.clone();
 
         // Create message handler that calls TypeScript callback
         let message_handler =
-            move |runtime_msg: RuntimeMessage, _tx: flume::Sender<ServiceMessage>| {
+            move |runtime_msg: RuntimeMessage, slot: flume::Sender<ServiceMessage>| {
                 let handler_clone = handler.clone();
                 let response_map = response_map.clone();
                 let worker_id = worker_id.clone();
+                let workflow_state = workflow_state.clone();
 
                 async move {
                     use agnt5_sdk_core::pb::runtime_message;
@@ -1501,6 +1503,10 @@ impl Worker {
                     // handled internally by the core worker — skip them here.
                     let dispatch_request = match runtime_msg.message_data {
                         Some(runtime_message::MessageData::DispatchComponent(req)) => req,
+                        Some(runtime_message::MessageData::RuntimeServiceResponse(response)) => {
+                            workflow_state.answer(response);
+                            return Ok(None);
+                        }
                         _ => {
                             return Ok(None);
                         }
@@ -1542,6 +1548,8 @@ impl Worker {
                         input_json,
                         metadata: dispatch_request.metadata.clone(),
                     };
+
+                    let _open_run = workflow_state.open(&dispatch_request.metadata, slot);
 
                     // Set up response channel BEFORE firing the JS callback.
                     // JS handler calls resolveResponse(invocationId, json) when done.
