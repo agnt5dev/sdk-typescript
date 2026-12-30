@@ -50,7 +50,7 @@ import type {
   ActivationDecision,
   ActivationEvidence,
 } from './activation.js';
-import { recordedFailure } from './recorded-failure.js';
+import { failureRecord, recordedFailure } from './recorded-failure.js';
 import { tryLoadNativeBindings } from '#native-loader';
 import {
   createEdgeLanguageModel,
@@ -1386,10 +1386,7 @@ export class LM {
       });
       await client.fail(activationRequest, decision, {
         errorCode: 'MODEL_STREAM_INTERRUPTED',
-        errorData: new TextEncoder().encode(JSON.stringify({
-          message: error instanceof Error ? error.message : String(error),
-          type: error instanceof Error ? error.constructor.name : typeof error,
-        })),
+        errorData: failureRecord(error),
         retryable: modelFailureRetryable(policy, error),
         externalOutcomeCertainty: 'UNKNOWN',
         evidence,
@@ -1412,10 +1409,7 @@ export class LM {
       });
       await client.fail(activationRequest, decision, {
         errorCode: 'MODEL_STREAM_INTERRUPTED',
-        errorData: new TextEncoder().encode(JSON.stringify({
-          message: error.message,
-          type: error.constructor.name,
-        })),
+        errorData: failureRecord(error),
         retryable: policy === ActivationRecoveryPolicy.IdempotentRetry ||
           policy === ActivationRecoveryPolicy.DurableSteps,
         externalOutcomeCertainty: 'UNKNOWN',
