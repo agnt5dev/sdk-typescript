@@ -280,6 +280,14 @@ parity, but it does not establish AsyncLocalStorage execution context today.
 Third-party capture therefore remains a no-op on that path until workerless
 context propagation is implemented.
 
+## Telemetry export
+
+A worker sends traces, logs and metrics only when `OTEL_EXPORTER_OTLP_ENDPOINT`
+names a collector. Workers that AGNT5 runs and `agnt5 dev` set it for you. Set
+`OTEL_SDK_DISABLED=true` to turn all of it off, even when an endpoint is set. Any
+other value leaves it on. Run events, which Studio shows, are not telemetry and
+are still sent.
+
 ## Examples and documentation
 
 - [`examples/`](examples/) includes functions, workflows, agents, streaming,
