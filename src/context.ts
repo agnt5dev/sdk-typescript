@@ -34,6 +34,8 @@ import type { Caller } from './caller.js';
 import { progressReport } from './progress.js';
 import type { ProgressOptions } from './progress.js';
 import { abortable, throwIfAborted } from './cancellation.js';
+import { isControlFlow } from './control-flow.js';
+import { callLabel, nextStepCall, runInsideStep, SavedSteps } from './step-identity.js';
 import { readRunTime, RunClock, runNestedCountingReads } from './run-clock.js';
 
 function getNativeLogFn() {
@@ -54,6 +56,8 @@ interface StorageBackend {
   hasCheckpoint(key: string): Promise<boolean>;
   getCheckpoint(key: string): Promise<any | undefined>;
   setCheckpoint(key: string, value: any): Promise<void>;
+  /** The checkpoints whose keys start with "step:". */
+  stepCheckpoints(): Promise<Array<[string, any]>>;
 }
 
 /**
@@ -137,6 +141,11 @@ export class SQLiteStorage implements StorageBackend {
     `).run(key, json, Date.now());
   }
 
+  async stepCheckpoints(): Promise<Array<[string, any]>> {
+    const rows = this.db.prepare(`SELECT key, value FROM checkpoints WHERE key GLOB 'step:*'`).all() as Array<{ key: string; value: string }>;
+    return rows.map(row => [row.key, decodeCheckpointValue(JSON.parse(row.value))]);
+  }
+
   close(): void {
     this.db.close();
   }
@@ -197,6 +206,10 @@ class MemoryStorage implements StorageBackend {
   async setCheckpoint(key: string, value: any): Promise<void> {
     this.checkpoints.set(key, value);
   }
+
+  async stepCheckpoints(): Promise<Array<[string, any]>> {
+    return [...this.checkpoints].filter(([key]) => key.startsWith('step:'));
+  }
 }
 
 /**
@@ -207,6 +220,8 @@ export class ContextImpl implements Context {
   private _pauseIndex = 0;
   private _emitter?: EventEmitter;
   private _checkpointSnapshot = new Map<string, any>();
+  private _stepCalls = new Map<string, number>();
+  private _savedSteps?: Promise<SavedSteps>;
   private _workerlessDeadlineMs?: number;
   private _workerlessYieldBeforeMs: number;
   private _activationClient?: ActivationClient;
@@ -347,21 +362,39 @@ export class ContextImpl implements Context {
       this._checkpointSnapshot.set(request.stableKey, result);
       return result;
     }
-    const checkpointKey = options?.key ? `step:${stepName}:${options.key}` : `step:${stepName}`;
+    // Numbered before anything is awaited, so steps started together keep the
+    // order they were called in.
+    const next = nextStepCall(this._stepCalls, stepName, options?.key);
+    const steps = await (this._savedSteps ??= this.loadSavedSteps());
+    const saved = await steps.result(next);
+    if ('key' in saved) return saved.value as T;
+    const call = saved.runAs;
 
-    // Check if step already executed (checkpoint exists)
-    if (await this.storage.hasCheckpoint(checkpointKey)) {
-      return await this.storage.getCheckpoint(checkpointKey);
+    let result: T;
+    try {
+      result = await runInsideStep(this._stepCalls, call, () =>
+        runNestedCountingReads(`step:${callLabel(call)}`, () => runInWorkflowStep(body), `step:${call.name}`));
+    } catch (error) {
+      if (!isControlFlow(error)) await steps.fail(call, error);
+      throw error;
     }
-
-    // Execute step
-    const result = await runNestedCountingReads(checkpointKey, () => runInWorkflowStep(body));
-
-    // Checkpoint result
-    await this.storage.setCheckpoint(checkpointKey, result);
-    this._checkpointSnapshot.set(checkpointKey, result);
-
+    try {
+      await steps.record(call, result);
+    } catch (error) {
+      // JSON can't hold the result, or the storage failed. The workflow sees
+      // this error, so a resumed run has to see it too.
+      await steps.fail(call, error).catch(() => {});
+      throw error;
+    }
     return result;
+  }
+
+  private async loadSavedSteps(): Promise<SavedSteps> {
+    const values = new Map(await this.storage.stepCheckpoints());
+    return new SavedSteps(values, 'step:', message => this.logger.warn(message), async (key, value) => {
+      await this.storage.setCheckpoint(key, value);
+      this._checkpointSnapshot.set(key, value);
+    }, this._stepCalls);
   }
 
   async yieldIfNeeded(reason = 'budget'): Promise<void> {

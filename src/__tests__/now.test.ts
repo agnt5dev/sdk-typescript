@@ -265,6 +265,9 @@ describe('ctx.now() on a run the runtime records', () => {
   });
 });
 
+/** The keys the versions before look for, and the notes about steps. */
+const withoutReadNotes = (steps: object) => Object.keys(steps).filter(key => !key.startsWith('__agnt5__/read@'));
+
 describe('ctx.now() on the other contexts', () => {
   it("is the machine's time and unrecorded without a worker", async () => {
     const ctx = new ContextImpl('i', 'r', 0, 'w', { storage: 'memory' });
@@ -313,7 +316,7 @@ describe('ctx.now() on the other contexts', () => {
     };
     const first = await invoke();
     expect(first.output).toEqual([RUN_TIME, RUN_TIME, RUN_TIME]);
-    expect(Object.keys(first.checkpoint.steps)).toEqual(['now:clock:0', 'inside/now:clock:0', 'inside', 'now:clock:1']);
+    expect(withoutReadNotes(first.checkpoint.steps)).toEqual(['now:clock:0', 'inside/now:clock:0', '__agnt5__/step@inside', 'inside', 'now:clock:1']);
     advance(HOUR);
     expect((await invoke(first.checkpoint)).output).toEqual(first.output);
   });
@@ -401,13 +404,31 @@ describe('ctx.now() on the other contexts', () => {
     };
     const first = await invoke();
     expect(first.output).toEqual(Array(5).fill(RUN_TIME));
-    expect(Object.keys(first.checkpoint.steps)).toEqual([
-      'first/child:0/now:clock:0', 'first/child:0/step:inside/now:clock:0', 'first',
+    expect(withoutReadNotes(first.checkpoint.steps)).toEqual([
+      'first/child:0/now:clock:0', 'first/child:0/step:inside/now:clock:0', '__agnt5__/step@first', 'first',
       'child:0/now:clock:0', 'child:0/step:inside/now:clock:0', 'now:clock:0',
     ]);
     advance(HOUR);
     expect((await invoke(first.checkpoint)).output).toEqual(first.output);
   });
+
+  it.each([['order', false], ['order:42', false], ['a/b', true], ['50%', true]] as const)(
+    'finds the time that an earlier version read in step %s of a child workflow, nested %s', async (name, nested) => {
+      const child = workflow('clock-child-old', ctx => {
+        const stamp = () => ctx.step(name, async () => (await ctx.now()).getTime());
+        return nested ? ctx.step('x:y', stamp) : stamp();
+      });
+      fn('clock-parent-old').run(ctx => executeChildWorkflow<unknown, number>(ctx, child, {}));
+      const read = `child:0/${nested ? 'step:x:y/' : ''}step:${name}/now:clock:0`;
+      const response = await serve({ allowUnsigned: true }).fetch(new Request('http://localhost/agnt5/invoke', {
+        method: 'POST',
+        body: JSON.stringify({
+          protocol_version: 'workerless.v1', run_id: 'r', component_type: 'function', component_name: 'clock-parent-old',
+          input: {}, metadata: { run_time_ns: RUN_TIME_NS }, checkpoint: { steps: { [read]: '1700000000000000000' } },
+        }),
+      }));
+      expect((await response.json() as { output: number }).output).toBe(1_700_000_000_000);
+    });
 
   it("does not shift later reads when a child workflow skips its finished step", async () => {
     const saved = new Map<string, unknown>();
