@@ -382,7 +382,7 @@ describe('LM durable activation', () => {
   it.each(['generate', 'stream'] as const)('throws the recorded error of a failed %s call again, without calling the model', async method => {
     const model = method === 'generate' ? generate : stream;
     model.mockReset();
-    model.mockRejectedValueOnce(new TypeError('provider refused'));
+    model.mockRejectedValueOnce(Object.assign(new TypeError('provider refused'), { name: 'ProviderError' }));
     const transport = new ModelActivationTransport();
     const call = async () => {
       const context = durableContext(transport);
@@ -397,20 +397,17 @@ describe('LM durable activation', () => {
     transport.begin = async () => ({ ...recorded, errorData });
     const replayed = await call().catch(error => error);
     expect(replayed).toBeInstanceOf(TypeError);
-    expect(replayed).toMatchObject({ message: 'provider refused', code: errorCode });
+    expect(replayed).toMatchObject({ name: 'ProviderError', message: 'provider refused', code: errorCode });
     expect(model).toHaveBeenCalledOnce();
 
     transport.begin = async () => recorded;
     await expect(call()).rejects.toMatchObject({ name: 'ActivationError', code: 'UNKNOWN_OUTCOME' });
   });
 
-  // Only an error's class name is recorded, not its `name`, so an agent's model
-  // reads another text on a replay if the class never sets `name`. The second
-  // case shows that gap. It isn't wanted behavior.
   it.each([
-    ['is the same when the tool\'s error class sets its name', true],
-    ['differs when the tool\'s error class never sets its name', false],
-  ])('the input of an agent\'s next model call on a replay %s', async (_name, named) => {
+    ['sets its name', true],
+    ['never sets its name', false],
+  ])('gives an agent\'s next model call the same input on a replay when the tool\'s error class %s', async (_name, named) => {
     class CardDeclined extends Error {}
     if (named) CardDeclined.prototype.name = 'CardDeclined';
     const answer = { id: 'r', model: 'openai/gpt-4o-mini', usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 } };
@@ -448,10 +445,9 @@ describe('LM durable activation', () => {
 
     expect(charge).toHaveBeenCalledOnce();
     expect(replayed.digests[0]).toEqual(first.digests[0]);
-    expect(first.shown).toContain(named ? 'CardDeclined: card declined' : 'Error: card declined');
-    expect(replayed.shown).toContain('CardDeclined: card declined');
-    if (named) expect(replayed.digests[1]).toEqual(first.digests[1]);
-    else expect(replayed.digests[1]).not.toEqual(first.digests[1]);
+    expect(first.shown).toContain(named ? '"CardDeclined: card declined' : '"Error: card declined');
+    expect(replayed.shown).toBe(first.shown);
+    expect(replayed.digests[1]).toEqual(first.digests[1]);
   });
 
   it('keeps an unknown outcome when a stream ended without a response', async () => {

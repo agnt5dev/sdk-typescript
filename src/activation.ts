@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { ActivationError, ActivationErrorCode, ToolCannotPauseError } from './errors.js';
 import { measureBusiness } from './core-metrics.js';
 import { isControlFlow } from './control-flow.js';
-import { recordedFailure } from './recorded-failure.js';
+import { failureRecord, recordedFailure } from './recorded-failure.js';
 import { currentDisplayParentCorrelationId, runWithDisplayParent } from './display-parent-context.js';
 import { normalizeStepInput } from './step-input.js';
 
@@ -715,13 +715,6 @@ function failureRetryability<T>(
   return { retry, recorded: options.maxAttempts === undefined ? failureRetryable : retry };
 }
 
-function failureData(error: unknown): Uint8Array {
-  return utf8(JSON.stringify({
-    message: error instanceof Error ? error.message : String(error),
-    type: error instanceof Error ? error.constructor.name : typeof error,
-  }));
-}
-
 /**
  * What to throw for a decision that neither runs the work nor has a result:
  * the work's own error when it already failed, so code that caught it the
@@ -1099,7 +1092,7 @@ export class ActivationClient {
       retry = retryability.retry;
       write.failed = {
         errorCode: options.failureErrorCode ?? 'STEP_FAILED',
-        errorData: failureData(failure),
+        errorData: failureRecord(failure),
         retryable: retryability.recorded,
         latencyMs: options.latencyMs(),
       };
@@ -1291,7 +1284,7 @@ export class ActivationClient {
   ): Promise<ActivationFailureReceipt> {
     const receipt = await this.fail(request, decision, {
       errorCode: options.failureErrorCode ?? 'STEP_FAILED',
-      errorData: failureData(error),
+      errorData: failureRecord(error),
       retryable,
       externalOutcomeCertainty: options.failureExternalOutcomeCertainty ?? 'UNKNOWN',
       evidence: await options.failureEvidence?.(error) ?? [],

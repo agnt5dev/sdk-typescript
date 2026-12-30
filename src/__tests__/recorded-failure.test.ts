@@ -101,7 +101,8 @@ describe('a recorded failure', () => {
     const replayed = await thrown(() => call(context(journal), body));
     expect(replayed).toBeInstanceOf(Error);
     expect(replayed).not.toBeInstanceOf(ActivationError);
-    expect(replayed).toMatchObject({ name: 'CardDeclined', message: 'card declined', code });
+    expect(replayed).toMatchObject({ name: 'Error', message: 'card declined', code });
+    expect(replayed.constructor.name).toBe('CardDeclined');
     expect(isControlFlow(replayed)).toBe(false);
     expect(body).toHaveBeenCalledOnce();
   });
@@ -142,10 +143,10 @@ describe('a recorded failure', () => {
       const ctx = context(journal);
       return ctx.step('outer', () => ctx.step('charge', charge));
     });
-    const outerType = () => JSON.parse(new TextDecoder().decode([...journal.failures.values()].at(-1)!.errorData)).type;
+    const outer = () => JSON.parse(new TextDecoder().decode([...journal.failures.values()].at(-1)!.errorData));
     await run();
     expect(journal.failures.size).toBe(2);
-    expect(outerType()).toBe('CardDeclined');
+    expect(outer()).toEqual({ message: 'card declined', type: 'CardDeclined', name: 'Error' });
 
     // The worker stopped before it recorded that the outer step failed.
     journal.failures.delete([...journal.failures.keys()].at(-1)!);
@@ -153,7 +154,7 @@ describe('a recorded failure', () => {
     await run();
     expect(charge).toHaveBeenCalledOnce();
     expect(journal.failures.size).toBe(2);
-    expect(outerType()).toBe('CardDeclined');
+    expect(outer()).toEqual({ message: 'card declined', type: 'CardDeclined', name: 'Error' });
   });
 
   it('rolls a saga back', async () => {
@@ -188,17 +189,58 @@ describe('a recorded failure', () => {
     if (first instanceof AggregateError) expect(replayed.errors).toEqual([]);
   });
 
-  // Only an error's class name is recorded. A step's timeout is a plain Error
-  // that was given a name, so the name is lost. This shows the gap. It isn't
-  // wanted behavior.
-  it('loses the name of a step timeout, but keeps its message', async () => {
+  it('keeps the name of a step timeout', async () => {
     const journal = new FailureJournal();
     const slow = step('slow', (ctx: any) => new Promise<void>(resolve => ctx.signal.addEventListener('abort', () => resolve())), { timeoutMs: 5 });
     const first = await thrown(() => context(journal).step(slow));
     journal.replaying = true;
     const replayed = await thrown(() => context(journal).step(slow));
-    expect([first.name, replayed.name]).toEqual(['TimeoutError', 'Error']);
-    expect(replayed.message).toBe(first.message);
+    expect(first.name).toBe('TimeoutError');
+    expect(replayed.name).toBe(first.name);
+    expect(String(replayed)).toBe(String(first));
+  });
+
+  const recorded = (journal: FailureJournal) =>
+    JSON.parse(new TextDecoder().decode([...journal.failures.values()].at(-1)!.errorData));
+  class Named extends Error { override name = 'Named'; }
+  class Renamed extends TypeError { override name = 'BadCard'; }
+
+  it.each<[string, () => unknown, object]>([
+    ['a class that never sets it', () => new CardDeclined('no'), { message: 'no', type: 'CardDeclined', name: 'Error' }],
+    ['a class that sets another one', () => new Renamed('no'), { message: 'no', type: 'Renamed', name: 'BadCard' }],
+    ['a built-in error that was given one', () => Object.assign(new TypeError('no'), { name: 'BadCard' }), { message: 'no', type: 'TypeError', name: 'BadCard' }],
+    // Nothing to save: the class name says it.
+    ['a class that sets its own', () => new Named('no'), { message: 'no', type: 'Named' }],
+    ['a built-in error', () => new TypeError('no'), { message: 'no', type: 'TypeError' }],
+    ['an SDK error', () => new ConnectionError('no'), { message: 'no', type: 'ConnectionError' }],
+    // Not a name to give back.
+    ['a name that is empty', () => Object.assign(new Error('no'), { name: '' }), { message: 'no', type: 'Error' }],
+    ['a name that is not text', () => Object.assign(new Error('no'), { name: 7 }), { message: 'no', type: 'Error' }],
+    ['a thrown string', () => 'no', { message: 'no', type: 'string' }],
+  ])('saves the name of %s only when it differs from the class', async (_name, make, saved) => {
+    const journal = new FailureJournal();
+    const run = () => thrown(() => context(journal).step('work', () => { throw make(); }));
+    const first = await run();
+    expect(recorded(journal)).toEqual(saved);
+    journal.replaying = true;
+    const replayed = await run();
+    if (typeof first.name === 'string' && first.name) {
+      expect(replayed.name).toBe(first.name);
+      expect(String(replayed)).toBe(String(first));
+    }
+  });
+
+  it.each([
+    ['CardDeclined', 'CardDeclined'],
+    ['Error', 'Error'],
+    ['ToolCannotPauseError', 'ConfigurationError'],
+  ])('uses the class name for a %s recorded before names were saved', async (type, name) => {
+    const journal = new FailureJournal();
+    journal.replaying = true;
+    journal.failures.set('step:charge:0', {
+      errorCode: 'STEP_FAILED', errorData: encoder.encode(JSON.stringify({ message: 'no', type })),
+    });
+    expect(await thrown(() => context(journal).step('charge', decline))).toMatchObject({ name, message: 'no' });
   });
 
   it.each<[string, Failure]>([
