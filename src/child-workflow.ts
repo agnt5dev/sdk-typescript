@@ -4,6 +4,7 @@ import { ContextImpl } from './context.js';
 import { activationId, childActivationRequestFromContext, runWithActivation } from './activation.js';
 import type { ActivationClient, ActivationDecision } from './activation.js';
 import { ActivationError, ActivationErrorCode, ConfigurationError, RunError } from './errors.js';
+import { runChildCountingReads } from './run-clock.js';
 import { retrySleep } from './function-execution.js';
 import { abortable, throwIfAborted } from './cancellation.js';
 import { getCurrentSpanInfo } from './tracing.js';
@@ -33,7 +34,9 @@ export async function runChildWorkflow<T>(ctx: Context, name: string, input: unk
   if (!managed) {
     throwIfAborted(ctx.signal);
     const child = new ContextImpl(`child:${ctx.invocationId}:${key}`, `child:${ctx.runId}:${key}`, 0, name, { signal: ctx.signal });
-    try { return await abortable(() => handler(child, input), ctx.signal); }
+    // The child runs inside its caller's run, so its time is read and recorded there.
+    child.now = () => ctx.now();
+    try { return await abortable(() => runChildCountingReads(ctx, () => handler(child, input)), ctx.signal); }
     finally { child.close(); }
   }
   const client = new Client({ deploymentId: metadata.deployment_id, tenantId: metadata.tenant_id });

@@ -34,7 +34,7 @@ import type { Caller } from './caller.js';
 import { progressReport } from './progress.js';
 import type { ProgressOptions } from './progress.js';
 import { abortable, throwIfAborted } from './cancellation.js';
-import { readRunTime, RunClock } from './run-clock.js';
+import { readRunTime, RunClock, runNestedCountingReads } from './run-clock.js';
 
 function getNativeLogFn() {
   const native = getLoadedNativeBindings();
@@ -355,7 +355,7 @@ export class ContextImpl implements Context {
     }
 
     // Execute step
-    const result = await runInWorkflowStep(body);
+    const result = await runNestedCountingReads(checkpointKey, () => runInWorkflowStep(body));
 
     // Checkpoint result
     await this.storage.setCheckpoint(checkpointKey, result);
