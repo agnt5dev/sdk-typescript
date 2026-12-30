@@ -1567,6 +1567,20 @@ export async function activationId(
   return `actv1_${base64Url(await sha256(encoded))}`;
 }
 
+/**
+ * Throw when this worker's own settings keep it from recording steps. The
+ * native layer names the cause in the dispatch. Without it, the runtime offers
+ * no durable steps or there is no worker, and steps run unrecorded.
+ */
+export function refuseUnrecordedSteps(metadata: Record<string, string> | undefined): void {
+  const cause = metadata?.durable_activation_unavailable;
+  if (!cause) return;
+  throw new ActivationError(
+    ActivationErrorCode.DurabilityUnavailable,
+    `this worker can't record steps or pauses, so a restart would run them again: ${cause}`,
+  );
+}
+
 export function stableStepKey(stepName: string, ordinal: number, explicitKey?: string): string {
   if (!stepName) {
     throw new ActivationError(ActivationErrorCode.InvalidArgument, 'step name cannot be empty');

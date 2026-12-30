@@ -64,15 +64,23 @@ export class RunClock {
   }
 }
 
-const enclosingStep = new AsyncLocalStorage<{ path: string; reads: number; activation: unknown }>();
+const enclosingStep = new AsyncLocalStorage<EnclosingStep>();
+
+interface EnclosingStep {
+  path: string;
+  /** What the versions before had as the path. */
+  oldPath: string;
+  reads: number;
+  activation: unknown;
+}
 
 /**
  * Run a step's body with a count of its own for the reads inside it. A replayed
  * step skips its body, which must not shift the reads after it. Only for steps
  * remembered by name, or by an entity: an activation keeps its own count.
  */
-export function runCountingReads<T>(path: string, body: () => T): T {
-  return enclosingStep.run({ path, reads: 0, activation: currentActivation() }, body);
+export function runCountingReads<T>(path: string, body: () => T, oldPath = path): T {
+  return enclosingStep.run({ path, oldPath, reads: 0, activation: currentActivation() }, body);
 }
 
 const childCounts = new WeakMap<object, number>();
@@ -88,13 +96,15 @@ export function runChildCountingReads<T>(ctx: object, body: () => T): T {
   const run = step ?? getCurrentContext()?.executionContext ?? currentCaller() ?? ctx;
   const child = childCounts.get(run) ?? 0;
   childCounts.set(run, child + 1);
-  return runCountingReads(`${step ? `${step.path}/` : ''}child:${child}`, body);
+  const under = (path?: string) => `${path === undefined ? '' : `${path}/`}child:${child}`;
+  return runCountingReads(under(step?.path), body, under(step?.oldPath));
 }
 
 /** Run a step's body as {@link runCountingReads} does, named under what it is inside. */
-export function runNestedCountingReads<T>(path: string, body: () => T): T {
+export function runNestedCountingReads<T>(path: string, body: () => T, oldPath = path): T {
   const step = enclosingStep.getStore();
-  return runCountingReads(step ? `${step.path}/${path}` : path, body);
+  return step ? runCountingReads(`${step.path}/${path}`, body, `${step.oldPath}/${oldPath}`)
+    : runCountingReads(path, body, oldPath);
 }
 
 /** The run a serverless handler is called for. */
@@ -161,17 +171,25 @@ export async function readRunTime(
   return observed(clock, result);
 }
 
-/** `ctx.now()` where steps are remembered by name, so the name holds the read's position. */
+/**
+ * `ctx.now()` where steps are remembered by name, so the name holds the read's
+ * position. Inside a step, `record` also gets the name the versions before used.
+ */
 export async function readRunTimeByName(
   clock: RunClock,
-  record: (name: string, read: () => string) => Promise<string>,
+  record: (name: string, read: () => string, oldName?: string) => Promise<string>,
 ): Promise<Date> {
   const step = enclosingStep.getStore();
-  const name = step ? positionIn(step) : `${NAMESPACE}:${clock.nextOrdinal()}`;
-  return observed(clock, await record(name, () => String(clock.read())));
+  const read = () => String(clock.read());
+  if (!step) return observed(clock, await record(`${NAMESPACE}:${clock.nextOrdinal()}`, read));
+  const name = positionIn(step);
+  return observed(clock, await record(name, read, step.oldPath + name.slice(step.path.length)));
 }
 
-const positionIn = (step: { path: string; reads: number }) => `${step.path}/${NAMESPACE}:${step.reads++}`;
+/** Whether a name is that of a read inside a step. */
+export const isReadInStep = (name: string): boolean => name.includes(`/${NAMESPACE}:`);
+
+const positionIn = (step: EnclosingStep) => `${step.path}/${NAMESPACE}:${step.reads++}`;
 
 /** Recorded as text, because nanoseconds don't fit a number. */
 function observed(clock: RunClock, recorded: string): Date {

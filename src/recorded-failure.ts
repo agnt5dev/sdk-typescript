@@ -12,6 +12,12 @@ function sdkErrorClass(type: string): { prototype: Error } | undefined {
   return typeof found === 'function' && found.prototype instanceof Error ? found as unknown as { prototype: Error } : undefined;
 }
 
+/** The class of that name, when it is JavaScript's own or the SDK's. */
+export function knownErrorClass(type: string): { prototype: Error } | undefined {
+  if (type === 'DOMException') return DOMException;
+  return Object.prototype.hasOwnProperty.call(BUILT_IN_ERRORS, type) ? BUILT_IN_ERRORS[type] : sdkErrorClass(type);
+}
+
 function namedErrorClass(name: string): new (message: string) => Error {
   const named = class extends Error {};
   Object.defineProperty(named, 'name', { value: name });

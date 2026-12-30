@@ -372,18 +372,21 @@ describe('pause leaves out step results the runtime recorded', () => {
     it('carries recorded steps and timers without the capability', async () => {
       const { first, second } = await suspendAtSecondSleep(durableNative(), {});
 
-      expect(first.completed_steps).toEqual({ 'step:fetch:0': 'fetched' });
-      expect(second.completed_steps).toEqual({ 'step:fetch:0': 'fetched', 'sleep:first': null, 'step:summarize:2': 'summary' });
+      // The note says that this version saved the pause.
+      expect(first.completed_steps).toEqual({ 'step:fetch:0': 'fetched', '__agnt5__/step@sleep:first': 0 });
+      expect(second.completed_steps).toEqual({
+        'step:fetch:0': 'fetched', '__agnt5__/step@sleep:first': 0, 'sleep:first': null, 'step:summarize:2': 'summary', '__agnt5__/step@sleep:second': 0,
+      });
     });
 
     it('leaves recorded steps out with the capability, keeping the fired timer', async () => {
       const native = durableNative();
       const { first, second } = await suspendAtSecondSleep(native, BY_REFERENCE);
 
-      expect(first.completed_steps).toEqual({});
+      expect(first.completed_steps).toEqual({ '__agnt5__/step@sleep:first': 0 });
       // A fired timer's activation stays suspended in the runtime, which
       // can't replay it, so its entry stays in the continuation.
-      expect(second.completed_steps).toEqual({ 'sleep:first': null });
+      expect(second.completed_steps).toEqual({ '__agnt5__/step@sleep:first': 0, 'sleep:first': null, '__agnt5__/step@sleep:second': 0 });
       // On the timer resume, fetch replayed from the runtime instead of running again.
       expect(native.completeActivation.mock.calls.filter(call => (call[0] as any).output !== undefined
         && new TextDecoder().decode((call[0] as any).output) === '"fetched"')).toHaveLength(1);
