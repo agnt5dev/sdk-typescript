@@ -80,6 +80,7 @@ import {
   nextActivationOrdinal,
   NativeActivationTransport,
   OrderedActivationTransport,
+  refuseUnrecordedSteps,
   runWithActivation,
   stableStepKey,
   stepActivationRequest,
@@ -431,6 +432,7 @@ class SimpleContext implements Context {
   }
 
   async now(): Promise<Date> {
+    refuseUnrecordedSteps(this.metadata);
     if (this._activationClient || !this._nativeWorker || this.metadata.durable_activation_v1 === 'true') {
       return readRunTime(this, this.runClock, this._activationClient);
     }
@@ -446,6 +448,7 @@ class SimpleContext implements Context {
     if (durationMs === 0) {
       return;
     }
+    refuseUnrecordedSteps(this.metadata);
 
     const sleepName = name || `sleep_${this._stepCounter}`;
     this._stepCounter += 1;
@@ -1047,6 +1050,7 @@ class SimpleContext implements Context {
     fn?: ((input: I) => T | Promise<T>) | StepOptions<I>,
     options?: StepOptions<I>,
   ): Promise<T> {
+    refuseUnrecordedSteps(this.metadata);
     if (typeof stepName !== 'string') {
       const ordinal = nextActivationOrdinal('step') ?? this._stepCounter++;
       const { result, stableKey } = await runDeclaredStep(this, stepName, fn as StepOptions<I> | undefined, ordinal);
