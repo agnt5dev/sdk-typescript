@@ -10,6 +10,7 @@ import {
   ValidationError,
   createErrorFromResponse,
 } from './errors.js';
+import { httpError, isServiceUnavailable } from './http-error.js';
 import { BatchResult, BatchStatusResult } from './batch.js';
 import type { BatchConfig, BatchItemInput, CancelBatchResult } from './batch.js';
 import { EvalResponse, BatchEvalResult, BatchEvalItemResult, LLMJudge, EvaluatorPreset, normalizeBatchEvalItems, normalizeScorerSpecs } from './eval.js';
@@ -659,7 +660,7 @@ export class Client {
       });
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: Failed to get status`);
+        throw httpError(response.status, 'Failed to get status');
       }
 
       const data = (await response.json()) as RawRunResponse;
@@ -688,7 +689,7 @@ export class Client {
       }
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: Failed to get result`);
+        throw httpError(response.status, 'Failed to get result');
       }
 
       const data = (await response.json()) as RawRunResponse;
@@ -745,7 +746,8 @@ export class Client {
   }
 
   /**
-   * Wait for a run to complete and return the result.
+   * Wait for a run to complete and return the result. Keeps polling when the
+   * server answers 503, as it does while it restarts.
    */
   async waitForResult<T = any>(runId: string, timeoutMs: number = 300000, pollIntervalMs: number = 1000): Promise<RunResponse<T>> {
     // A value that isn't a number, such as an options object from JavaScript,
@@ -759,17 +761,25 @@ export class Client {
       throw new RangeError('waitForResult: pollIntervalMs must be a non-negative number of milliseconds');
     }
     const startTime = Date.now();
+    let unavailable = false;
 
     while (true) {
       const elapsed = Date.now() - startTime;
       if (elapsed >= timeoutMs) {
-        throw new RunError(`Timeout waiting for run to complete after ${timeoutMs}ms`, runId);
+        const last = unavailable ? '; the server last answered 503' : '';
+        throw new RunError(`Timeout waiting for run to complete after ${timeoutMs}ms${last}`, runId);
       }
 
-      const status = await this.getStatus(runId);
+      try {
+        const status = await this.getStatus(runId);
 
-      if (['completed', 'failed', 'cancelled', 'timeout'].includes(status.status)) {
-        return await this.getResult<T>(runId);
+        if (['completed', 'failed', 'cancelled', 'timeout'].includes(status.status)) {
+          return await this.getResult<T>(runId);
+        }
+        unavailable = false;
+      } catch (error) {
+        if (!isServiceUnavailable(error)) throw error;
+        unavailable = true;
       }
 
       await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
@@ -780,10 +790,21 @@ export class Client {
    * Wait for a run to complete and return only its final output.
    *
    * Large workerless outputs are dereferenced through the run output endpoint.
+   * Keeps trying when the server answers 503, as it does while it restarts.
    */
   async waitForOutput<T = any>(runId: string, timeoutMs: number = 300000, pollIntervalMs: number = 1000): Promise<T | undefined> {
+    const startTime = Date.now();
     const result = await this.waitForResult<T>(runId, timeoutMs, pollIntervalMs);
-    return await this.resolveOutput<T>(result);
+    while (true) {
+      try {
+        return await this.resolveOutput<T>(result);
+      } catch (error) {
+        // Another try would start after the timeout.
+        const late = Date.now() - startTime + pollIntervalMs >= timeoutMs;
+        if (late || !isServiceUnavailable(error)) throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
+    }
   }
 
   /**
