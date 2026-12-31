@@ -42,15 +42,20 @@ import {
   ActivationRecoveryPolicy,
   activationDecisionError,
   activationRequestFromContext,
+  recordedState,
   runWithActivation,
   sha256,
+  stateEvidence,
 } from './activation.js';
 import type {
   ActivationClient,
   ActivationDecision,
   ActivationEvidence,
+  BeginActivationRequest,
 } from './activation.js';
 import { failureRecord, recordedFailure } from './recorded-failure.js';
+import { MAX_STATE_CHANGES_BYTES } from './step-state.js';
+import type { StepStateRun } from './step-state.js';
 import { tryLoadNativeBindings } from '#native-loader';
 import {
   createEdgeLanguageModel,
@@ -1346,7 +1351,27 @@ export class LM {
       displayName: model,
       inputData: durableModelRecordInput({ ...request, model }, this.providerName),
     });
+    // The callback can change the workflow's state. The stream's own evidence is far under 1 KiB.
+    const state = client.startState(activationRequest, MAX_STATE_CHANGES_BYTES - 1024);
+    try {
+      return await this.streamRecorded(request, model, policy, client, activationRequest, callback, state);
+    } finally {
+      state?.end();
+    }
+  }
+
+  private async streamRecorded(
+    request: GenerateRequest,
+    model: string,
+    policy: ActivationRecoveryPolicy,
+    client: ActivationClient,
+    activationRequest: BeginActivationRequest,
+    callback: (chunk: StreamChunk) => void,
+    state: StepStateRun | undefined,
+  ): Promise<void> {
+    state?.asking();
     const decision = await client.begin(activationRequest);
+    const changes = recordedState(decision);
     if (decision.kind === 'REPLAY') {
       if (!decision.replayOutput) {
         throw new ActivationError(
@@ -1360,11 +1385,19 @@ export class LM {
         decodeDurableModelResponse(decision.replayOutput),
         request.config?.responseFormat,
       );
-      if (replayed.text) callback({ chunkType: 'delta', content: replayed.text });
+      if (replayed.text) {
+        const again = () => callback({ chunkType: 'delta', content: replayed.text });
+        // It gets the whole text at once. What it changes now would come after
+        // what other steps changed since, so its recorded changes count instead.
+        if (state && changes) state.repeat(again);
+        else again();
+      }
+      await state?.apply(changes);
       callback({ chunkType: 'completed', response: replayed });
       return;
     }
     if (decision.kind !== 'EXECUTE') {
+      await state?.apply(changes);
       const failed = recordedFailure(decision, 'MODEL_STREAM_INTERRUPTED');
       // A stream that ended without a response failed with an unknown outcome
       // the first time too.
@@ -1378,7 +1411,7 @@ export class LM {
     let terminal: StreamChunk | undefined;
     const started = Date.now();
     try {
-      await runWithActivation(decision, () => this.streamNative(
+      const run = () => runWithActivation(decision, () => this.streamNative(
         { ...request, model },
         chunk => {
           if (chunk.chunkType === 'delta') {
@@ -1388,7 +1421,8 @@ export class LM {
               partialChunks += 1;
               partialUtf8Bytes += encoded.byteLength;
             }
-            callback(chunk);
+            if (state) state.within(() => callback(chunk));
+            else callback(chunk);
             return;
           }
           if (chunk.chunkType === 'completed') {
@@ -1396,6 +1430,7 @@ export class LM {
           }
         },
       ));
+      await (state ? state.execute(run) : run());
     } catch (error) {
       const evidence = await modelStreamInterruptionEvidence({
         attempt: decision.attempt,
@@ -1408,7 +1443,7 @@ export class LM {
         errorData: failureRecord(error),
         retryable: modelFailureRetryable(policy, error),
         externalOutcomeCertainty: 'UNKNOWN',
-        evidence,
+        evidence: [...evidence, ...await stateEvidence(state)],
         latencyMs: Date.now() - started,
       });
       throw error;
@@ -1432,7 +1467,7 @@ export class LM {
         retryable: policy === ActivationRecoveryPolicy.IdempotentRetry ||
           policy === ActivationRecoveryPolicy.DurableSteps,
         externalOutcomeCertainty: 'UNKNOWN',
-        evidence,
+        evidence: [...evidence, ...await stateEvidence(state)],
         latencyMs: Date.now() - started,
       });
       throw error;
@@ -1451,7 +1486,7 @@ export class LM {
         provider: this.providerName,
         model,
       },
-      await modelTerminalEvidence(response),
+      [...await modelTerminalEvidence(response), ...await stateEvidence(state)],
     );
     callback(terminal);
   }

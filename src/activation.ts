@@ -733,7 +733,7 @@ function isLostStateError(error: unknown): boolean {
 }
 
 /** The step's state changes as the evidence to send with its outcome. */
-async function stateEvidence(state: StepStateRun | undefined): Promise<ActivationEvidence[]> {
+export async function stateEvidence(state: StepStateRun | undefined): Promise<ActivationEvidence[]> {
   const payload = state?.changes;
   return payload ? [{ evidenceType: STATE_CHANGES_EVIDENCE, payload, sha256: await sha256(payload) }] : [];
 }
@@ -745,7 +745,7 @@ async function writeEvidence(state: StepStateRun | undefined): Promise<{ evidenc
 }
 
 /** The state changes recorded with the outcome `decision` reports. */
-function recordedState(decision: ActivationDecision): Uint8Array | undefined {
+export function recordedState(decision: ActivationDecision): Uint8Array | undefined {
   return decision.replayEvidence?.find(item => item.evidenceType === STATE_CHANGES_EVIDENCE)?.payload;
 }
 
@@ -987,10 +987,9 @@ export class ActivationClient {
     options: ActivationRunOptions<T>,
   ): Promise<ActivationRunResult<T>> {
     const release = this.track(request.runId);
-    // A model call runs no code that could change the state.
-    const state = request.kind === ActivationKind.Model ? undefined : this.stepState?.start(
-      `${request.parentActivationId}/${request.kind}/${request.stableKey}`,
-    );
+    // `LM.generate` runs no code of the user's that could change the state. A
+    // stream does, in its callback, and calls `startState` itself.
+    const state = request.kind === ActivationKind.Model ? undefined : this.startState(request);
     try {
       if (request.child) {
         // A child needs its parent active. A written step that hasn't
@@ -1007,6 +1006,10 @@ export class ActivationClient {
       state?.end();
       release();
     }
+  }
+
+  startState(request: BeginActivationRequest, limit?: number): StepStateRun | undefined {
+    return this.stepState?.start(`${request.parentActivationId}/${request.kind}/${request.stableKey}`, limit);
   }
 
   private usesStepWrites(request: BeginActivationRequest): boolean {

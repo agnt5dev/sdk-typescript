@@ -951,6 +951,7 @@ class SimpleContext implements Context {
         return done;
       },
       () => { this._stateDirty = true; },
+      message => this.logger.warn(message),
     );
     return this._stepState;
   }
