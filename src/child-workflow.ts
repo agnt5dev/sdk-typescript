@@ -4,6 +4,8 @@ import { ContextImpl } from './context.js';
 import { activationId, childActivationRequestFromContext, runWithActivation } from './activation.js';
 import type { ActivationClient, ActivationDecision } from './activation.js';
 import { ActivationError, ActivationErrorCode, ConfigurationError, RunError } from './errors.js';
+import { runChildCountingReads } from './run-clock.js';
+import { isServiceUnavailable } from './http-error.js';
 import { retrySleep } from './function-execution.js';
 import { abortable, throwIfAborted } from './cancellation.js';
 import { getCurrentSpanInfo } from './tracing.js';
@@ -33,7 +35,9 @@ export async function runChildWorkflow<T>(ctx: Context, name: string, input: unk
   if (!managed) {
     throwIfAborted(ctx.signal);
     const child = new ContextImpl(`child:${ctx.invocationId}:${key}`, `child:${ctx.runId}:${key}`, 0, name, { signal: ctx.signal });
-    try { return await abortable(() => handler(child, input), ctx.signal); }
+    // The child runs inside its caller's run, so its time is read and recorded there.
+    child.now = () => ctx.now();
+    try { return await abortable(() => runChildCountingReads(ctx, () => handler(child, input)), ctx.signal); }
     finally { child.close(); }
   }
   const client = new Client({ deploymentId: metadata.deployment_id, tenantId: metadata.tenant_id });
@@ -46,11 +50,16 @@ export async function runChildWorkflow<T>(ctx: Context, name: string, input: unk
     if (expectedRunId && submitted.runId !== expectedRunId) throw new ActivationError(ActivationErrorCode.NonDeterministicReplay, 'gateway child identity does not match the admitted linkage');
     while (true) {
       throwIfAborted(ctx.signal);
-      const status = await client.getStatus(submitted.runId, ctx.signal);
-      if (['completed', 'failed', 'cancelled', 'timeout'].includes(status.status)) {
-        const result = await client.getResult<T>(submitted.runId, ctx.signal);
-        if (!result.isSuccess) throw new RunError(result.error?.message ?? `Child workflow '${name}' ${result.status}`, submitted.runId, result.status);
-        return await client.resolveOutput(result, ctx.signal) as T;
+      try {
+        const status = await client.getStatus(submitted.runId, ctx.signal);
+        if (['completed', 'failed', 'cancelled', 'timeout'].includes(status.status)) {
+          const result = await client.getResult<T>(submitted.runId, ctx.signal);
+          if (!result.isSuccess) throw new RunError(result.error?.message ?? `Child workflow '${name}' ${result.status}`, submitted.runId, result.status);
+          return await client.resolveOutput(result, ctx.signal) as T;
+        }
+      } catch (error) {
+        // A server that restarts says nothing about the child, so keep waiting.
+        if (!isServiceUnavailable(error)) throw error;
       }
       await retrySleep(250, ctx.signal);
     }

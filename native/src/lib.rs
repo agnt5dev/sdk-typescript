@@ -327,6 +327,8 @@ pub struct NativeActivationDecision {
     pub fence_token: Option<Buffer>,
     pub replay_output: Option<Buffer>,
     pub message: Option<String>,
+    pub error_code: Option<String>,
+    pub error_data: Option<Buffer>,
 }
 
 #[cfg(feature = "durable-activation-v1")]
@@ -628,6 +630,9 @@ impl From<ComponentInfoData> for ComponentInfo {
 pub struct RuntimeMessageData {
     /// Invocation ID
     pub invocation_id: String,
+    /// Names this dispatch, for `resolveResponse`. Attempts of one run share
+    /// an invocation ID.
+    pub dispatch_id: String,
     /// Component name to execute
     pub component_name: String,
     /// Component type
@@ -649,6 +654,60 @@ pub struct ServiceMessageData {
     pub error: Option<String>,
 }
 
+/// The dispatches waiting for an answer from JavaScript. Each has its own ID,
+/// because an attempt that lost its lease can still be running when the same
+/// run arrives again, and its answer must not settle the new attempt.
+#[derive(Clone, Default)]
+struct PendingResponses {
+    next: Arc<std::sync::atomic::AtomicU64>,
+    waiting: Arc<StdMutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
+}
+
+/// One dispatch's wait. Dropping it, answered or not, forgets the dispatch.
+struct PendingResponse {
+    id: String,
+    answer: tokio::sync::oneshot::Receiver<String>,
+    waiting: Arc<StdMutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
+}
+
+impl PendingResponses {
+    fn open(&self, invocation_id: &str) -> PendingResponse {
+        let number = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = format!("{invocation_id}#{number}");
+        let (sender, answer) = tokio::sync::oneshot::channel();
+        self.waiting
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id.clone(), sender);
+        PendingResponse {
+            id,
+            answer,
+            waiting: self.waiting.clone(),
+        }
+    }
+
+    /// Hand over a dispatch's answer. One nobody waits for is dropped.
+    fn resolve(&self, id: &str, response_json: String) {
+        let sender = self
+            .waiting
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(id);
+        if let Some(sender) = sender {
+            let _ = sender.send(response_json);
+        }
+    }
+}
+
+impl Drop for PendingResponse {
+    fn drop(&mut self) {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.id);
+    }
+}
+
 /// Worker for handling function invocations and platform connectivity
 #[napi]
 pub struct Worker {
@@ -662,8 +721,8 @@ pub struct Worker {
     /// Fire-and-forget callback invoked with a run_id when a CancelExecution
     /// arrives, so JS can abort the matching invocation's AbortController.
     cancel_handler: Arc<StdMutex<Option<ThreadsafeFunction<String, ErrorStrategy::Fatal>>>>,
-    /// Response channel map: invocation_id → oneshot sender for the response JSON
-    response_map: Arc<StdMutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
+    /// Dispatches waiting for JS to call resolveResponse()
+    pending_responses: PendingResponses,
     /// Journal event queue (Arc-backed, shared with core worker's flush task)
     journal_queue: JournalEventQueue,
     /// Takes the event loop's lag to sdk-core, which grows the worker's slots
@@ -991,6 +1050,8 @@ impl From<step_write_bridge::DecisionFields> for NativeActivationDecision {
             fence_token: decision.fence_token.map(Into::into),
             replay_output: decision.replay_output.map(Into::into),
             message: decision.message,
+            error_code: decision.error_code,
+            error_data: decision.error_data.map(Into::into),
         }
     }
 }
@@ -1215,7 +1276,7 @@ impl Worker {
             core_worker: Arc::new(TokioMutex::new(core_worker)),
             message_handler: Arc::new(StdMutex::new(None)),
             cancel_handler: Arc::new(StdMutex::new(None)),
-            response_map: Arc::new(StdMutex::new(HashMap::new())),
+            pending_responses: PendingResponses::default(),
             journal_queue,
             lag_reporter,
             emit_worker: Arc::new(StdMutex::new(Some(emit_worker))),
@@ -1268,7 +1329,7 @@ impl Worker {
 
     /// Set the message handler callback.
     /// The JS callback should NOT return a value. Instead, call resolveResponse()
-    /// with the invocation ID and JSON response when async processing completes.
+    /// with the dispatch ID and JSON response when async processing completes.
     #[napi]
     pub fn set_message_handler(
         &self,
@@ -1308,17 +1369,8 @@ impl Worker {
     /// Called by JS handler when async processing completes.
     /// Sends the response JSON back through the oneshot channel to the waiting Rust handler.
     #[napi]
-    pub fn resolve_response(&self, invocation_id: String, response_json: String) -> Result<()> {
-        let sender = {
-            let mut map = self
-                .response_map
-                .lock()
-                .map_err(|e| Error::from_reason(format!("Failed to lock response map: {}", e)))?;
-            map.remove(&invocation_id)
-        };
-        if let Some(sender) = sender {
-            let _ = sender.send(response_json);
-        }
+    pub fn resolve_response(&self, dispatch_id: String, response_json: String) -> Result<()> {
+        self.pending_responses.resolve(&dispatch_id, response_json);
         Ok(())
     }
 
@@ -1478,16 +1530,18 @@ impl Worker {
                 Error::from_reason("Message handler not set. Call set_message_handler() first.")
             })?;
 
-        // Shared response map for the handler closure
-        let response_map = self.response_map.clone();
+        // Shared with the handler closure
+        let pending_responses = self.pending_responses.clone();
         let worker_id = self.config.worker_id.clone();
+        let workflow_state = self.workflow_state.clone();
 
         // Create message handler that calls TypeScript callback
         let message_handler =
-            move |runtime_msg: RuntimeMessage, _tx: flume::Sender<ServiceMessage>| {
+            move |runtime_msg: RuntimeMessage, slot: flume::Sender<ServiceMessage>| {
                 let handler_clone = handler.clone();
-                let response_map = response_map.clone();
+                let pending_responses = pending_responses.clone();
                 let worker_id = worker_id.clone();
+                let workflow_state = workflow_state.clone();
 
                 async move {
                     use agnt5_sdk_core::pb::runtime_message;
@@ -1497,6 +1551,10 @@ impl Worker {
                     // handled internally by the core worker — skip them here.
                     let dispatch_request = match runtime_msg.message_data {
                         Some(runtime_message::MessageData::DispatchComponent(req)) => req,
+                        Some(runtime_message::MessageData::RuntimeServiceResponse(response)) => {
+                            workflow_state.answer(response);
+                            return Ok(None);
+                        }
                         _ => {
                             return Ok(None);
                         }
@@ -1530,27 +1588,21 @@ impl Worker {
 
                     let invocation_id = dispatch_request.invocation_id.clone();
 
+                    // Wait for the answer BEFORE firing the JS callback, which
+                    // calls resolveResponse(dispatchId, json) when done.
+                    let mut pending = pending_responses.open(&invocation_id);
+
                     // Create simplified RuntimeMessageData for TypeScript
                     let runtime_msg_data = RuntimeMessageData {
                         invocation_id: invocation_id.clone(),
+                        dispatch_id: pending.id.clone(),
                         component_name: dispatch_request.component_name.clone(),
                         component_type: component_type_str,
                         input_json,
                         metadata: dispatch_request.metadata.clone(),
                     };
 
-                    // Set up response channel BEFORE firing the JS callback.
-                    // JS handler calls resolveResponse(invocationId, json) when done.
-                    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
-                    {
-                        let mut map = response_map.lock().map_err(|e| {
-                            agnt5_sdk_core::error::SdkError::Internal(format!(
-                                "Failed to lock response map: {}",
-                                e
-                            ))
-                        })?;
-                        map.insert(invocation_id.clone(), tx);
-                    }
+                    let _open_run = workflow_state.open(&dispatch_request.metadata, slot);
 
                     // Fire-and-forget: send message to JS thread, don't wait for return value.
                     // napi-rs ThreadsafeFunction can't properly handle async (Promise) returns,
@@ -1558,21 +1610,23 @@ impl Worker {
                     handler_clone.call(runtime_msg_data, ThreadsafeFunctionCallMode::NonBlocking);
 
                     // Wait for JS handler to call resolveResponse() (with 5 min timeout).
-                    let response_json =
-                        tokio::time::timeout(std::time::Duration::from_secs(300), rx)
-                            .await
-                            .map_err(|_| {
-                                agnt5_sdk_core::error::SdkError::Internal(format!(
-                                    "Handler response timeout for invocation {}",
-                                    invocation_id
-                                ))
-                            })?
-                            .map_err(|_| {
-                                agnt5_sdk_core::error::SdkError::Internal(format!(
-                                    "Response channel dropped for invocation {}",
-                                    invocation_id
-                                ))
-                            })?;
+                    let response_json = tokio::time::timeout(
+                        std::time::Duration::from_secs(300),
+                        &mut pending.answer,
+                    )
+                    .await
+                    .map_err(|_| {
+                        agnt5_sdk_core::error::SdkError::Internal(format!(
+                            "Handler response timeout for invocation {}",
+                            invocation_id
+                        ))
+                    })?
+                    .map_err(|_| {
+                        agnt5_sdk_core::error::SdkError::Internal(format!(
+                            "Response channel dropped for invocation {}",
+                            invocation_id
+                        ))
+                    })?;
 
                     let response =
                         component_response(&worker_id, &dispatch_request, &response_json)?;
@@ -2342,6 +2396,33 @@ mod tests {
             lease_id: "lease-1".to_string(),
             ..Default::default()
         }
+    }
+
+    /// Two attempts of a run have one invocation ID, and the one that lost its
+    /// lease can answer while the other is still running.
+    #[tokio::test]
+    async fn an_attempts_answer_settles_only_its_own_dispatch() {
+        let responses = PendingResponses::default();
+        let mut first = responses.open("run-1");
+        let mut second = responses.open("run-1");
+        assert_ne!(first.id, second.id);
+
+        responses.resolve(&first.id, "refused".into());
+        assert_eq!((&mut first.answer).await.unwrap(), "refused");
+        assert!(second.answer.try_recv().is_err());
+
+        responses.resolve(&second.id, "completed".into());
+        assert_eq!((&mut second.answer).await.unwrap(), "completed");
+    }
+
+    #[test]
+    fn a_dispatch_nobody_waits_for_is_forgotten() {
+        let responses = PendingResponses::default();
+        let first = responses.open("run-1");
+        let id = first.id.clone();
+        drop(first);
+        assert!(responses.waiting.lock().unwrap().is_empty());
+        responses.resolve(&id, "late".into());
     }
 
     #[test]

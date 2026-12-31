@@ -50,6 +50,7 @@ import type {
   ActivationDecision,
   ActivationEvidence,
 } from './activation.js';
+import { failureRecord, recordedFailure } from './recorded-failure.js';
 import { tryLoadNativeBindings } from '#native-loader';
 import {
   createEdgeLanguageModel,
@@ -1344,7 +1345,13 @@ export class LM {
       callback({ chunkType: 'completed', response: replayed });
       return;
     }
-    if (decision.kind !== 'EXECUTE') throw activationDecisionError(decision);
+    if (decision.kind !== 'EXECUTE') {
+      const failed = recordedFailure(decision, 'MODEL_STREAM_INTERRUPTED');
+      // A stream that ended without a response failed with an unknown outcome
+      // the first time too.
+      if (failed && !(failed.error instanceof ActivationError)) throw failed.error;
+      throw activationDecisionError(decision);
+    }
 
     const partialHash = createHash('sha256');
     let partialChunks = 0;
@@ -1379,10 +1386,7 @@ export class LM {
       });
       await client.fail(activationRequest, decision, {
         errorCode: 'MODEL_STREAM_INTERRUPTED',
-        errorData: new TextEncoder().encode(JSON.stringify({
-          message: error instanceof Error ? error.message : String(error),
-          type: error instanceof Error ? error.constructor.name : typeof error,
-        })),
+        errorData: failureRecord(error),
         retryable: modelFailureRetryable(policy, error),
         externalOutcomeCertainty: 'UNKNOWN',
         evidence,
@@ -1405,10 +1409,7 @@ export class LM {
       });
       await client.fail(activationRequest, decision, {
         errorCode: 'MODEL_STREAM_INTERRUPTED',
-        errorData: new TextEncoder().encode(JSON.stringify({
-          message: error.message,
-          type: error.constructor.name,
-        })),
+        errorData: failureRecord(error),
         retryable: policy === ActivationRecoveryPolicy.IdempotentRetry ||
           policy === ActivationRecoveryPolicy.DurableSteps,
         externalOutcomeCertainty: 'UNKNOWN',

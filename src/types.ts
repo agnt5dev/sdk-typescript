@@ -163,7 +163,11 @@ export interface Context {
     fn: (input: I) => T | Promise<T>,
     options: StepOptions<I> & { input: I },
   ): Promise<T>;
-  /** Execute and checkpoint a step */
+  /**
+   * Execute and checkpoint a step. Each call is a step of its own, also when
+   * its name repeats. Calls of one name are told apart by their order, or by
+   * `options.key`.
+   */
   step<T>(stepName: string, fn: () => T | Promise<T>, options?: StepOptions): Promise<T>;
   /** Suspend when the runtime budget is close to expiring. */
   yieldIfNeeded(reason?: string): Promise<void>;
