@@ -16,8 +16,10 @@ import type { StateThrough } from '../step-state.js';
 interface SharedCase {
   name: string;
   saved?: { state: Record<string, unknown>; through?: StateThrough };
-  running?: Array<{ step: 'beside' | 'around'; key: string; value: unknown }>;
+  running?: Array<{ step: 'beside' | 'other' | 'around'; when?: 'asking' } & ({ key: string; value: unknown } | { clear: true })>;
+  other_finished?: boolean;
   records: unknown[];
+  next_worker?: boolean;
   values: Record<string, unknown>;
   absent: string[];
   unreadable: string[];
@@ -43,39 +45,82 @@ function started(saved?: SharedCase['saved']) {
 const encoded = (record: unknown) => new TextEncoder().encode(JSON.stringify(record));
 const decoded = (record: Uint8Array | undefined) => record && JSON.parse(new TextDecoder().decode(record));
 const setTo = (key: string, at: number, value: unknown) => encoded({ cleared_at: null, changes: [{ key, at, value }] });
+const inEveryOrder = <T>(items: T[]): T[][] => items.length < 2 ? [items]
+  : items.flatMap((item, index) => inEveryOrder(items.filter((_, other) => other !== index)).map(rest => [item, ...rest]));
+/** What a worker that only has the records brings back from them. */
+async function nextWorker(records: Array<Uint8Array | undefined>, saved?: SharedCase['saved']) {
+  const next = started(saved);
+  for (const [index, record] of records.entries()) {
+    const step = next.recovery.start(`step-${index}`);
+    step.asking();
+    await step.apply(record);
+    step.end();
+  }
+  return next;
+}
 const FAR_AHEAD = Date.now() * 1000 + 60_000_000;
 
 describe('the cases shared with the Python SDK', () => {
+  const check = ({ state, recovery, get }: ReturnType<typeof started>, shared: SharedCase) => {
+    for (const [key, value] of Object.entries(shared.values)) expect(get(key)).toEqual(value);
+    for (const key of shared.absent) {
+      expect(get(key)).toBeUndefined();
+      expect(state.has(key)).toBe(false);
+    }
+    for (const key of shared.unreadable) expect(() => get(key)).toThrow(StateLoadError);
+    if (shared.through) expect(recovery.through()).toEqual(shared.through);
+  };
+
   it.each(cases.map(each => [each.name, each] as const))('%s', async (_name, shared) => {
-    const { state, recovery, get, set } = started(shared.saved);
-    const setIn = (step: 'beside' | 'around') => {
-      for (const change of shared.running ?? []) if (change.step === step) set(change.key, change.value);
+    const worker = started(shared.saved);
+    const { recovery } = worker;
+    const scopes = new Map<string, ReturnType<typeof recovery.currentScope>>();
+    /** Make the running steps' changes in the order they are listed. */
+    const change = (when?: 'asking') => {
+      for (const each of shared.running ?? []) {
+        if (each.when !== when) continue;
+        const scope = scopes.get(each.step);
+        if ('clear' in each) recovery.clear(scope);
+        else recovery.set(each.key, each.value, scope);
+      }
     };
-    let checked = () => {};
-    const untilChecked = new Promise<void>(resolve => { checked = resolve; });
-    // Both still run when the state is checked, and only `around` has the finished steps in it.
-    const beside = recovery.start('beside').execute(async () => {
-      setIn('beside');
-      await untilChecked;
-    });
+    const run = (name: 'beside' | 'other') => {
+      const step = recovery.start(name);
+      let finish = () => {};
+      const finished = new Promise<void>(resolve => { finish = resolve; });
+      const ran = step.execute(async () => {
+        scopes.set(name, recovery.currentScope());
+        await finished;
+      });
+      return { step, end: async () => { finish(); await ran; step.end(); } };
+    };
+    const beside = run('beside');
+    const other = run('other');
+    // Only this one has the finished steps in it.
     await recovery.start('around').execute(async () => {
-      setIn('around');
+      scopes.set('around', recovery.currentScope());
+      change();
       for (const [index, record] of shared.records.entries()) {
         const step = recovery.start(`step-${index}`);
         step.asking();
+        if (index === 0) {
+          change('asking');
+          if (shared.other_finished) await other.end();
+        }
         await step.apply(encoded(record));
         step.end();
       }
-      for (const [key, value] of Object.entries(shared.values)) expect(get(key)).toEqual(value);
-      for (const key of shared.absent) {
-        expect(get(key)).toBeUndefined();
-        expect(state.has(key)).toBe(false);
-      }
-      for (const key of shared.unreadable) expect(() => get(key)).toThrow(StateLoadError);
-      if (shared.through) expect(recovery.through()).toEqual(shared.through);
+      check(worker, shared);
     });
-    checked();
-    await beside;
+    await beside.end();
+    if (!shared.other_finished) await other.end();
+    if (!shared.next_worker) return;
+
+    const own = [beside.step.changes, other.step.changes].filter(record => record !== undefined);
+    expect(own).toHaveLength(new Set(shared.running?.map(each => each.step)).size);
+    for (const records of inEveryOrder([...shared.records.map(encoded), ...own])) {
+      check(await nextWorker(records, shared.saved), shared);
+    }
   });
 });
 
@@ -137,6 +182,46 @@ describe('a step that runs again beside or around a finished one', () => {
     expect(decoded(running.changes).changes[0].at).toBeGreaterThan(FAR_AHEAD);
   });
 
+  it('moves what the step changed after that too, in the same order', async () => {
+    const { set, recovery } = started();
+    const running = recovery.start('running');
+    const done = recovery.start('done');
+    await running.execute(async () => {
+      set('before', 1);
+      done.asking();
+      recovery.clear(recovery.currentScope());
+      set('first', 1);
+      set('second', 2);
+      await done.apply(setTo('k', FAR_AHEAD, 'done'));
+    });
+    const { cleared_at: clearedAt, changes } = decoded(running.changes);
+    expect(changes.map((change: { key: string }) => change.key)).toEqual(['first', 'second']);
+    expect(clearedAt).toBeGreaterThan(FAR_AHEAD);
+    expect(changes[0].at).toBeGreaterThan(clearedAt);
+    expect(changes[1].at).toBeGreaterThan(changes[0].at);
+  });
+
+  it('moves what a finished inner step set after a clear, because the outer step records it too', async () => {
+    const { state, set, recovery } = started();
+    const outer = recovery.start('outer');
+    const done = recovery.start('done');
+    await outer.execute(async () => {
+      done.asking();
+      recovery.clear(recovery.currentScope());
+      const inner = recovery.start('inner');
+      await inner.execute(async () => set('a', 'inner'));
+      inner.end();
+      await done.apply(setTo('k', FAR_AHEAD, 'done'));
+    });
+    expect(Object.fromEntries(state)).toEqual({ a: 'inner' });
+    const { cleared_at: clearedAt, changes } = decoded(outer.changes);
+    expect(changes).toMatchObject([{ key: 'a', value: 'inner' }]);
+    expect(changes[0].at).toBeGreaterThan(clearedAt);
+    for (const records of inEveryOrder([outer.changes, setTo('k', FAR_AHEAD, 'done')])) {
+      expect(Object.fromEntries((await nextWorker(records)).state)).toEqual({ a: 'inner' });
+    }
+  });
+
   it('goes by the later `at` once that step has finished, because its record is written', async () => {
     const { get, set, recovery } = started();
     const done = recovery.start('done');
@@ -145,6 +230,21 @@ describe('a step that runs again beside or around a finished one', () => {
     await running.execute(async () => set('k', 'running'));
     await done.apply(setTo('k', FAR_AHEAD, 'done'));
     expect(get('k')).toBe('done');
+  });
+});
+
+describe('a clear by a finished step inside another one', () => {
+  it("leaves an earlier change out of the outer step's record as well", async () => {
+    const { state, recovery } = started();
+    const outer = recovery.start('outer');
+    await outer.execute(async () => {
+      const clears = recovery.start('clears');
+      const earlier = recovery.start('earlier');
+      await clears.apply(encoded({ cleared_at: 20, changes: [] }));
+      await earlier.apply(setTo('k', 10, 'earlier'));
+    });
+    expect(state.has('k')).toBe(false);
+    expect(decoded(outer.changes)).toEqual({ cleared_at: 20, changes: [] });
   });
 });
 

@@ -60,7 +60,8 @@ class StepScope {
   /** Lists and objects the step got or set, as they were, to find edits in place. */
   readonly seen = new Map<string, { value: object; json: string | undefined }>();
   readonly writes = new Set<Promise<unknown>>();
-  clearedAt: number | null = null;
+  /** The last clear, which is a change to every key. */
+  cleared?: Change;
   allLostAt: number | null = null;
   open = true;
   /** Its changes are written out, so their `at` can't move any more. */
@@ -78,6 +79,12 @@ class StepScope {
   /** Drop what only a running step needs, such as copies of large values. */
   forget(): void {
     for (const map of [this.changes, this.seen]) map.clear();
+  }
+
+  /** Whether this step's changes can still move: it, or a step around it, has yet to write its record. */
+  get unwritten(): boolean {
+    for (let scope: StepScope | undefined = this; scope; scope = scope.parent) if (scope.open && !scope.written) return true;
+    return false;
   }
 
   isInside(outer: StepScope): boolean {
@@ -244,10 +251,10 @@ export class StepStateRecovery {
   /** The newest `at` seen in the run. */
   private latest = 0;
   private order = 0;
-  /** Changes made before this don't count, such as those before a clear. */
-  private floor = 0;
   /** The change each key's value comes from, for the keys a step changed. */
   private readonly lastChanges = new Map<string, Change>();
+  /** The last change to every key, such as a clear. It counts for the keys without one above. */
+  private lastOfAll?: Change;
   /** When each key last changed here, in or outside a step. */
   private readonly touched = new Map<string, number>();
   private readonly lost = new Set<string>();
@@ -355,6 +362,21 @@ export class StepStateRecovery {
     this.noteChange(key, { kind: 'deleted' }, this.nextAt(), scope);
   }
 
+  /** Delete every key. `ctx` can't do this yet, but a record can, and so can a step in the shared cases. */
+  clear(scope: StepScope | undefined): void {
+    for (const key of [...this.state.keys(), ...this.lost]) this.make(key, { kind: 'deleted' });
+    this.allLost = false;
+    this.deletedSince.clear();
+    if (!scope?.running().length) return;
+    const clear: Change = { kind: 'deleted', at: this.nextAt(), by: scope, order: ++this.order };
+    for (const each of scope.running()) {
+      each.changes.clear();
+      each.cleared = clear;
+    }
+    this.lastChanges.clear();
+    this.lastOfAll = clear;
+  }
+
   /** Begin a recorded call. `identity` is the same for every try of it. */
   start(identity: string): StepStateRun {
     const scope = this.failedTries.get(identity) ?? new StepScope(this.currentScope());
@@ -432,12 +454,12 @@ export class StepStateRecovery {
     }
     if (scope.allLostAt !== null) {
       const at = [...scope.changes.values()].reduce(
-        (latest, change) => Math.max(latest, change.at), Math.max(scope.allLostAt, scope.clearedAt ?? 0));
+        (latest, change) => Math.max(latest, change.at), Math.max(scope.allLostAt, scope.cleared?.at ?? 0));
       this.noteTooLarge(at);
       return new TextEncoder().encode(JSON.stringify({ all_too_large_at: at }));
     }
-    if (scope.changes.size === 0 && scope.clearedAt === null) return undefined;
-    const { payload, tooLarge } = encodeChanges(scope.clearedAt, [...scope.changes], MAX_STATE_CHANGES_BYTES);
+    if (scope.changes.size === 0 && !scope.cleared) return undefined;
+    const { payload, tooLarge } = encodeChanges(scope.cleared?.at ?? null, [...scope.changes], MAX_STATE_CHANGES_BYTES);
     for (const at of tooLarge) this.noteTooLarge(at);
     return new TextEncoder().encode(payload);
   }
@@ -463,16 +485,43 @@ export class StepStateRecovery {
    * worker waited for the runtime's answer, stays.
    */
   private replaces(last: Change | undefined, at: number, step: StepScope, askedAt: number): boolean {
-    if (!last) return at >= this.floor;
+    if (!last) return true;
     // This step ran here too, before the runtime said what it had recorded.
     if (last.by.isInside(step)) return true;
     if (last.order !== undefined && last.order > askedAt && last.by.open && !last.by.written) {
-      // The other worker's clock can have been ahead. A later `at` makes every
-      // worker after this one keep this value too.
-      if (last.at <= at) last.at = this.nextAt();
+      if (last.at <= at) this.moveLater(last);
       return false;
     }
     return step.isInside(last.by) || at >= last.at;
+  }
+
+  /** What `key` holds now comes from this change, if a step made it. */
+  private lastChangeOf(key: string): Change | undefined {
+    return this.lastChanges.get(key) ?? this.lastOfAll;
+  }
+
+  /**
+   * Give a change that stays a later `at` than any recorded one, because the
+   * other worker's clock was ahead. The workers after this one go by the
+   * records alone, and would choose the other change.
+   *
+   * What followed it moves too, in the same order, or a clear would end up
+   * after the values that were set after it. A change that another one has
+   * replaced doesn't move, or it would win on those workers.
+   *
+   * Known limit: a change can only move while a step that records it still
+   * runs. If a running step clears the state, a second step beside it then
+   * sets a key and finishes, and the clear moves here, the next worker deletes
+   * that key. That takes two workers whose clocks disagree.
+   */
+  private moveLater(change: Change): void {
+    const { order = 0 } = change;
+    const current = new Set(this.lastChanges.values());
+    if (this.lastOfAll) current.add(this.lastOfAll);
+    const later = [...current]
+      .filter(each => (each.order ?? -1) >= order && each.by.unwritten)
+      .sort((left, right) => (left.order ?? 0) - (right.order ?? 0));
+    for (const each of later) each.at = this.nextAt();
   }
 
   /** Make a skipped step's changes. The steps it runs inside record them too. */
@@ -488,13 +537,14 @@ export class StepStateRecovery {
     if (typeof clearedAt === 'number') {
       this.observe(clearedAt);
       for (const key of this.replacedByAll(clearedAt, step, askedAt).replaced) this.make(key, { kind: 'deleted' });
-      if (clearedAt >= this.floor) {
-        this.floor = clearedAt;
+      const clear: Change = { kind: 'deleted', at: clearedAt, by: step };
+      if (this.replaces(this.lastOfAll, clearedAt, step, askedAt)) {
+        this.lastOfAll = clear;
         this.allLost = false;
         this.deletedSince.clear();
       }
       for (const scope of outer) {
-        scope.clearedAt = Math.max(scope.clearedAt ?? 0, clearedAt);
+        if (this.replaces(scope.cleared, clearedAt, step, askedAt)) scope.cleared = clear;
         for (const [key, last] of scope.changes) {
           if (this.replaces(last, clearedAt, step, askedAt)) scope.changes.delete(key);
         }
@@ -504,9 +554,9 @@ export class StepStateRecovery {
     for (const change of changes) {
       const { key, at } = change;
       const made: Change = { ...this.effectOf(change), at, by: step };
-      const replaces = this.replaces(this.lastChanges.get(key), at, step, askedAt);
+      const replaces = this.replaces(this.lastChangeOf(key), at, step, askedAt);
       for (const scope of outer) {
-        if (scope.changes.has(key) && !this.replaces(scope.changes.get(key), at, step, askedAt)) continue;
+        if (!this.replaces(scope.changes.get(key) ?? scope.cleared, at, step, askedAt)) continue;
         scope.changes.set(key, made);
         if (made.kind === 'value' && isObject(made.value)) {
           scope.seen.set(key, { value: made.value, json: toJson(made.value) });
@@ -532,7 +582,7 @@ export class StepStateRecovery {
     const replaced: string[] = [];
     const kept: string[] = [];
     for (const key of new Set([...this.state.keys(), ...this.lost, ...this.lastChanges.keys(), ...others])) {
-      (this.replaces(this.lastChanges.get(key), at, step, askedAt) ? replaced : kept).push(key);
+      (this.replaces(this.lastChangeOf(key), at, step, askedAt) ? replaced : kept).push(key);
     }
     for (const key of replaced) this.lastChanges.delete(key);
     return { replaced, kept };
@@ -543,12 +593,12 @@ export class StepStateRecovery {
     this.observe(at);
     for (const scope of outer) scope.allLostAt = Math.max(scope.allLostAt ?? 0, at);
     const saved = this.saved?.includes(at) ? this.saved : undefined;
+    const isLast = this.replaces(this.lastOfAll, at, step, askedAt);
     const { replaced, kept } = this.replacedByAll(at, step, askedAt, saved?.keys());
+    if (isLast) this.lastOfAll = { kind: 'lost', at, by: step };
     if (this.recordedHere.has(at)) {
       for (const key of replaced) if (!this.holdsValueOf(key, at)) this.make(key, { kind: 'lost' });
-      this.floor = Math.max(this.floor, at);
-    } else if (at >= this.floor) {
-      this.floor = at;
+    } else if (isLast) {
       this.allLost = !saved || saved.allLost;
       this.deletedSince.clear();
       if (this.allLost) {
