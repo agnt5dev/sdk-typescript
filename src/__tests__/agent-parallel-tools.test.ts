@@ -337,6 +337,33 @@ describe('tool calls of one reply', () => {
     await sleep(5);
     expect(stopped).toBe(true);
   });
+
+  it.each(['a tool', 'an agent'])('stop a ctx.sleep in %s when the caller stops reading', async where => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let asleep!: () => void;
+      const waiting = new Promise<void>(resolve => { asleep = resolve; });
+      const outcome: string[] = [];
+      const quick = new Tool('quick', 'Quick', async () => { await waiting; return 'done'; });
+      const slow = new Tool('slow', 'Slow', async ctx => {
+        const nap = ctx.sleep(60_000);
+        asleep();
+        await nap.then(() => outcome.push('went on'), () => outcome.push('stopped'));
+      });
+      const child = agent('child', modelAskingFor(['c', 'slow', {}]), [slow]);
+      const other = where === 'a tool' ? 'slow' : 'child';
+      const model = modelAskingFor(['1', 'quick', {}], ['2', other, { message: 'go' }]);
+      for await (const event of agent('assistant', model, [quick, slow, child]).stream('question')) {
+        if ((event as any).eventType === 'agent.tool_call.completed' || (event as any).eventType === 'tool_call.completed') break;
+      }
+      await vi.advanceTimersByTimeAsync(1);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(outcome).toEqual(['stopped']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('groupToolCalls', () => {

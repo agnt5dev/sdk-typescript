@@ -1652,7 +1652,13 @@ export class Agent {
       if (key === 'signal') return signal;
       if (key === 'sandbox' && sandbox) return sandbox;
       const value = Reflect.get(target, key, target);
-      return typeof value === 'function' ? value.bind(target) : value;
+      if (typeof value !== 'function') return value;
+      // The base context waits on its own signal, which closing doesn't abort.
+      if (key === 'sleep') {
+        return (durationMs: number, name?: string, stop = signal) =>
+          abortable(() => value.call(target, durationMs, name, stop), stop);
+      }
+      return value.bind(target);
     } });
     // The base context is shared with the calls running beside this agent.
     if (sandbox && !agentRuns.getStore()?.besideOthers) {

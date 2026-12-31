@@ -421,16 +421,17 @@ export class ContextImpl implements Context {
     return readRunTime(this, this._runClock, this._activationClient);
   }
 
-  async sleep(durationMs: number, _name?: string): Promise<void> {
+  /** `signal` is for an agent, whose run can end before this context's does. */
+  async sleep(durationMs: number, _name?: string, signal: AbortSignal = this.signal): Promise<void> {
     if (this._activationClient || currentActivation()) assertWorkflowWaitBoundary(this);
     validateSleepDuration(durationMs);
-    throwIfAborted(this.signal);
+    throwIfAborted(signal);
     if (durationMs === 0) {
       return;
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await abortable(() => new Promise<void>(resolve => { timer = setTimeout(resolve, durationMs); }), this.signal);
+      await abortable(() => new Promise<void>(resolve => { timer = setTimeout(resolve, durationMs); }), signal);
     } finally { clearTimeout(timer); }
   }
 
