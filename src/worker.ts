@@ -960,7 +960,7 @@ class SimpleContext implements Context {
     this._stepState?.checkReadable(key);
     this._stepState?.noteRead(key);
     if (!this.state.has(key)) return defaultValue;
-    return this._stepState ? this._stepState.read(key) as T : this.state.get(key);
+    return this.state.get(key);
   }
 
   async set<T>(key: string, value: T): Promise<void> {

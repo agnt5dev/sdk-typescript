@@ -182,7 +182,7 @@ describe.each<[string, RunOptions]>([['begin and complete', {}], ['one write', {
     // The runtime's word for "don't try this run again".
     expect(failed.metadata).toEqual({ workerless_retryable: 'false' });
     expect(run.changes('think').changes).toEqual([
-      { key: 'transcript', at: expect.any(Number), too_large: true },
+      { key: 'transcript', at: expect.any(Number), too_large: true, sha256: expect.any(String) },
       { key: 'draft', at: expect.any(Number), value: 'y'.repeat(40_000) },
       { key: 'small', at: expect.any(Number), value: 'kept' },
     ]);

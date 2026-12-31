@@ -2,9 +2,9 @@
  * The rules for bringing back what finished steps did to a workflow's state,
  * on the state alone. `state-after-lost-worker.test.ts` covers whole runs.
  *
- * `fixtures/step_state_v1.json` is a copy of the Python SDK's
+ * `fixtures/step_state_v1.json` is the same file as the Python SDK's
  * `tests/fixtures/step_state_v1.json`. Both SDKs must pass the same cases, so
- * change both copies together.
+ * change both copies together. `held-objects.test.ts` runs its `edits` and `runs`.
  */
 import { readFileSync } from 'node:fs';
 import { inspect } from 'node:util';
@@ -22,6 +22,7 @@ interface SharedCase {
   running?: Array<{ step: 'beside' | 'other' | 'around'; when?: 'asking' } & ({ key: string; value: unknown } | { clear: true })>;
   other_finished?: boolean;
   records: unknown[];
+  steps?: string[];
   next_worker?: boolean;
   values: Record<string, unknown>;
   absent: string[];
@@ -110,7 +111,7 @@ describe('the cases shared with the Python SDK', () => {
       scopes.set('around', recovery.currentScope());
       change();
       for (const [index, record] of shared.records.entries()) {
-        const step = recovery.start(`step-${index}`);
+        const step = recovery.start(shared.steps?.[index] ?? `step-${index}`);
         step.asking();
         if (index === 0) {
           change('asking');

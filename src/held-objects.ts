@@ -1,0 +1,261 @@
+/**
+ * Lists and objects that code holds while the state they are in changes.
+ *
+ * A step that edits a list in place edits it for everyone who holds it. When
+ * another worker skips that step, the list its code holds has to get the same
+ * edits, or what the code does to it next is lost. A record says which lists
+ * and objects a step kept, by where they were and are. Nothing here pairs them
+ * by position or likeness: an edit on the wrong item is worse than a lost one.
+ */
+
+/** Object keys and list indexes, from the value down. `[]` is the value itself. */
+type Path = Array<string | number>;
+/** Where a list or object is now, and where it was before the step. Null for a new one where another one was. */
+type Kept = [now: Path, before: Path | null];
+/**
+ * What a step kept. One that isn't listed stayed where it was, unless it is
+ * inside a new one. When a plain null ends the list, all that aren't listed are new.
+ */
+export type Edited = Array<Kept | null>;
+/** For a step that kept the value itself, when all the others don't fit in its record. */
+export const KEPT_AS_A_WHOLE: Edited = [[[], []], null];
+
+/** Whether the step kept the value itself, and only edited it in place. */
+export const isEditInPlace = (edited: Edited | undefined): boolean => edited?.some(each => each?.[0].length === 0) ?? false;
+
+/** A list, or an object that JSON writes as its keys. That includes a class's. */
+type Container = unknown[] | Record<string, unknown>;
+
+export function isObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null;
+}
+
+function isContainer(value: unknown): value is Container {
+  if (!isObject(value)) return false;
+  if (Array.isArray(value)) return true;
+  // The first check is only the faster one, for most objects.
+  return (Object.getPrototypeOf(value) === Object.prototype || Object.prototype.toString.call(value) === '[object Object]')
+    && typeof (value as { toJSON?: unknown }).toJSON !== 'function';
+}
+
+/** Whether both are lists, or both are objects. */
+export function sameKind(left: unknown, right: unknown): boolean {
+  return isContainer(left) && isContainer(right) && Array.isArray(left) === Array.isArray(right);
+}
+
+/** A value as a pause's JSON holds it, or undefined when JSON can't hold it. */
+export function toJson(
+  value: unknown, replacer?: (this: Record<string, unknown>, key: string, value: unknown) => unknown,
+): string | undefined {
+  try {
+    return JSON.stringify(value, replacer);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A value that came from JSON, copied. */
+export function copyOf<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** Whether a list's JSON would be the same with either in it. */
+const sameJson = (left: unknown, right: unknown) => toJson([left]) === toJson([right]);
+const samePath = (left: Path, right: Path) => left.length === right.length && left.every((key, index) => key === right[index]);
+const has = (container: Container, key: string | number) => Object.prototype.hasOwnProperty.call(container, key);
+const itemOf = (container: Container, key: string | number) => (container as Record<string | number, unknown>)[key];
+const keysOf = (container: Container): Path => Array.isArray(container) ? [...container.keys()] : Object.keys(container);
+
+function itemAt(value: unknown, path: Path): unknown {
+  let item = value;
+  for (const key of path) {
+    if (!isContainer(item) || !has(item, key)) return undefined;
+    item = itemOf(item, key);
+  }
+  return item;
+}
+
+/** Whether giving it other contents only does that. An accessor would run code, and a frozen object refuses. */
+function canBeEdited(container: Container): boolean {
+  return Object.isExtensible(container)
+    && Object.keys(container).every(key => Object.getOwnPropertyDescriptor(container, key)?.writable);
+}
+
+/** What a list or object holds, as it is compared. A date can change in place too, so it counts by its JSON. */
+const compared = (item: unknown) => isObject(item) && !isContainer(item) ? toJson(item) : item;
+
+/** The lists and objects in a value, and what each of them held when this was made. */
+export class HeldObjects {
+  /** A list's items, or an object's keys, each with what is under it. A large state has many of them, so they are kept flat. */
+  private readonly held = new Map<object, unknown[]>();
+  private places?: Map<object, Place>;
+
+  constructor(readonly value: object) {
+    const found: Container[] = isContainer(value) ? [value] : [];
+    for (const container of found) {
+      if (this.held.has(container)) continue;
+      const contents: unknown[] = [];
+      for (const key of Array.isArray(container) ? [] : Object.keys(container)) contents.push(key, compared(itemOf(container, key)));
+      if (Array.isArray(container)) for (const item of container) contents.push(compared(item));
+      this.held.set(container, contents);
+      for (const item of contents) if (isContainer(item)) found.push(item);
+    }
+  }
+
+  /** Whether anything in the value was edited since. */
+  hasChanged(): boolean {
+    for (const [container, contents] of this.held) if (!holds(container as Container, contents)) return true;
+    return false;
+  }
+
+  /**
+   * What the step kept in `now`, the value after it, which JSON can hold. That
+   * is this value when the step edited it in place, or another one that the step
+   * gave the key, such as a copy with the same lists in it. `isSet` says that
+   * the step gave it.
+   *
+   * One is listed when its place or anything in it changed, and when it is
+   * inside a new one. One that is in several places is listed at each, and the
+   * value itself always, unless the step set it.
+   */
+  keptIn(now: object, isSet: boolean): Edited {
+    const places = this.places ??= this.findPlaces();
+    const found: Array<Kept | undefined> = [];
+    /** Where the visit is. */
+    const path: Path = [];
+    /** Returns whether it is listed, or anything in it. */
+    const visit = (item: Container, around: Container | undefined, state: 'stayed' | 'moved' | 'new'): boolean => {
+      const isRoot = path.length === 0;
+      const before = places.get(item);
+      const isInPlace = isRoot ? item === this.value
+        : before !== undefined && state === 'stayed' && before.around === around && before.key === path[path.length - 1];
+      const isKept = before !== undefined && !(isRoot && isSet) && canBeEdited(item);
+      const index = found.push(undefined) - 1;
+      let isListed = isKept && (isRoot || !isInPlace || !holds(item, this.held.get(item)!));
+      const inside = !isKept ? 'new' : isInPlace ? 'stayed' : 'moved';
+      for (const key of keysOf(item)) {
+        const each = itemOf(item, key);
+        if (!isContainer(each)) continue;
+        path.push(key);
+        if (visit(each, item, inside)) isListed ||= isKept;
+        path.pop();
+      }
+      if (isListed) found[index] = [[...path], pathOf(before!)];
+      else if (!isKept && !isRoot && state !== 'new' && !isInPlace && this.hadOneAt(path)) found[index] = [[...path], null];
+      else if (found.length === index + 1) found.pop();
+      return found.length > index;
+    };
+    if (isContainer(now)) visit(now, undefined, 'stayed');
+    return found.filter((each): each is Kept => each !== undefined);
+  }
+
+  /** Where each one was, in the order of the value, and the first place for one that was in several. */
+  private findPlaces(): Map<object, Place> {
+    const places = new Map<object, Place>();
+    const visit = (item: unknown, place: Place) => {
+      const contents = this.held.get(item as object);
+      if (!contents || places.has(item as object)) return;
+      places.set(item as object, place);
+      const isList = Array.isArray(item);
+      for (let index = 0; index < contents.length; index += isList ? 1 : 2) {
+        const each = isList ? contents[index] : contents[index + 1];
+        if (isObject(each)) visit(each, { around: item as Container, inside: place, key: isList ? index : contents[index] as string });
+      }
+    };
+    visit(this.value, {});
+    return places;
+  }
+
+  private hadOneAt(path: Path): boolean {
+    let item: unknown = this.value;
+    for (const key of path) {
+      const contents = this.held.get(item as object);
+      if (!contents) return false;
+      if (Array.isArray(item)) item = contents[key as number];
+      else {
+        const index = contents.findIndex((each, at) => at % 2 === 0 && each === key);
+        item = index < 0 ? undefined : contents[index + 1];
+      }
+    }
+    return this.held.has(item as object);
+  }
+}
+
+/** Where a list or object was: under a key of the one around it, or nowhere for the value itself. */
+interface Place { around?: Container; inside?: Place; key?: string | number }
+
+function pathOf(place: Place): Path {
+  const path: Path = [];
+  for (let each = place; each.inside; each = each.inside) path.unshift(each.key!);
+  return path;
+}
+
+/** Whether a list or object holds the same as before. */
+function holds(container: Container, contents: unknown[]): boolean {
+  if (Array.isArray(container)) {
+    if (container.length !== contents.length) return false;
+    for (let index = 0; index < contents.length; index += 1) {
+      if (!Object.is(container[index], contents[index]) && !Object.is(compared(container[index]), contents[index])) return false;
+    }
+    return true;
+  }
+  const keys = Object.keys(container);
+  if (keys.length * 2 !== contents.length) return false;
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index]!;
+    if (key !== contents[index * 2]) return false;
+    const item = container[key];
+    if (!Object.is(item, contents[index * 2 + 1]) && !Object.is(compared(item), contents[index * 2 + 1])) return false;
+  }
+  return true;
+}
+
+/**
+ * The value that `value`, read from JSON, stands for, with the lists and objects
+ * of the held one that a step kept. Each of them gets what `value` has in its
+ * place. Returns `held` when the step kept the value itself, and else a new one.
+ */
+export function editInPlace(held: object, value: object, edited: Edited): object {
+  // All of them first, because the edits move them.
+  const named = new Map<string, unknown>();
+  for (const each of edited) if (each) named.set(JSON.stringify(each[0]), each[1] === null ? undefined : itemAt(held, each[1]));
+  const othersAreNew = edited[edited.length - 1] === null;
+  const edits: Array<() => void> = [];
+
+  const build = (item: unknown, path: Path, around: Container | undefined): unknown => {
+    const key = path[path.length - 1];
+    const was = around && key !== undefined && has(around, key) ? itemOf(around, key) : undefined;
+    // A date stays one, though JSON makes it a text.
+    if (!isContainer(item)) return isObject(was) && !isContainer(was) && sameJson(was, item) ? was : item;
+    const name = JSON.stringify(path);
+    const same = named.has(name) ? named.get(name) : around && !othersAreNew ? itemAt(held, path) : undefined;
+    let own = sameKind(same, item) ? same as Container : undefined;
+    if (own && !canBeEdited(own)) {
+      if (sameJson(own, item)) return own;
+      own = undefined;
+    }
+    const target: Container = own ?? (Array.isArray(item) ? [] : {});
+    const contents = new Map(keysOf(item).map(each => [each, build(itemOf(item, each), [...path, each], own)]));
+    edits.push(() => fill(target, contents));
+    return target;
+  };
+
+  const built = build(value, [], undefined) as object;
+  for (const edit of edits) edit();
+  return built;
+}
+
+function fill(target: Container, contents: Map<string | number, unknown>): void {
+  if (Array.isArray(target)) target.length = contents.size;
+  else {
+    for (const key of Object.keys(target)) {
+      // JSON leaves out a key that holds `undefined`, so the record can't say whether it is still there.
+      if (!contents.has(key) && target[key] !== undefined) delete target[key];
+    }
+  }
+  for (const [key, item] of contents) {
+    if (has(target, key)) (target as Record<string | number, unknown>)[key] = item;
+    // Not by assignment, which would change the prototype for the key `__proto__`.
+    else Object.defineProperty(target, key, { value: item, writable: true, enumerable: true, configurable: true });
+  }
+}

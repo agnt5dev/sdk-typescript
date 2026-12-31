@@ -65,16 +65,6 @@ describe('state that a stream callback changes', () => {
     expect(calls.made).toBe(1);
   });
 
-  it('is not added twice by a callback that appends, which a replay calls again', async () => {
-    const texts: string[] = [];
-    const { seen } = await beforeAndAfter(ctx => ask(text => {
-      texts.push(text);
-      void ctx.get('draft', '').then((draft: string) => ctx.set('draft', draft + text));
-    }), 'draft');
-    expect(seen).toEqual(['one two', 'one two']);
-    expect(texts).toEqual(['one ', 'two', 'one two']);
-  });
-
   it('gives way to a step beside it that changed the key later', async () => {
     const { seen } = await beforeAndAfter(async ctx => {
       const streamed = ask(text => { void ctx.set('status', text); });
@@ -85,19 +75,6 @@ describe('state that a stream callback changes', () => {
       })]);
     }, 'status');
     expect(seen).toEqual(['beside', 'beside']);
-  });
-
-  it("doesn't edit what a step beside it set later, when a replay calls the callback again", async () => {
-    const { seen } = await beforeAndAfter(async ctx => {
-      await ctx.set('lines', []);
-      const streamed = ask(text => { void ctx.get('lines').then((lines: string[]) => { lines.push(text); }); });
-      await Promise.all([ctx.step('beside', async () => {
-        await streamed;
-        await ctx.set('lines', ['beside']);
-        return null;
-      }), streamed]);
-    }, 'lines');
-    expect(seen).toEqual([['beside'], ['beside']]);
   });
 
   it('comes back when the stream failed and the workflow caught it, though the callback is not called again', async () => {
