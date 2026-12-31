@@ -1,3 +1,7 @@
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Agent, AgentRegistry } from '../agent.js';
@@ -7,6 +11,7 @@ import { ContextImpl } from '../context.js';
 import { ActivationError, ActivationErrorCode } from '../errors.js';
 import { LM } from '../lm.js';
 import { sandboxTools } from '../sandbox-tools.js';
+import { Skill } from '../skills.js';
 import { Tool } from '../tool.js';
 import { groupToolCalls } from '../tool-calls.js';
 import type { ToolOptions } from '../types.js';
@@ -119,6 +124,14 @@ function meeting(size: number) {
 
 const plain = (name: string, options: Partial<ToolOptions> = {}) =>
   new Tool(name, name, async (_ctx, { x }) => x, options);
+
+/** A skill in a folder of its own, with a script or only its instructions. */
+function skill(name: string, script = false): Skill {
+  const folder = mkdtempSync(join(tmpdir(), 'agnt5-skill-'));
+  writeFileSync(join(folder, 'SKILL.md'), `---\nname: ${name}\ndescription: ${name}\n---\nRun it.`);
+  if (script) writeFileSync(join(folder, 'run.sh'), 'echo hello');
+  return Skill.fromPath(folder);
+}
 
 describe('tool calls of one reply', () => {
   beforeEach(() => AgentRegistry.clear());
@@ -323,6 +336,23 @@ describe('tool calls of one reply', () => {
     expect(used).toEqual({ left: 'box-left', right: 'box-right' });
   });
 
+  it('read the files a skill loaded before them brought', async () => {
+    const files = new Map<string, string>();
+    const sandbox = {
+      writeFile: async (path: string, content: Buffer) => {
+        await new Promise(resolve => setImmediate(resolve));
+        files.set(path, content.toString());
+      },
+      readFile: async (path: string) => ({ content: Buffer.from(files.get(path) ?? 'no such file') }),
+      close: async () => {},
+    };
+    const model = modelAskingFor(
+      ['1', 'load_skill', { skill_name: 'greet' }], ['2', 'sandbox_read_file', { path: 'skills/greet/run.sh' }],
+    );
+    const result = await agent('assistant', model, [], { sandbox, skills: [skill('greet', true)] }).run('question');
+    expect(result.output).toContain('echo hello');
+  });
+
   it('stop when the caller stops reading', async () => {
     let stopped = false;
     const look = new Tool('look', 'Look', async (ctx, { x }) => {
@@ -390,6 +420,15 @@ describe('groupToolCalls', () => {
   ])('%s', (_name, tools, expected) => {
     AgentRegistry.clear();
     expect(names(tools())).toEqual(expected);
+  });
+
+  it('keeps a skill apart only if it comes with files', () => {
+    const groups = (...skills: Skill[]) => names([
+      child('a', [], { skills }), child('b', [], { skills }),
+      ...(agent('caller', modelAskingFor(), [], { skills }) as any).tools.values(),
+    ]);
+    expect(groups(skill('words'))).toEqual([['a', 'b', 'load_skill']]);
+    expect(groups(skill('words'), skill('script', true))).toEqual([['a'], ['b'], ['load_skill']]);
   });
 
   it('keeps two calls to an agent with a sandbox apart', () => {

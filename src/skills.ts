@@ -234,6 +234,20 @@ function walkFiles(dir: string): string[] {
   return out;
 }
 
+/** The files that come with a skill, without its `SKILL.md`. */
+function bundledFiles(skill: Skill): string[] {
+  if (!skill.resourcesDir) return [];
+  return walkFiles(skill.resourcesDir).filter((file) => basename(file) !== SKILL_FILE);
+}
+
+function bringsFiles(skill: Skill): boolean {
+  try {
+    return bundledFiles(skill).length > 0;
+  } catch {
+    return true; // Loading the skill reports what is wrong with its folder.
+  }
+}
+
 /**
  * Copy a skill's bundled files into the sandbox so its scripts can run.
  *
@@ -253,10 +267,7 @@ async function materializeResources(
 
   const base = `skills/${skill.name}`;
   const written: string[] = [];
-  for (const file of walkFiles(skill.resourcesDir)) {
-    if (basename(file) === SKILL_FILE) {
-      continue;
-    }
+  for (const file of bundledFiles(skill)) {
     const rel = relative(skill.resourcesDir, file).split(/[\\/]/).join('/');
     const dest = `${base}/${rel}`;
     await active.writeFile(dest, readFileSync(file));
@@ -317,7 +328,7 @@ export function makeLoadSkillTool(skills: Map<string, Skill>, sandbox?: Sandbox)
     );
   };
 
-  return new Tool(
+  const tool = new Tool(
     'load_skill',
     'Load the full instructions for a skill by name. Call this when a task ' +
       'matches a skill listed in the <skills> catalog before proceeding.',
@@ -335,4 +346,7 @@ export function makeLoadSkillTool(skills: Map<string, Skill>, sandbox?: Sandbox)
       },
     },
   );
+  // The calls after it may read the files it puts in the sandbox.
+  tool.runsInOrder = [...skills.values()].some(bringsFiles);
+  return tool;
 }
