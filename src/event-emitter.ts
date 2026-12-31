@@ -390,6 +390,8 @@ export class EventEmitter {
       ) {
         await this.flushPendingCheckpoints();
         if (TERMINAL_EVENT_TYPES.has(event.eventType)) await this.beforeTerminal?.(event);
+        // The attempt may have been replaced while those were in flight.
+        if (this.discarded) return;
         await this.nativeWorker.emitCheckpoint(
           this.runId,
           event.eventType,
@@ -412,6 +414,7 @@ export class EventEmitter {
       }
     } else {
       await this.flushPendingCheckpoints();
+      if (this.discarded) return;
       this.nativeWorker.queueEvent(
         this.runId,
         event.eventType,
@@ -431,6 +434,8 @@ export class EventEmitter {
     if (this.pendingCheckpoints.length === 0) return;
     const pending = this.pendingCheckpoints;
     this.pendingCheckpoints = [];
+    // A batch put back after a failed write can outlive the discard.
+    if (this.discarded) return;
 
     if (typeof this.nativeWorker.emitCheckpointBatch === 'function') {
       await this.nativeWorker.emitCheckpointBatch(pending);
@@ -440,6 +445,7 @@ export class EventEmitter {
     // Older native addons do not expose the batch method. Preserve correctness
     // and compatibility by acknowledging each buffered checkpoint in order.
     for (const event of pending) {
+      if (this.discarded) return;
       await this.nativeWorker.emitCheckpoint(
         event.runId,
         event.eventType,

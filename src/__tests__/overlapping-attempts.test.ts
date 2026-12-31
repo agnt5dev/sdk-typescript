@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { activationId } from '../activation.js';
+import { EventEmitter } from '../event-emitter.js';
+import { functionStarted, outputDelta, workflowFailed } from '../events.js';
 import { fn, FunctionRegistry } from '../function.js';
 import { Worker } from '../worker.js';
 import { workflow, WorkflowRegistry } from '../workflow.js';
@@ -181,5 +183,33 @@ describe('two attempts of one run on the same worker', () => {
     dispatch(0);
     await vi.waitFor(() => expect(outcome(0)).toEqual(['run.failed']));
     expect(sent.map(event => event.eventType)).toContain('workflow.failed');
+  });
+});
+
+describe('an emitter discarded while a write is in flight', () => {
+  it.each([
+    ['a stream event', () => outputDelta('cid', 'run', 'text', 0)],
+    ['a checkpoint', () => workflowFailed('cid', 'run', { errorCode: 'E', errorMessage: 'late' })],
+  ])('sends %s neither then nor later', async (_name, later) => {
+    const writing = deferred();
+    const written = deferred();
+    const native = {
+      queueEvent: vi.fn(),
+      emitCheckpoint: vi.fn(async () => {}),
+      emitCheckpointBatch: vi.fn(async () => { writing.resolve(); await written.promise; }),
+    };
+    const emitter = new EventEmitter('run', { lease_id: 'lease-0' });
+    emitter.setWorker(native);
+    await emitter.emit(functionStarted('cid', 'run', {}));
+    const pending = emitter.emit(later());
+    await writing.promise;
+    emitter.discard();
+    written.resolve();
+    await pending;
+    await emitter.flush();
+
+    expect(native.queueEvent).not.toHaveBeenCalled();
+    expect(native.emitCheckpoint).not.toHaveBeenCalled();
+    expect(native.emitCheckpointBatch).toHaveBeenCalledTimes(1);
   });
 });
