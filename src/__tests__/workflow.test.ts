@@ -91,8 +91,10 @@ describe('Workflow', () => {
     expect(result1).toBe(20);
     expect(executionCount).toBe(1);
 
-    // Second execution with same context (should skip checkpointed step)
-    const result2 = await checkpointWorkflow(ctx, 5);
+    // A second execution on the same storage skips the checkpointed step.
+    const resumed = new ContextImpl('inv-2', 'run-1', 1, 'test', { storage: 'memory' });
+    (resumed as any).storage = (ctx as any).storage;
+    const result2 = await checkpointWorkflow(resumed, 5);
     expect(result2).toBe(20);
     expect(executionCount).toBe(1); // Should still be 1 (not re-executed)
   });

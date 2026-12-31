@@ -10,12 +10,33 @@ import {
   ValidationError,
   createErrorFromResponse,
 } from './errors.js';
+import { httpError, isServiceUnavailable } from './http-error.js';
 import { BatchResult, BatchStatusResult } from './batch.js';
 import type { BatchConfig, BatchItemInput, CancelBatchResult } from './batch.js';
 import { EvalResponse, BatchEvalResult, BatchEvalItemResult, LLMJudge, EvaluatorPreset, normalizeBatchEvalItems, normalizeScorerSpecs } from './eval.js';
 import type { BatchEvalItem } from './eval.js';
 import { abortable, combineSignals, throwIfAborted } from './cancellation.js';
 import { resolveGatewayUrl } from './gateway-url.js';
+import { PrincipalProxy } from './principal.js';
+import { getCurrentContext } from './async-context.js';
+import { currentCaller } from './run-clock.js';
+
+/**
+ * Name the run a call is made from, and that run's root, when it is made from
+ * inside one. The runtime then knows the new run is its child. A run the
+ * caller names itself wins.
+ */
+function callingRunHeaders(named: { parentRunId?: string; rootRunId?: string } = {}): Record<string, string> {
+  const run = getCurrentContext() ?? currentCaller();
+  const parentRunId = named.parentRunId || run?.runId;
+  // The root of a parent the caller named isn't this run's.
+  const rootRunId = named.rootRunId
+    || (parentRunId && parentRunId === run?.runId ? run?.metadata?.root_run_id || parentRunId : undefined);
+  return {
+    ...(parentRunId ? { 'X-Parent-Run-ID': parentRunId } : {}),
+    ...(rootRunId ? { 'X-Root-Run-ID': rootRunId } : {}),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -548,7 +569,7 @@ export class Client {
       const componentType = options.componentType || 'function';
       const url = `${this.gatewayUrl}/v1/${componentType}s/${component}/run`;
 
-      const extra: Record<string, string> = {};
+      const extra: Record<string, string> = callingRunHeaders(options);
       if (options.sessionId) {
         extra['X-Session-ID'] = options.sessionId;
       }
@@ -597,8 +618,7 @@ export class Client {
         headers: this.buildHeaders(
           {
             ...(options.idempotencyKey !== undefined ? { 'Idempotency-Key': options.idempotencyKey } : {}),
-            ...(options.parentRunId ? { 'X-Parent-Run-ID': options.parentRunId } : {}),
-            ...(options.rootRunId ? { 'X-Root-Run-ID': options.rootRunId } : {}),
+            ...callingRunHeaders(options),
             ...(options.traceparent ? { traceparent: options.traceparent } : {}),
           },
           options.tenant,
@@ -640,7 +660,7 @@ export class Client {
       });
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: Failed to get status`);
+        throw httpError(response.status, 'Failed to get status');
       }
 
       const data = (await response.json()) as RawRunResponse;
@@ -669,7 +689,7 @@ export class Client {
       }
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: Failed to get result`);
+        throw httpError(response.status, 'Failed to get result');
       }
 
       const data = (await response.json()) as RawRunResponse;
@@ -726,7 +746,8 @@ export class Client {
   }
 
   /**
-   * Wait for a run to complete and return the result.
+   * Wait for a run to complete and return the result. Keeps polling when the
+   * server answers 503, as it does while it restarts.
    */
   async waitForResult<T = any>(runId: string, timeoutMs: number = 300000, pollIntervalMs: number = 1000): Promise<RunResponse<T>> {
     // A value that isn't a number, such as an options object from JavaScript,
@@ -740,17 +761,25 @@ export class Client {
       throw new RangeError('waitForResult: pollIntervalMs must be a non-negative number of milliseconds');
     }
     const startTime = Date.now();
+    let unavailable = false;
 
     while (true) {
       const elapsed = Date.now() - startTime;
       if (elapsed >= timeoutMs) {
-        throw new RunError(`Timeout waiting for run to complete after ${timeoutMs}ms`, runId);
+        const last = unavailable ? '; the server last answered 503' : '';
+        throw new RunError(`Timeout waiting for run to complete after ${timeoutMs}ms${last}`, runId);
       }
 
-      const status = await this.getStatus(runId);
+      try {
+        const status = await this.getStatus(runId);
 
-      if (['completed', 'failed', 'cancelled', 'timeout'].includes(status.status)) {
-        return await this.getResult<T>(runId);
+        if (['completed', 'failed', 'cancelled', 'timeout'].includes(status.status)) {
+          return await this.getResult<T>(runId);
+        }
+        unavailable = false;
+      } catch (error) {
+        if (!isServiceUnavailable(error)) throw error;
+        unavailable = true;
       }
 
       await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
@@ -761,10 +790,21 @@ export class Client {
    * Wait for a run to complete and return only its final output.
    *
    * Large workerless outputs are dereferenced through the run output endpoint.
+   * Keeps trying when the server answers 503, as it does while it restarts.
    */
   async waitForOutput<T = any>(runId: string, timeoutMs: number = 300000, pollIntervalMs: number = 1000): Promise<T | undefined> {
+    const startTime = Date.now();
     const result = await this.waitForResult<T>(runId, timeoutMs, pollIntervalMs);
-    return await this.resolveOutput<T>(result);
+    while (true) {
+      try {
+        return await this.resolveOutput<T>(result);
+      } catch (error) {
+        // Another try would start after the timeout.
+        const late = Date.now() - startTime + pollIntervalMs >= timeoutMs;
+        if (late || !isServiceUnavailable(error)) throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
+    }
   }
 
   /**
@@ -815,7 +855,10 @@ export class Client {
       method: 'POST',
       headers: {
         ...this.buildHeaders(
-          options.idempotencyKey !== undefined ? { 'Idempotency-Key': options.idempotencyKey } : undefined,
+          {
+            ...callingRunHeaders(),
+            ...(options.idempotencyKey !== undefined ? { 'Idempotency-Key': options.idempotencyKey } : {}),
+          },
           options.tenant,
           { deploymentId: options.deploymentId, includeAmbientDeploymentId: false },
         ),
@@ -1081,6 +1124,25 @@ export class Client {
   }
 
   /**
+   * One of your users, by your own id for them (preview). Sends nothing.
+   *
+   * `connectLink(provider)` makes a link where that person connects their
+   * account at a provider, and `accounts.list()` lists the ones they
+   * connected. Both need an API key with the `accounts` scope.
+   *
+   * Throws {@link ValidationError} for a user id that is empty after trimming,
+   * or that can't be sent: `.`, `..` or invalid Unicode.
+   *
+   * @example
+   * ```typescript
+   * const accounts = await client.principal('u_sam').accounts.list();
+   * ```
+   */
+  principal(userId: string): PrincipalProxy {
+    return new PrincipalProxy(this, userId);
+  }
+
+  /**
    * Get a proxy for a session entity.
    *
    * @example
@@ -1126,8 +1188,24 @@ export class Client {
       return { input: item, index: i };
     });
 
+    // A header would win over every parent named in the metadata, so when an
+    // item names its own, the others carry the calling run in theirs.
+    const callingRun = options.metadata?.parent_run_id ? {} : callingRunHeaders();
+    const namesParent = (item: BatchItemInput) => Boolean(item.metadata?.parent_run_id);
+    const mixed = normalizedItems.some(item => namesParent(item as BatchItemInput));
+    const batchItems = mixed && callingRun['X-Parent-Run-ID']
+      ? (normalizedItems as BatchItemInput[]).map(item => namesParent(item) ? item : {
+        ...item,
+        metadata: {
+          ...item.metadata,
+          parent_run_id: callingRun['X-Parent-Run-ID'],
+          root_run_id: callingRun['X-Root-Run-ID'],
+        },
+      })
+      : normalizedItems;
+
     const body: Record<string, any> = {
-      items: normalizedItems,
+      items: batchItems,
       config: {
         max_concurrency: options.maxConcurrency ?? 10,
         continue_on_failure: options.continueOnFailure ?? true,
@@ -1143,9 +1221,10 @@ export class Client {
     const response = await fetch(url, {
       method: 'POST',
       headers: this.buildHeaders(
-        options.idempotencyKey !== undefined
-          ? { 'Idempotency-Key': options.idempotencyKey }
-          : undefined,
+        {
+          ...(mixed ? {} : callingRun),
+          ...(options.idempotencyKey !== undefined ? { 'Idempotency-Key': options.idempotencyKey } : {}),
+        },
         undefined,
         {
           deploymentId: options.deploymentId,
