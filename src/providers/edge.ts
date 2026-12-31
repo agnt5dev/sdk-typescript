@@ -931,6 +931,7 @@ function responseFromOpenAI(value: JsonObject): GenerateResponse {
       item.action?.type === 'search' || (item.action == null && item.status === 'completed')
     ))
     .map((item: JsonObject) => item.id)).size;
+  const raw = JSON.stringify(value);
   return compact({
     id: value.id ?? '',
     model: value.model ?? '',
@@ -944,8 +945,8 @@ function responseFromOpenAI(value: JsonObject): GenerateResponse {
       webSearchRequests: webSearchRequests || undefined,
     }) : undefined,
     finishReason: value.status,
-    toolCalls: toolCalls.length ? keepOpenAIReasoning(value.output ?? [], text, toolCalls) : undefined,
-    raw: JSON.stringify(value),
+    toolCalls: toolCalls.length ? keepOpenAIReasoning(value.output ?? [], text, toolCalls, raw) : undefined,
+    raw,
   }) as GenerateResponse;
 }
 
@@ -1247,6 +1248,7 @@ function responseFromAnthropic(value: JsonObject): GenerateResponse {
       arguments: JSON.stringify(block.input ?? {}),
     }));
   const usage = value.usage;
+  const raw = JSON.stringify(value);
   return compact({
     id: value.id ?? '',
     model: value.model ?? '',
@@ -1262,9 +1264,9 @@ function responseFromAnthropic(value: JsonObject): GenerateResponse {
       webSearchRequests: usage.server_tool_use?.web_search_requests,
     }),
     finishReason: value.stop_reason,
-    toolCalls: toolCalls.length ? keepClaudeThinking(value.content, text, toolCalls) : undefined,
+    toolCalls: toolCalls.length ? keepClaudeThinking(value.content, text, toolCalls, raw) : undefined,
     citations: citations.length ? citations : undefined,
-    raw: JSON.stringify(value),
+    raw,
   }) as GenerateResponse;
 }
 

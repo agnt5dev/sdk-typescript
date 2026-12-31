@@ -651,16 +651,30 @@ function nativeLmError(error: unknown): unknown {
 }
 
 /**
+ * Tool calls as traces and records show them. A provider's own state, such as
+ * encrypted reasoning, says nothing to a reader and can push a record past its
+ * size limit.
+ */
+export function callsWithoutProviderData<T extends { providerData?: unknown }>(calls: T[]): T[] {
+  return calls.some(call => call.providerData !== undefined)
+    ? calls.map(({ providerData: _state, ...call }) => call as T)
+    : calls;
+}
+
+/** A message as traces and records show it: see `callsWithoutProviderData`. */
+export function messageWithoutProviderData(message: Message): Message {
+  if (!message.toolCalls) return message;
+  const toolCalls = callsWithoutProviderData(message.toolCalls);
+  return toolCalls === message.toolCalls ? message : { ...message, toolCalls };
+}
+
+/**
  * A message as the journal's plaintext record shows it. A file part keeps
  * its media type, filename and size but not its bytes, which would render
  * as one JSON key per byte and crowd out the rest of the record.
  */
 function messageForRecord(original: Message): unknown {
-  // A provider's own state, such as encrypted reasoning, says nothing to a
-  // reader and can push the record past its size limit.
-  const message = original.toolCalls?.some(call => call.providerData !== undefined)
-    ? { ...original, toolCalls: original.toolCalls.map(({ providerData: _state, ...call }) => call) }
-    : original;
+  const message = messageWithoutProviderData(original);
   if (!Array.isArray(message.content)) return message;
   return {
     ...message,

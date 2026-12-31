@@ -26,8 +26,11 @@ function withLayout(
   layout: JsonObject[],
   text: string,
   toolCalls: ToolCall[],
+  raw: string | undefined,
 ): ToolCall[] {
-  const reply = JSON.stringify([layout, text, toolCalls.map(call => call.arguments)]);
+  // `raw` is the provider's whole response, recorded beside the calls when the
+  // reply has one, so the reasoning is in the record twice.
+  const reply = JSON.stringify([layout, text, toolCalls.map(call => call.arguments), raw ?? '']);
   const bytes = new TextEncoder().encode(reply).byteLength;
   if (bytes > MAX_REPLY_BYTES) {
     console.warn(
@@ -98,7 +101,12 @@ const isThinking = (block: JsonObject) => block.type === 'thinking' || block.typ
  * tool Claude hosts keeps none: the loop doesn't send that tool's blocks
  * back, and Claude refuses thinking that is missing them.
  */
-export function keepClaudeThinking(content: JsonObject[], text: string, toolCalls: ToolCall[]): ToolCall[] {
+export function keepClaudeThinking(
+  content: JsonObject[],
+  text: string,
+  toolCalls: ToolCall[],
+  raw?: string,
+): ToolCall[] {
   if (!toolCalls.length || !content.some(isThinking)) return toolCalls;
   const layout: JsonObject[] = [];
   for (const block of content) {
@@ -107,7 +115,7 @@ export function keepClaudeThinking(content: JsonObject[], text: string, toolCall
     else if (block.type === 'tool_use') layout.push({ type: 'tool_use', id: block.id });
     else return toolCalls;
   }
-  return withLayout('anthropic', layout, text, toolCalls);
+  return withLayout('anthropic', layout, text, toolCalls, raw);
 }
 
 /**
@@ -145,7 +153,12 @@ export function claudeContentWithThinking(
  * tool OpenAI hosts keeps none, because the loop doesn't send that tool's
  * items back.
  */
-export function keepOpenAIReasoning(output: JsonObject[], text: string, toolCalls: ToolCall[]): ToolCall[] {
+export function keepOpenAIReasoning(
+  output: JsonObject[],
+  text: string,
+  toolCalls: ToolCall[],
+  raw?: string,
+): ToolCall[] {
   if (!toolCalls.length || !output.some(item => item.type === 'reasoning')) return toolCalls;
   const layout: JsonObject[] = [];
   for (const item of output) {
@@ -154,7 +167,7 @@ export function keepOpenAIReasoning(output: JsonObject[], text: string, toolCall
       layout.push({ type: 'function_call', id: item.id, call_id: item.call_id });
     } else return toolCalls;
   }
-  return withLayout('openai', layout, text, toolCalls);
+  return withLayout('openai', layout, text, toolCalls, raw);
 }
 
 /** An OpenAI reply's items with its reasoning back in place; undefined as above. */

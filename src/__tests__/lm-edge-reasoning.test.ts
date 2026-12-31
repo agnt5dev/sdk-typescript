@@ -166,6 +166,32 @@ describe('reasoning between tool steps on edge runtimes', () => {
     expect(reply.toolCalls?.[0].providerData).toBeUndefined();
   });
 
+  it('counts both copies of the reasoning that a recorded reply holds', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const limit = 256 * 1024;
+    for (const [kib, kept] of [[60, true], [130, false]] as const) {
+      const secret = 's'.repeat(kib * 1024);
+      const thinking = { type: 'thinking', thinking: '', signature: secret };
+      const response = openaiResponse([{ type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: secret },
+        { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'weather', arguments: '{}' }]);
+      stub([
+        claude([thinking, claudeTurn[4]]),
+        { body: JSON.stringify(response) },
+        { body: sse([{ type: 'response.completed', response }]) },
+      ]);
+      const openai = LM.openai({ apiKey: 'test' });
+      const replies = [
+        await LM.anthropic({ apiKey: 'test' }).generate(weather('anthropic/claude-opus-5-6')),
+        await openai.generate(weather('openai/gpt-5')),
+        await streamed(openai, weather('openai/gpt-5')),
+      ];
+      for (const reply of replies) {
+        expect(reply.toolCalls?.[0].providerData !== undefined).toBe(kept);
+        expect(JSON.stringify(reply).length).toBeLessThan(limit);
+      }
+    }
+  });
+
   it.each([
     ['claude-opus-5-6', 'high', { effort: 'high' }],
     ['claude-haiku-5-5', 'minimal', { effort: 'low' }],
