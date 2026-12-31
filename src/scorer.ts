@@ -582,6 +582,19 @@ const AGENT_JUDGE_SYSTEM_PROMPT =
   'You are an AGNT5 agent-as-a-judge evaluator. Inspect the structured evidence, trace-eval context, tool-call trajectory, peer scores, and task input before returning a verdict. Do not assume facts that are not present in the provided evidence. If evidence is missing or inconclusive, lower the score and explain the gap. Return only the requested JSON verdict.';
 
 /**
+ * Added when the judge scores directly. A judge with `choice_scores` is asked
+ * for a label instead. Keep it identical in the Python, TypeScript and Go SDKs.
+ */
+const AGENT_JUDGE_SCORE_PROMPT = `
+
+Respond with a JSON object containing:
+- "score": a number between 0.0 and 1.0, where 1.0 is fully acceptable and 0.0 is a failure
+- "passed": boolean (true if score >= 0.7)
+- "explanation": brief explanation of your verdict, citing the evidence that decided it
+
+Respond ONLY with the JSON object, no other text.`;
+
+/**
  * LLM-as-judge scorer: ask an LM to score the output against criteria.
  *
  * Async. Reads `config`:
@@ -606,6 +619,14 @@ const AGENT_JUDGE_SYSTEM_PROMPT =
 export async function llmJudge(
   request: ScorerRequest,
   ctx?: ScorerContext,
+): Promise<ScorerResult> {
+  return runLlmJudge(request, ctx);
+}
+
+async function runLlmJudge(
+  request: ScorerRequest,
+  ctx?: ScorerContext,
+  rejectOutOfRangeScore = false,
 ): Promise<ScorerResult> {
   const cfg = request.config ?? {};
   const configFailure = (message: string): ScorerResult => {
@@ -712,7 +733,7 @@ export async function llmJudge(
       explanation: `LLM call failed: ${(e as Error).message}`,
     });
   }
-  return parseLlmJudgeResponse(response.text ?? '', choiceScores);
+  return parseLlmJudgeResponse(response.text ?? '', choiceScores, rejectOutOfRangeScore);
 }
 
 /**
@@ -854,7 +875,11 @@ async function makeLmForProvider(
   }
 }
 
-function parseLlmJudgeResponse(content: string, choiceScores?: Record<string, number>): ScorerResult {
+function parseLlmJudgeResponse(
+  content: string,
+  choiceScores?: Record<string, number>,
+  rejectOutOfRangeScore = false,
+): ScorerResult {
   const jsonStr = extractJudgeJson(content);
   let parsed: any;
   try {
@@ -879,6 +904,10 @@ function parseLlmJudgeResponse(content: string, choiceScores?: Record<string, nu
     });
   }
   const rawScore = typeof parsed.score === 'number' ? parsed.score : 0;
+  // With choice_scores the label decides, not this number.
+  if (rejectOutOfRangeScore && !choiceScores && (rawScore < 0 || rawScore > 1)) {
+    throw new Error(`Judge score must be between 0 and 1, got ${rawScore}`);
+  }
   const score = Math.max(0, Math.min(1, rawScore));
   const passed =
     typeof parsed.passed === 'boolean' ? parsed.passed : score >= 0.7;
@@ -1143,19 +1172,22 @@ export async function agentJudge(
   const criteria = typeof cfg.criteria === 'string' && cfg.criteria.trim()
     ? cfg.criteria
     : AGENT_JUDGE_DEFAULT_CRITERIA;
-  const result = await llmJudge({
+  const systemPrompt = cfg.choice_scores == null
+    ? AGENT_JUDGE_SYSTEM_PROMPT + AGENT_JUDGE_SCORE_PROMPT
+    : AGENT_JUDGE_SYSTEM_PROMPT;
+  const result = await runLlmJudge({
     ...request,
     config: {
       ...cfg,
       provider: cfg.provider ?? 'openai',
       model: cfg.model ?? 'gpt-4o-mini',
       criteria,
-      system_prompt: cfg.system_prompt ?? AGENT_JUDGE_SYSTEM_PROMPT,
+      system_prompt: cfg.system_prompt ?? systemPrompt,
       include_input: cfg.include_input ?? true,
       temperature: cfg.temperature ?? 0.0,
       context_data: { agent_judge_evidence: evidence },
     },
-  }, ctx);
+  }, ctx, true);
   return mergeJudgeMetadata(result, {
     judge_preset: 'agent_judge',
     judge_mode: 'evidence_inspection',
