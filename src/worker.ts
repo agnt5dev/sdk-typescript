@@ -1354,6 +1354,12 @@ export class Worker {
   /** In-flight invocations keyed by run_id, for cooperative cancellation. */
   private inflight: Map<string, AbortController> = new Map();
 
+  /** The lease each in-flight invocation was handed out under. */
+  private inflightLeases = new WeakMap<AbortController, string>();
+
+  /** Invocations whose run was handed out again under a new lease. */
+  private replaced = new WeakSet<AbortController>();
+
   /**
    * Register agents that can be dispatched by the worker.
    * Accepts both Agent and ChatBot instances. ChatBot instances
@@ -1381,18 +1387,23 @@ export class Worker {
    */
   private handleMessage(message: {
     invocationId: string;
+    dispatchId?: string;
     componentName: string;
     componentType: string;
     inputJson: string;
     metadata: Record<string, string>;
   }): void {
+    // Two attempts of a run have the same invocation ID and can be in flight
+    // together, so each answer names the dispatch it is for. A native module
+    // from an earlier version gives no dispatch ID.
+    const dispatchId = message.dispatchId ?? message.invocationId;
     this.processMessage(message).then(
       (responseJson) => {
-        this.nativeWorker.resolveResponse(message.invocationId, responseJson);
+        this.nativeWorker.resolveResponse(dispatchId, responseJson);
       },
       (error) => {
         this.nativeWorker.resolveResponse(
-          message.invocationId,
+          dispatchId,
           JSON.stringify({
             invocationId: message.invocationId,
             error: (error as Error).message || 'Unknown error',
@@ -1442,8 +1453,13 @@ export class Worker {
     let rejectDetached!: (error: unknown) => void;
     const detachedFailure = new Promise<never>((_resolve, reject) => { rejectDetached = reject; });
     detachedFailure.catch(() => {});
+    // Set once the run's emitter exists: stops this attempt's events.
+    let stopEvents = () => {};
     const executeUser = <T>(execute: () => T | Promise<T>): Promise<T> =>
-      Promise.race([Promise.resolve().then(execute), detachedFailure]);
+      Promise.race([Promise.resolve().then(execute), detachedFailure]).catch((error: unknown) => {
+        if (isPullDispatch && lostAuthority(error)) stopEvents();
+        throw error;
+      });
     // Node reports rejected promises after the current microtask queue and
     // detached timers on the next turn. Let those reports reach this run
     // before committing a successful or paused outcome.
@@ -1460,7 +1476,19 @@ export class Worker {
       abortController.abort(detachedError);
       return true;
     };
+    // The runtime hands a run out under a new lease only once the old one is
+    // lost, so an attempt still running here under another lease is over. Stop
+    // it, or it goes on working beside the one that replaces it. Dispatches
+    // under one lease are parts of the same attempt.
+    const leaseId = message.metadata?.lease_id;
+    const earlier = this.inflight.get(runId);
+    const earlierLeaseId = earlier && this.inflightLeases.get(earlier);
+    if (earlier && leaseId && earlierLeaseId && earlierLeaseId !== leaseId) {
+      this.replaced.add(earlier);
+      earlier.abort();
+    }
     this.inflight.set(runId, abortController);
+    if (leaseId) this.inflightLeases.set(abortController, leaseId);
 
     // The run's root span, parented to the dispatch traceparent so the run,
     // its steps, tools and LM calls form one trace (AGNT5-1320). Project,
@@ -1500,12 +1528,18 @@ export class Worker {
             isPullDispatch && message.metadata?.pull_completion_lifecycle_v1 === 'true',
         });
         emitter.setWorker(this.nativeWorker);
+        stopEvents = () => emitter.discard();
         // A cancelled run already has its terminal (the gateway wrote
         // run.cancelled): drop progress the moment the cancel arrives, before
         // any component failure the handler's unwinding emits could flush it.
-        const dropProgress = () => emitter.discardProgress();
-        if (abortController.signal.aborted) dropProgress();
-        else abortController.signal.addEventListener('abort', dropProgress, { once: true });
+        // An attempt that was replaced sends nothing at all: the run is the
+        // new attempt's to report on.
+        const onAbort = () => {
+          if (this.replaced.has(abortController)) emitter.discard();
+          else emitter.discardProgress();
+        };
+        if (abortController.signal.aborted) onAbort();
+        else abortController.signal.addEventListener('abort', onAbort, { once: true });
 
         // Correlation IDs: run CID from run_id[:8], component CID random
         const runCid = runId.slice(0, 8);
@@ -2130,7 +2164,8 @@ export class Worker {
     )).finally(() => {
       abortController.abort();
       active = false;
-      this.inflight.delete(runId);
+      // A later attempt may have taken this one's place.
+      if (this.inflight.get(runId) === abortController) this.inflight.delete(runId);
     });
   }
 
