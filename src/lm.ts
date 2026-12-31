@@ -50,6 +50,7 @@ import type {
   ActivationDecision,
   ActivationEvidence,
 } from './activation.js';
+import { failureRecord, recordedFailure } from './recorded-failure.js';
 import { tryLoadNativeBindings } from '#native-loader';
 import {
   createEdgeLanguageModel,
@@ -650,11 +651,30 @@ function nativeLmError(error: unknown): unknown {
 }
 
 /**
+ * Tool calls as traces and records show them. A provider's own state, such as
+ * encrypted reasoning, says nothing to a reader and can push a record past its
+ * size limit.
+ */
+export function callsWithoutProviderData<T extends { providerData?: unknown }>(calls: T[]): T[] {
+  return calls.some(call => call.providerData !== undefined)
+    ? calls.map(({ providerData: _state, ...call }) => call as T)
+    : calls;
+}
+
+/** A message as traces and records show it: see `callsWithoutProviderData`. */
+export function messageWithoutProviderData(message: Message): Message {
+  if (!message.toolCalls) return message;
+  const toolCalls = callsWithoutProviderData(message.toolCalls);
+  return toolCalls === message.toolCalls ? message : { ...message, toolCalls };
+}
+
+/**
  * A message as the journal's plaintext record shows it. A file part keeps
  * its media type, filename and size but not its bytes, which would render
  * as one JSON key per byte and crowd out the rest of the record.
  */
-function messageForRecord(message: Message): unknown {
+function messageForRecord(original: Message): unknown {
+  const message = messageWithoutProviderData(original);
   if (!Array.isArray(message.content)) return message;
   return {
     ...message,
@@ -1344,7 +1364,13 @@ export class LM {
       callback({ chunkType: 'completed', response: replayed });
       return;
     }
-    if (decision.kind !== 'EXECUTE') throw activationDecisionError(decision);
+    if (decision.kind !== 'EXECUTE') {
+      const failed = recordedFailure(decision, 'MODEL_STREAM_INTERRUPTED');
+      // A stream that ended without a response failed with an unknown outcome
+      // the first time too.
+      if (failed && !(failed.error instanceof ActivationError)) throw failed.error;
+      throw activationDecisionError(decision);
+    }
 
     const partialHash = createHash('sha256');
     let partialChunks = 0;
@@ -1379,10 +1405,7 @@ export class LM {
       });
       await client.fail(activationRequest, decision, {
         errorCode: 'MODEL_STREAM_INTERRUPTED',
-        errorData: new TextEncoder().encode(JSON.stringify({
-          message: error instanceof Error ? error.message : String(error),
-          type: error instanceof Error ? error.constructor.name : typeof error,
-        })),
+        errorData: failureRecord(error),
         retryable: modelFailureRetryable(policy, error),
         externalOutcomeCertainty: 'UNKNOWN',
         evidence,
@@ -1405,10 +1428,7 @@ export class LM {
       });
       await client.fail(activationRequest, decision, {
         errorCode: 'MODEL_STREAM_INTERRUPTED',
-        errorData: new TextEncoder().encode(JSON.stringify({
-          message: error.message,
-          type: error.constructor.name,
-        })),
+        errorData: failureRecord(error),
         retryable: policy === ActivationRecoveryPolicy.IdempotentRetry ||
           policy === ActivationRecoveryPolicy.DurableSteps,
         externalOutcomeCertainty: 'UNKNOWN',

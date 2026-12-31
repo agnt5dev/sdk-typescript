@@ -278,6 +278,7 @@ function textTable() {
     exec() {},
     prepare(sql: string) {
       return {
+        all: () => [...rows].map(([key, value]) => ({ key, value })),
         get: (key: string) => {
           if (!rows.has(key)) return undefined;
           return sql.startsWith('SELECT 1') ? { 1: 1 } : { value: rows.get(key) };

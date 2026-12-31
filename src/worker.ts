@@ -80,12 +80,14 @@ import {
   nextActivationOrdinal,
   NativeActivationTransport,
   OrderedActivationTransport,
+  refuseUnrecordedSteps,
   runWithActivation,
   stableStepKey,
   stepActivationRequest,
   timerActivationRequest,
 } from './activation.js';
 import { normalizeStepInput } from './step-input.js';
+import { SavedSteps } from './step-identity.js';
 import type { ActivationExecution } from './activation.js';
 import { installProcessErrorGuards } from './process-errors.js';
 import { decodeCheckpointOutput, decodeCheckpointRecord, encodeCheckpointOutput, encodeCheckpointRecord } from './activation-output.js';
@@ -328,6 +330,19 @@ function configurePullWorkerEnvironment(options: PlatformWorkerOptions): void {
   optionNumberToEnv('AGNT5_CLAIM_TIMEOUT_MS', options.claimTimeoutMs);
 }
 
+// What a named pause finished by its worker records, where the versions before
+// recorded null. They ignore it.
+const NAMED_PAUSE_OUTPUT = { call: 0 };
+
+/** Decoded, because the runtime may write the same JSON another way. */
+function isNamedPauseOutput(output: Uint8Array | undefined): boolean {
+  try {
+    return JSON.parse(new TextDecoder().decode(output))?.call === NAMED_PAUSE_OUTPUT.call;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Simple context implementation
  */
@@ -343,6 +358,10 @@ class SimpleContext implements Context {
   // replays them through BeginActivation instead of reading the pause.
   private _runtimeRecorded = new Set<string>();
   private _activationSequences = new Map<string, number>();
+  private _namedPauses?: SavedSteps;
+  // For each named pause, whether a version before saved it. Later calls wait
+  // for the first one to find out.
+  private _oldPauses = new Map<string, Promise<boolean>>();
   private _persistWorkflowState = false;
   private _stateDirty = false;
   private _stateWrites: Promise<void> = Promise.resolve();
@@ -431,6 +450,7 @@ class SimpleContext implements Context {
   }
 
   async now(): Promise<Date> {
+    refuseUnrecordedSteps(this.metadata);
     if (this._activationClient || !this._nativeWorker || this.metadata.durable_activation_v1 === 'true') {
       return readRunTime(this, this.runClock, this._activationClient);
     }
@@ -446,96 +466,147 @@ class SimpleContext implements Context {
     if (durationMs === 0) {
       return;
     }
+    refuseUnrecordedSteps(this.metadata);
 
-    const sleepName = name || `sleep_${this._stepCounter}`;
+    const unnamed = `sleep:sleep_${this._stepCounter}`;
     this._stepCounter += 1;
-    const timerKey = `sleep:${sleepName}`;
+    if (this.metadata.durable_suspension_v1 !== 'true') {
+      await new Promise<void>(resolve => setTimeout(resolve, durationMs));
+    } else if (name) {
+      await this.namedSleep(`sleep:${name}`, name, durationMs);
+    } else {
+      await this.durableSleep(unnamed, durationMs);
+    }
+  }
 
-    if (this.metadata.durable_suspension_v1 === 'true') {
-      if (!this._activationClient) {
+  /**
+   * Run one call of a named pause: the first one, the second, and so on.
+   *
+   * The versions before knew a pause by its name alone and skipped the later
+   * ones. The first call keeps their key, so a run that moves between versions
+   * doesn't start its pause again. When a version before saved it, the run may
+   * have skipped the second one already, so the name keeps the old rule.
+   */
+  private async namedSleep(timerKey: string, name: string, durationMs: number): Promise<void> {
+    const pauses = this._namedPauses ??= new SavedSteps(this._stepCache, '', message => this.logger.warn(message));
+    const call = pauses.next(timerKey);
+    if (call.number === 0) {
+      let decide!: (old: boolean) => void;
+      this._oldPauses.set(timerKey, new Promise<boolean>(resolve => { decide = resolve; }));
+      try {
+        await this.durableSleep(timerKey, durationMs, old => {
+          if (!old && !pauses.hasNote(timerKey)) void pauses.noteFirst(call);
+          decide(old);
+        });
+      } finally {
+        // Too late to change an answer already given.
+        decide(false);
+      }
+      return;
+    }
+    if (await this._oldPauses.get(timerKey)) {
+      await pauses.noteOldAnswer(timerKey);
+      return this.durableSleep(timerKey, durationMs);
+    }
+    return this.durableSleep(`sleep#${call.number}:${name}`, durationMs);
+  }
+
+  /**
+   * Begin a timer in the runtime, then suspend, or wait here while steps run.
+   * `decideOld` is told whether a version before saved this pause, as soon as
+   * that is known.
+   */
+  private async durableSleep(timerKey: string, durationMs: number, decideOld?: (old: boolean) => void): Promise<void> {
+    const noted = decideOld !== undefined && this._namedPauses!.hasNote(timerKey);
+    if (!this._activationClient) {
+      throw new ActivationError(
+        ActivationErrorCode.DurabilityUnavailable,
+        'runtime negotiated durable_suspension_v1 but no activation client is available',
+      );
+    }
+    if (this._stepCache.has(timerKey)) {
+      decideOld?.(!noted);
+      return;
+    }
+
+    const request = await timerActivationRequest({
+      metadata: this.metadata,
+      invocationId: this.invocationId,
+      runId: this.runId,
+      componentName: this.metadata.component_name || this.serviceName,
+      timerKey,
+      delayMs: durationMs,
+    });
+    const expectedActivationId = await activationId(
+      request.projectId,
+      request.runId,
+      request.parentActivationId,
+      request.kind,
+      request.stableKey,
+    );
+    if (this.metadata.timer_key === timerKey) {
+      if (this.metadata.activation_id !== expectedActivationId) {
         throw new ActivationError(
-          ActivationErrorCode.DurabilityUnavailable,
-          'runtime negotiated durable_suspension_v1 but no activation client is available',
+          ActivationErrorCode.NonDeterministicReplay,
+          'timer resume authority does not match the deterministic sleep activation',
+          this.metadata.activation_id || '',
         );
       }
-      if (this._stepCache.has(timerKey)) return;
+      decideOld?.(!noted);
+      // A timer resumed by its own fire is never completed in the runtime:
+      // its activation stays suspended, and a later begin answers WAIT, not
+      // REPLAY. So its entry keeps riding later pauses.
+      this._stepCache.set(timerKey, null);
+      return;
+    }
 
-      const request = await timerActivationRequest({
-        metadata: this.metadata,
-        invocationId: this.invocationId,
-        runId: this.runId,
-        componentName: this.metadata.component_name || this.serviceName,
-        timerKey,
-        delayMs: durationMs,
-      });
-      const expectedActivationId = await activationId(
-        request.projectId,
-        request.runId,
-        request.parentActivationId,
-        request.kind,
-        request.stableKey,
-      );
-      if (this.metadata.timer_key === timerKey) {
-        if (this.metadata.activation_id !== expectedActivationId) {
-          throw new ActivationError(
-            ActivationErrorCode.NonDeterministicReplay,
-            'timer resume authority does not match the deterministic sleep activation',
-            this.metadata.activation_id || '',
-          );
-        }
-        // A timer resumed by its own fire is never completed in the runtime:
-        // its activation stays suspended, and a later begin answers WAIT, not
-        // REPLAY. So its entry keeps riding later pauses.
-        this._stepCache.set(timerKey, null);
+    const client = this._activationClient;
+    const release = client.track(this.runId);
+    try {
+      const decision = await client.begin(request);
+      // A timer that completed in process before a restart replays as finished.
+      if (decision.kind === 'REPLAY') {
+        decideOld?.(!noted && !isNamedPauseOutput(decision.replayOutput));
+        this.recordRuntimeResult(timerKey, null);
+        return;
+      }
+      if (decision.kind !== 'EXECUTE') throw activationDecisionError(decision);
+      decideOld?.(false);
+
+      // Suspending releases the lease other steps run under: they could never
+      // finish, and the resumed run would wait on them forever. So the timer
+      // runs here while they do, and only what is left then goes to the runtime.
+      const remainingMs = await client.holdWhileInFlight(this.runId, 1, durationMs, this._signal);
+      if (remainingMs === 0) {
+        const output = JSON.stringify(decideOld ? NAMED_PAUSE_OUTPUT : null);
+        await client.complete(request, decision, new TextEncoder().encode(output), { latencyMs: durationMs });
+        this.recordRuntimeResult(timerKey, null);
         return;
       }
 
-      const client = this._activationClient;
-      const release = client.track(this.runId);
-      try {
-        const decision = await client.begin(request);
-        // A timer that completed in process before a restart replays as finished.
-        if (decision.kind === 'REPLAY') {
-          this.recordRuntimeResult(timerKey, null);
-          return;
-        }
-        if (decision.kind !== 'EXECUTE') throw activationDecisionError(decision);
-
-        // Suspending releases the lease other steps run under: they could never
-        // finish, and the resumed run would wait on them forever. So the timer
-        // runs here while they do, and only what is left then goes to the runtime.
-        const remainingMs = await client.holdWhileInFlight(this.runId, 1, durationMs, this._signal);
-        if (remainingMs === 0) {
-          await client.complete(request, decision, new TextEncoder().encode('null'), { latencyMs: durationMs });
-          this.recordRuntimeResult(timerKey, null);
-          return;
-        }
-
-        const completedSteps = this.resumeCheckpointState();
-        const workflowState = Object.fromEntries(this.state);
-        // The timer resume carries only this continuation, so it must hold the
-        // answers to earlier pauses too, or the run asks them again after the sleep.
-        const continuation = new TextEncoder().encode(JSON.stringify({
-          completed_steps: completedSteps,
-          workflow_state: workflowState,
-          workflow_correlation_id: this._workflowCid,
-          ...(this._userResponses.size > 0 ? { step_events: this.answeredStepEvents() } : {}),
-        }));
-        throw new DurableSleepSuspensionError(
-          decision.activationId,
-          decision.attempt,
-          decision.fenceToken!,
-          timerKey,
-          request.inputDigest,
-          request.definitionDigest,
-          continuation,
-          remainingMs,
-        );
-      } finally {
-        release();
-      }
+      const completedSteps = this.resumeCheckpointState();
+      const workflowState = Object.fromEntries(this.state);
+      // The timer resume carries only this continuation, so it must hold the
+      // answers to earlier pauses too, or the run asks them again after the sleep.
+      const continuation = new TextEncoder().encode(JSON.stringify({
+        completed_steps: completedSteps,
+        workflow_state: workflowState,
+        workflow_correlation_id: this._workflowCid,
+        ...(this._userResponses.size > 0 ? { step_events: this.answeredStepEvents() } : {}),
+      }));
+      throw new DurableSleepSuspensionError(
+        decision.activationId,
+        decision.attempt,
+        decision.fenceToken!,
+        timerKey,
+        request.inputDigest,
+        request.definitionDigest,
+        continuation,
+        remainingMs,
+      );
+    } finally {
+      release();
     }
-    await new Promise<void>(resolve => setTimeout(resolve, durationMs));
   }
 
   /** Answers given to earlier pauses, keyed by pause index, or undefined if none. */
@@ -1047,6 +1118,7 @@ class SimpleContext implements Context {
     fn?: ((input: I) => T | Promise<T>) | StepOptions<I>,
     options?: StepOptions<I>,
   ): Promise<T> {
+    refuseUnrecordedSteps(this.metadata);
     if (typeof stepName !== 'string') {
       const ordinal = nextActivationOrdinal('step') ?? this._stepCounter++;
       const { result, stableKey } = await runDeclaredStep(this, stepName, fn as StepOptions<I> | undefined, ordinal);
@@ -1282,6 +1354,12 @@ export class Worker {
   /** In-flight invocations keyed by run_id, for cooperative cancellation. */
   private inflight: Map<string, AbortController> = new Map();
 
+  /** The lease each in-flight invocation was handed out under. */
+  private inflightLeases = new WeakMap<AbortController, string>();
+
+  /** Invocations whose run was handed out again under a new lease. */
+  private replaced = new WeakSet<AbortController>();
+
   /**
    * Register agents that can be dispatched by the worker.
    * Accepts both Agent and ChatBot instances. ChatBot instances
@@ -1309,18 +1387,23 @@ export class Worker {
    */
   private handleMessage(message: {
     invocationId: string;
+    dispatchId?: string;
     componentName: string;
     componentType: string;
     inputJson: string;
     metadata: Record<string, string>;
   }): void {
+    // Two attempts of a run have the same invocation ID and can be in flight
+    // together, so each answer names the dispatch it is for. A native module
+    // from an earlier version gives no dispatch ID.
+    const dispatchId = message.dispatchId ?? message.invocationId;
     this.processMessage(message).then(
       (responseJson) => {
-        this.nativeWorker.resolveResponse(message.invocationId, responseJson);
+        this.nativeWorker.resolveResponse(dispatchId, responseJson);
       },
       (error) => {
         this.nativeWorker.resolveResponse(
-          message.invocationId,
+          dispatchId,
           JSON.stringify({
             invocationId: message.invocationId,
             error: (error as Error).message || 'Unknown error',
@@ -1370,8 +1453,13 @@ export class Worker {
     let rejectDetached!: (error: unknown) => void;
     const detachedFailure = new Promise<never>((_resolve, reject) => { rejectDetached = reject; });
     detachedFailure.catch(() => {});
+    // Set once the run's emitter exists: stops this attempt's events.
+    let stopEvents = () => {};
     const executeUser = <T>(execute: () => T | Promise<T>): Promise<T> =>
-      Promise.race([Promise.resolve().then(execute), detachedFailure]);
+      Promise.race([Promise.resolve().then(execute), detachedFailure]).catch((error: unknown) => {
+        if (isPullDispatch && lostAuthority(error)) stopEvents();
+        throw error;
+      });
     // Node reports rejected promises after the current microtask queue and
     // detached timers on the next turn. Let those reports reach this run
     // before committing a successful or paused outcome.
@@ -1388,7 +1476,19 @@ export class Worker {
       abortController.abort(detachedError);
       return true;
     };
+    // The runtime hands a run out under a new lease only once the old one is
+    // lost, so an attempt still running here under another lease is over. Stop
+    // it, or it goes on working beside the one that replaces it. Dispatches
+    // under one lease are parts of the same attempt.
+    const leaseId = message.metadata?.lease_id;
+    const earlier = this.inflight.get(runId);
+    const earlierLeaseId = earlier && this.inflightLeases.get(earlier);
+    if (earlier && leaseId && earlierLeaseId && earlierLeaseId !== leaseId) {
+      this.replaced.add(earlier);
+      earlier.abort();
+    }
     this.inflight.set(runId, abortController);
+    if (leaseId) this.inflightLeases.set(abortController, leaseId);
 
     // The run's root span, parented to the dispatch traceparent so the run,
     // its steps, tools and LM calls form one trace (AGNT5-1320). Project,
@@ -1428,12 +1528,18 @@ export class Worker {
             isPullDispatch && message.metadata?.pull_completion_lifecycle_v1 === 'true',
         });
         emitter.setWorker(this.nativeWorker);
+        stopEvents = () => emitter.discard();
         // A cancelled run already has its terminal (the gateway wrote
         // run.cancelled): drop progress the moment the cancel arrives, before
         // any component failure the handler's unwinding emits could flush it.
-        const dropProgress = () => emitter.discardProgress();
-        if (abortController.signal.aborted) dropProgress();
-        else abortController.signal.addEventListener('abort', dropProgress, { once: true });
+        // An attempt that was replaced sends nothing at all: the run is the
+        // new attempt's to report on.
+        const onAbort = () => {
+          if (this.replaced.has(abortController)) emitter.discard();
+          else emitter.discardProgress();
+        };
+        if (abortController.signal.aborted) onAbort();
+        else abortController.signal.addEventListener('abort', onAbort, { once: true });
 
         // Correlation IDs: run CID from run_id[:8], component CID random
         const runCid = runId.slice(0, 8);
@@ -2058,7 +2164,8 @@ export class Worker {
     )).finally(() => {
       abortController.abort();
       active = false;
-      this.inflight.delete(runId);
+      // A later attempt may have taken this one's place.
+      if (this.inflight.get(runId) === abortController) this.inflight.delete(runId);
     });
   }
 

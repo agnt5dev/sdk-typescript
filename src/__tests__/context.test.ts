@@ -107,10 +107,14 @@ describe('Context', () => {
     expect(result1).toBe('result');
     expect(executionCount).toBe(1);
 
-    // Second execution (should use checkpoint)
-    const result2 = await ctx.step('step1', expensiveOp);
-    expect(result2).toBe('result');
-    expect(executionCount).toBe(1); // Should not execute again
+    // Another call is a step of its own, also with the same name.
+    await ctx.step('step1', expensiveOp);
+    expect(executionCount).toBe(2);
+
+    // A key says that two calls are the same step.
+    await ctx.step('step1', expensiveOp, { key: 'one' });
+    await ctx.step('step1', expensiveOp, { key: 'one' });
+    expect(executionCount).toBe(3);
   });
 
   it('should provide logger', () => {

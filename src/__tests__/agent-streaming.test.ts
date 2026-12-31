@@ -449,6 +449,37 @@ describe('Agent Handoffs', () => {
     expect(emitted.filter(e => String(e.eventType).startsWith('lm.'))).toHaveLength(0);
   });
 
+  it.each([
+    ['without callbacks', undefined],
+    ['with a model callback', { afterModel: () => undefined }],
+  ])('leaves kept reasoning out of lm events (%s)', async (_name, callbacks) => {
+    const emitted: any[] = [];
+    const context = new ContextImpl('run-reasoning', 0, 'test-service', new Map());
+    context.emit = async (event: any) => { emitted.push(event); };
+    const providerData = { anthropic: { layout: [{ type: 'thinking', thinking: 'secret-thought', signature: 'sig-1' }] } };
+    const model = new MockLanguageModel([
+      { text: '', toolCalls: [{ id: 'call_1', name: 'look', arguments: '{}', providerData }] },
+      { text: 'done', finishReason: 'stop' },
+    ] as GenerateResponse[]);
+    const agent = new Agent({
+      name: 'thinker',
+      model,
+      instructions: 'x',
+      tools: [tool('look', { description: 'Look', parameters: { type: 'object', properties: {} } }, async () => 'ok')],
+      ...(callbacks ? { callbacks } : {}),
+    } as any);
+
+    await agent.run('go', context);
+
+    const lm = emitted.filter(event => /^lm\.(started|completed)$/.test(String(event.eventType)));
+    expect(lm).toHaveLength(4);
+    const shown = JSON.stringify(lm, (_key, value) => (typeof value === 'bigint' ? String(value) : value));
+    expect(shown).toContain('call_1');
+    expect(shown).not.toMatch(/secret-thought|providerData/);
+    // The model still gets it back.
+    expect(JSON.stringify(model.requests[1].messages)).toContain('secret-thought');
+  });
+
   it('does not yield tool_call lifecycle for durable tool activations', async () => {
     const requests: BeginActivationRequest[] = [];
     const client = {

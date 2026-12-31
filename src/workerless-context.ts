@@ -14,7 +14,10 @@ import type { Caller } from './caller.js';
 import { progressReport } from './progress.js';
 import type { ProgressOptions } from './progress.js';
 import { throwIfAborted } from './cancellation.js';
-import { readRunTimeByName, runCountingReads, RunClock } from './run-clock.js';
+import { isControlFlow } from './control-flow.js';
+import { isReadInStep, readRunTimeByName, runCountingReads, RunClock } from './run-clock.js';
+import { callLabel, runInsideStep, READ_IN_STEP, SavedSteps } from './step-identity.js';
+import type { StepCall } from './step-identity.js';
 
 export interface WorkerlessContextOptions {
   checkpoints?: Record<string, unknown>;
@@ -40,8 +43,11 @@ export interface WorkerlessEmittedEvent {
 export class WorkerlessContext implements Context {
   private readonly state = new Map<string, unknown>();
   private readonly checkpoints = new Map<string, unknown>();
+  private readonly steps: SavedSteps;
   private readonly initialStepCheckpointKeys = new Set<string>();
   private readonly visitedStepCheckpointKeys = new Set<string>();
+  // Times that a version before read inside a step and saved under the step's bare name.
+  private readonly oldReads = new Set<string>();
   private readonly warnedStepCheckpointKeys = new Set<string>();
   private readonly emittedEvents: WorkerlessEmittedEvent[] = [];
   private readonly workerlessDeadlineMs?: number;
@@ -73,10 +79,15 @@ export class WorkerlessContext implements Context {
     this.workerlessYieldBeforeMs = options.workerlessYieldBeforeMs ?? 1000;
     for (const [key, value] of Object.entries(options.checkpoints || {})) {
       this.checkpoints.set(key, value);
-      if (key.startsWith('step:')) {
-        this.initialStepCheckpointKeys.add(key);
-      }
     }
+    for (const key of this.checkpoints.keys()) {
+      const name = key.slice('step:'.length);
+      if (key.startsWith('step:') && !name.startsWith(READ_IN_STEP) && isReadInStep(name)
+        && !this.checkpoints.has(`step:${READ_IN_STEP}${name}`)) this.oldReads.add(name);
+    }
+    // Only keys that start with "step:" are part of the returned checkpoint.
+    this.steps = new SavedSteps(this.checkpoints, 'step:', message => this.logger.warn(message));
+    for (const key of this.steps.resultKeys()) this.initialStepCheckpointKeys.add(key);
     this.loadReplayState(options.metadata);
   }
 
@@ -127,18 +138,30 @@ export class WorkerlessContext implements Context {
     }
     // The value the step hashes and its body receives, taken once, now.
     const input = normalizeStepInput(options?.input) as I;
-    const checkpointKey = options?.key ? `step:${stepName}:${options.key}` : `step:${stepName}`;
-    this.visitedStepCheckpointKeys.add(checkpointKey);
-    // A step that returned undefined has a checkpoint too.
-    if (this.checkpoints.has(checkpointKey)) {
-      return this.checkpoints.get(checkpointKey) as T;
-    }
-    this.warnIfPotentialUnsafeStepChange(stepName, checkpointKey);
+    return this.runStep(stepName, this.steps.next(stepName, options?.key), () => (fn as (input: I) => T | Promise<T>)(input));
+  }
 
-    const path = checkpointKey.slice('step:'.length);
-    const result = await runInWorkflowStep(() =>
-      runCountingReads(path, () => (fn as (input: I) => T | Promise<T>)(input)));
-    this.checkpoints.set(checkpointKey, result);
+  private async runStep<T>(stepName: string, call: StepCall, body: () => T | Promise<T>): Promise<T> {
+    const saved = await this.steps.result(call);
+    if ('runAs' in saved) call = saved.runAs;
+    const keys = this.steps.keys(call);
+    for (const key of keys) this.visitedStepCheckpointKeys.add(key);
+    // A step that returned undefined has a checkpoint too.
+    if ('key' in saved) {
+      this.visitedStepCheckpointKeys.add(saved.key);
+      return saved.value as T;
+    }
+    this.warnIfPotentialUnsafeStepChange(stepName, keys[0]);
+
+    let result: T;
+    try {
+      result = await runInWorkflowStep(() =>
+        runInsideStep(this.steps.calls, call, () => runCountingReads(callLabel(call), body, call.name)));
+    } catch (error) {
+      if (!isControlFlow(error)) await this.steps.fail(call, error);
+      throw error;
+    }
+    await this.steps.record(call, result);
     return result;
   }
 
@@ -161,7 +184,27 @@ export class WorkerlessContext implements Context {
 
   async now(): Promise<Date> {
     throwIfAborted(this.signal);
-    return readRunTimeByName(this.runClock, (name, read) => this.step(name, read));
+    return readRunTimeByName(this.runClock, async (name, read, oldName) => {
+      // The name says which read this is, so it isn't counted as a step.
+      const checkpointKey = `step:${oldName === undefined ? name : this.readInStep(name, oldName)}`;
+      this.visitedStepCheckpointKeys.add(checkpointKey);
+      if (!this.checkpoints.has(checkpointKey)) {
+        this.warnIfPotentialUnsafeStepChange(name, checkpointKey);
+        this.checkpoints.set(checkpointKey, read());
+      }
+      return this.checkpoints.get(checkpointKey) as string;
+    });
+  }
+
+  /** The name a read inside a step is saved under. */
+  private readInStep(name: string, oldName: string): string {
+    if (this.oldReads.has(oldName)) return oldName;
+    this.steps.reached(name.slice(0, name.lastIndexOf('/')));
+    const ours = `${READ_IN_STEP}${name}`;
+    if (name !== oldName) return ours;
+    // The versions before find it here too. The note says it isn't theirs.
+    this.checkpoints.set(`step:${ours}`, true);
+    return name;
   }
 
   async sleep(durationMs: number, name?: string): Promise<void> {
@@ -171,8 +214,9 @@ export class WorkerlessContext implements Context {
       return;
     }
 
-    const timerKey = name || `sleep_${durationMs}ms`;
-    const startedAtMs = await this.step(timerKey, () => Date.now());
+    const call = this.steps.next(name || `sleep_${durationMs}ms`);
+    const timerKey = this.steps.isOld(call.name) ? call.name : callLabel(call);
+    const startedAtMs = await this.runStep(call.name, call, () => Date.now());
     if (!Number.isSafeInteger(startedAtMs)) {
       throw new Error(`sleep checkpoint '${timerKey}' must be a safe integer timestamp`);
     }

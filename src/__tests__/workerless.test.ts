@@ -370,8 +370,10 @@ describe('workerless serve()', () => {
       status: 'completed',
       output: { page: { title: 'AGNT5' } },
       checkpoint: {
+        // The note says which call of "fetch" the result is of.
         steps: {
           fetch: { title: 'AGNT5' },
+          '__agnt5__/step@fetch': 0,
         },
       },
     });

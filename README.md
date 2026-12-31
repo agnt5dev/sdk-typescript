@@ -280,6 +280,14 @@ parity, but it does not establish AsyncLocalStorage execution context today.
 Third-party capture therefore remains a no-op on that path until workerless
 context propagation is implemented.
 
+## Telemetry export
+
+A worker sends traces, logs and metrics only when `OTEL_EXPORTER_OTLP_ENDPOINT`
+names a collector. Workers that AGNT5 runs and `agnt5 dev` set it for you. Set
+`OTEL_SDK_DISABLED=true` to turn all of it off, even when an endpoint is set. Any
+other value leaves it on. Run events, which Studio shows, are not telemetry and
+are still sent.
+
 ## Examples and documentation
 
 - [`examples/`](examples/) includes functions, workflows, agents, streaming,
@@ -292,6 +300,28 @@ The shared Rust foundation lives in
 [`agnt5dev/sdk-core`](https://github.com/agnt5dev/sdk-core). Vendor sandbox
 adapters live in
 [`agnt5dev/sdk-integrations`](https://github.com/agnt5dev/sdk-integrations).
+
+## Connect a user's accounts (preview)
+
+Your backend can ask for a link where one of your users connects their own
+account at a provider, and list what they connected. Both calls need an API key
+with the `accounts` scope.
+
+```typescript
+import { Client } from '@agnt5/sdk';
+
+const sam = new Client().principal('u_sam');
+
+const link = await sam.connectLink('github', { returnTo: 'https://app.example.com/settings' });
+// Send Sam to link.url. It is a secret for Sam alone, so don't log it.
+
+for (const account of await sam.accounts.list()) {
+  console.log(account.provider, account.state, account.scopes);
+}
+```
+
+`ConnectLinkError.reason` says why a link can't be made. Any other refusal is a
+`CredentialBrokerError` with a `code`.
 
 ## Managed evaluation
 

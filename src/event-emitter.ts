@@ -132,6 +132,8 @@ export class EventEmitter {
   private progressEnded = false;
   /** The run was cancelled elsewhere: no progress record goes out, not even one in flight. */
   private progressDiscarded = false;
+  /** This attempt no longer owns the run: none of its events go out. */
+  private discarded = false;
 
   constructor(
     runId: string,
@@ -209,6 +211,18 @@ export class EventEmitter {
   }
 
   /**
+   * Send nothing more for this run: the attempt no longer owns it. sdk-core
+   * keeps one event queue per run, so an event queued under a lost lease goes
+   * out together with the next attempt's events, and the runtime refuses them
+   * all.
+   */
+  discard(): void {
+    this.discarded = true;
+    this.pendingCheckpoints = [];
+    this.discardProgress();
+  }
+
+  /**
    * Stop progress for good, sending what is waiting first or not. Recorded
    * on the emitter, so a report made after the end can't start a reporter.
    */
@@ -258,7 +272,7 @@ export class EventEmitter {
   }
 
   private async appendNowOrdered(event: BaseEvent): Promise<void> {
-    if (!this.nativeWorker) return;
+    if (!this.nativeWorker || this.discarded) return;
     this.sequence++;
     const { eventData, metadata, timestampNs } = this.prepare(event);
     metadata['cid'] = event.correlationId;
@@ -328,6 +342,7 @@ export class EventEmitter {
     if (!this.nativeWorker) {
       return; // No worker — running locally or in tests
     }
+    if (this.discarded) return;
 
     // Signal language-runtime admission before any checkpoint I/O or batching.
     // SDK-core gates pull-slot ramp-up on this edge, so a blocked Node event
@@ -375,6 +390,8 @@ export class EventEmitter {
       ) {
         await this.flushPendingCheckpoints();
         if (TERMINAL_EVENT_TYPES.has(event.eventType)) await this.beforeTerminal?.(event);
+        // The attempt may have been replaced while those were in flight.
+        if (this.discarded) return;
         await this.nativeWorker.emitCheckpoint(
           this.runId,
           event.eventType,
@@ -397,6 +414,7 @@ export class EventEmitter {
       }
     } else {
       await this.flushPendingCheckpoints();
+      if (this.discarded) return;
       this.nativeWorker.queueEvent(
         this.runId,
         event.eventType,
@@ -416,6 +434,8 @@ export class EventEmitter {
     if (this.pendingCheckpoints.length === 0) return;
     const pending = this.pendingCheckpoints;
     this.pendingCheckpoints = [];
+    // A batch put back after a failed write can outlive the discard.
+    if (this.discarded) return;
 
     if (typeof this.nativeWorker.emitCheckpointBatch === 'function') {
       await this.nativeWorker.emitCheckpointBatch(pending);
@@ -425,6 +445,7 @@ export class EventEmitter {
     // Older native addons do not expose the batch method. Preserve correctness
     // and compatibility by acknowledging each buffered checkpoint in order.
     for (const event of pending) {
+      if (this.discarded) return;
       await this.nativeWorker.emitCheckpoint(
         event.runId,
         event.eventType,

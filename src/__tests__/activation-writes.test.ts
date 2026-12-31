@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ActivationClient,
@@ -129,12 +130,18 @@ function writing(transport: ActivationTransport, options: { lateBeginAfterMs?: n
   });
 }
 
-/** Yield to the event loop until `condition` holds; digests finish off the microtask queue. */
+/**
+ * Wait until `condition` holds. Digests finish on other threads, so on a busy
+ * machine no fixed number of event-loop turns is enough. This `sleep` runs on
+ * real time under fake timers too, and the limit is below the test's own, so a
+ * condition that never holds is what the failure names.
+ */
 async function until(condition: () => boolean): Promise<void> {
-  for (let turn = 0; turn < 1000 && !condition(); turn += 1) {
-    await new Promise(resolve => setImmediate(resolve));
+  const deadline = performance.now() + 4_500;
+  while (!condition()) {
+    if (performance.now() > deadline) throw new Error(`still waiting for: ${condition}`);
+    await sleep(1);
   }
-  expect(condition()).toBe(true);
 }
 
 /** A step body that runs until the test lets it finish. */
