@@ -1852,9 +1852,10 @@ export class Agent {
                   { toolCallId: toolCtx.toolCallId, iteration: toolCtx.iteration },
                 );
               } catch (error) {
+                // None of the group has started, and none may: a pause that
+                // was sent has given up the lease their records need.
+                if (stopsTheRun(error, signal)) throw error;
                 run.outcome = { error };
-                // The calls after this one wait for the run's next attempt.
-                if (stopsTheRun(error, signal)) break;
               }
             }
             if (runs.length > 1) this.reserveChildren(ctx, runs);
@@ -1897,6 +1898,10 @@ export class Agent {
                   let result = run.outcome?.result;
                   const toolCtx = callbackContexts.get(run);
                   if (toolCtx && this.callbacks.afterTool) {
+                    // The run's next attempt goes on in the callback that
+                    // stopped this one. What a later callback recorded now
+                    // would then stand in that callback's place.
+                    if (stops.size > 0) continue;
                     result = await abortable(
                       () => runWithDisplayParent(iterCorrelationId, () => this.finishToolCall(toolCtx, result)),
                       ctx.signal,

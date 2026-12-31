@@ -233,6 +233,68 @@ describe('tool calls of one reply', () => {
     expect(log.slice(5)).toEqual(['after a', 'after c']);
   });
 
+  it('leave the callbacks after one that pauses the run to its next attempt', async () => {
+    const journal = new Journal();
+    const ran: string[] = [];
+    const look = new Tool('look', 'Look', async (_ctx, { x }) => { ran.push(x); return x; });
+    let audit: string[] = [];
+    const assistant = agent('assistant', modelAskingFor(['1', 'look', { x: 'a' }], ['2', 'look', { x: 'b' }]), [look], {
+      callbacks: { afterTool: async ({ args, context }: any) => {
+        audit.push(await context.step('audit', async () => `${args.x} asks`));
+        await context.waitForUser(`Keep ${args.x}?`);
+        audit.push(await context.step('audit', async () => `${args.x} kept`));
+      } },
+    });
+    const next = async (...answers: string[]) => {
+      audit = [];
+      const context = attempt(journal);
+      for (const [index, answer] of answers.entries()) await context.setUserResponse(index, answer);
+      return run(assistant, context);
+    };
+
+    await expect(next()).rejects.toMatchObject({ question: 'Keep a?', pauseIndex: 0 });
+    expect(audit).toEqual(['a asks']);
+    // The other call was under way, so it finished and isn't run again.
+    expect(journal.completed).toContain('tool:look:2');
+    await expect(next('yes')).rejects.toMatchObject({ question: 'Keep b?', pauseIndex: 1 });
+    expect((await next('yes', 'yes')).output).toBe('"a" "b"');
+    expect(audit).toEqual(['a asks', 'a kept', 'b asks', 'b kept']);
+    expect(ran).toEqual(['a', 'b']);
+  });
+
+  it('leave the callbacks after a call that stops the run to its next attempt', async () => {
+    const journal = new Journal();
+    let lost = true;
+    journal.onComplete = key => {
+      if (key === 'tool:look:1' && lost) throw new ActivationError(ActivationErrorCode.DurabilityUnavailable, 'worker lost');
+    };
+    const after: string[] = [];
+    const assistant = agent('assistant', modelAskingFor(['1', 'look', { x: 'a' }], ['2', 'look', { x: 'b' }]), [plain('look')], {
+      callbacks: { afterTool: ({ args }: any) => { after.push(args.x); } },
+    });
+    await expect(run(assistant, attempt(journal))).rejects.toThrow('worker lost');
+    expect(after).toEqual([]);
+    lost = false;
+    await run(assistant, attempt(journal));
+    expect(after).toEqual(['a', 'b']);
+  });
+
+  it('do not start once a beforeTool of theirs pauses the run', async () => {
+    const journal = new Journal();
+    const assistant = agent('assistant', modelAskingFor(['1', 'look', { x: 'a' }], ['2', 'look', { x: 'b' }]), [plain('look')], {
+      callbacks: { beforeTool: async ({ args, context }: any) => {
+        if (args.x === 'b') await context.waitForUser('Look at b?');
+      } },
+    });
+    await expect(run(assistant, attempt(journal))).rejects.toMatchObject({ question: 'Look at b?' });
+    // A call begun after the pause would hold a record its lease can't finish.
+    expect([...journal.records.values()].map(record => record.key)).toEqual(['model:openai/fixture:0']);
+
+    const resumed = attempt(journal);
+    await resumed.setUserResponse(0, 'yes');
+    expect((await run(assistant, resumed)).output).toBe('"a" "b"');
+  });
+
   it('wait for a handoff to be reached, and stop at it', async () => {
     const ran: string[] = [];
     const look = new Tool('look', 'Look', async (_ctx, { x }) => { await sleep(5); ran.push(x); return x; });
