@@ -87,6 +87,19 @@ describe('state that a stream callback changes', () => {
     expect(seen).toEqual(['beside', 'beside']);
   });
 
+  it("doesn't edit what a step beside it set later, when a replay calls the callback again", async () => {
+    const { seen } = await beforeAndAfter(async ctx => {
+      await ctx.set('lines', []);
+      const streamed = ask(text => { void ctx.get('lines').then((lines: string[]) => { lines.push(text); }); });
+      await Promise.all([ctx.step('beside', async () => {
+        await streamed;
+        await ctx.set('lines', ['beside']);
+        return null;
+      }), streamed]);
+    }, 'lines');
+    expect(seen).toEqual([['beside'], ['beside']]);
+  });
+
   it('comes back when the stream failed and the workflow caught it, though the callback is not called again', async () => {
     calls.fail = true;
     let texts = 0;

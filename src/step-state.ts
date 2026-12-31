@@ -363,6 +363,22 @@ export class StepStateRecovery {
     return current?.owner === this ? current.scope : undefined;
   }
 
+  /**
+   * The value for the code that asked for it. A callback that runs again gets a
+   * copy, so an edit in place doesn't count either: another step may have set
+   * the value since.
+   */
+  read(key: string): unknown {
+    const value = this.state.get(key);
+    if (!isObject(value) || !this.currentScope()?.repeats) return value;
+    try {
+      return structuredClone(value);
+    } catch {
+      // It holds a function, for one. No record has such a value, so it isn't from another step's record.
+      return value;
+    }
+  }
+
   /** Remember what a list or object looked like when the step got it. */
   noteRead(key: string): void {
     const value = this.state.get(key);
