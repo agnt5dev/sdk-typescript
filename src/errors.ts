@@ -116,9 +116,14 @@ export class StateError extends AGNT5Error {
  * Thrown instead of returning an empty value, so the caller never writes an
  * empty value over state it failed to read. The stored state is unchanged and
  * the read is safe to retry. Mirrors the Python SDK's `StateLoadError`.
+ *
+ * `ctx.get` throws it with `retryable: false` for a key whose value a step set
+ * and another worker couldn't bring back, because it was too large to record or
+ * JSON can't hold it. The run then isn't tried again: every try would read the
+ * same. Setting or deleting the key clears the error.
  */
 export class StateLoadError extends StateError {
-  public readonly retryable = true;
+  public readonly retryable: boolean;
   public readonly entityType: string;
   public readonly entityKey: string;
   public readonly scope: string;
@@ -126,9 +131,10 @@ export class StateLoadError extends StateError {
 
   constructor(
     message: string,
-    options: { entityType?: string; entityKey?: string; scope?: string; scopeId?: string; cause?: unknown } = {},
+    options: { entityType?: string; entityKey?: string; scope?: string; scopeId?: string; cause?: unknown; retryable?: boolean } = {},
   ) {
     super(message, 'get', options.entityKey);
+    this.retryable = options.retryable ?? true;
     this.name = 'StateLoadError';
     this.entityType = options.entityType ?? '';
     this.entityKey = options.entityKey ?? '';

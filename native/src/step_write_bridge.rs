@@ -13,10 +13,10 @@ use agnt5_sdk_core::activation_writes::ActivationWriteReply;
 use agnt5_sdk_core::error::{ErrorCode as CoreErrorCode, SdkError};
 use agnt5_sdk_core::pb::{
     activation_payload, activation_write, ActivationErrorCode as PbActivationErrorCode,
-    ActivationExternalOutcomeCertainty, ActivationPayload, ActivationStatus, ActivationUsage,
-    ActivationWrite, ActivationWriteOutcome, BeginActivationOutcome, BeginActivationRequest,
-    BeginActivationResponse, ChildActivationLinkage, CompleteActivationRequest,
-    FailActivationRequest,
+    ActivationEvidence, ActivationExternalOutcomeCertainty, ActivationPayload, ActivationStatus,
+    ActivationUsage, ActivationWrite, ActivationWriteOutcome, BeginActivationOutcome,
+    BeginActivationRequest, BeginActivationResponse, ChildActivationLinkage,
+    CompleteActivationRequest, FailActivationRequest,
 };
 use agnt5_sdk_core::runtime_adapter::{activation_decision, ActivationDecision};
 
@@ -157,12 +157,63 @@ pub(crate) fn begin_request(fields: BeginFields) -> BeginActivationRequest {
     }
 }
 
+/// `NativeActivationEvidence`'s fields.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct EvidenceFields {
+    pub evidence_type: String,
+    pub payload: Vec<u8>,
+    pub sha256: Vec<u8>,
+}
+
+/// Without the payload, which can hold what a workflow keeps in its state.
+impl std::fmt::Debug for EvidenceFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvidenceFields")
+            .field("evidence_type", &self.evidence_type)
+            .field("payload_bytes", &self.payload.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Evidence on its way to the runtime.
+pub(crate) fn sent_evidence(items: Vec<EvidenceFields>) -> Vec<ActivationEvidence> {
+    items
+        .into_iter()
+        .map(|item| ActivationEvidence {
+            evidence_type: item.evidence_type,
+            payload: Some(ActivationPayload {
+                value: Some(activation_payload::Value::InlineData(item.payload)),
+            }),
+            sha256: item.sha256,
+        })
+        .collect()
+}
+
+/// Evidence the runtime returned with a recorded outcome. This SDK only asks
+/// for evidence it sent inline, so an item kept by reference isn't one of its.
+fn returned_evidence(items: Vec<ActivationEvidence>) -> Vec<EvidenceFields> {
+    items
+        .into_iter()
+        .filter_map(
+            |item| match item.payload.and_then(|payload| payload.value) {
+                Some(activation_payload::Value::InlineData(payload)) => Some(EvidenceFields {
+                    evidence_type: item.evidence_type,
+                    payload,
+                    sha256: item.sha256,
+                }),
+                Some(activation_payload::Value::Reference(_)) | None => None,
+            },
+        )
+        .collect()
+}
+
 /// `NativeStepWriteCompletion`'s fields.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CompletionFields {
     pub output: Vec<u8>,
     pub output_digest: Vec<u8>,
     pub latency_ms: i64,
+    pub evidence: Vec<EvidenceFields>,
 }
 
 /// `NativeStepWriteFailure`'s fields.
@@ -172,6 +223,7 @@ pub(crate) struct FailureFields {
     pub error_data: Vec<u8>,
     pub retryable: bool,
     pub latency_ms: i64,
+    pub evidence: Vec<EvidenceFields>,
 }
 
 /// `NativeActivationWrite`'s fields.
@@ -207,6 +259,7 @@ pub(crate) fn activation_write(fields: StepWriteFields) -> Result<ActivationWrit
                     latency_ms: completed.latency_ms,
                     ..Default::default()
                 }),
+                evidence: sent_evidence(completed.evidence),
                 ..Default::default()
             },
         )),
@@ -218,6 +271,7 @@ pub(crate) fn activation_write(fields: StepWriteFields) -> Result<ActivationWrit
             retryable: failed.retryable,
             external_outcome_certainty: ActivationExternalOutcomeCertainty::Unknown as i32,
             latency_ms: failed.latency_ms,
+            evidence: sent_evidence(failed.evidence),
             ..Default::default()
         })),
         (None, None) => None,
@@ -243,6 +297,8 @@ pub(crate) struct DecisionFields {
     /// The code and inline data of the error an unknown outcome recorded.
     pub error_code: Option<String>,
     pub error_data: Option<Vec<u8>>,
+    /// The evidence recorded with a replayed result or a final failure.
+    pub replay_evidence: Vec<EvidenceFields>,
 }
 
 /// What a begin decided, as TypeScript reads it.
@@ -286,6 +342,7 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
                 fence_token: None,
                 replay_output: Some(replay_output),
                 message: None,
+                replay_evidence: returned_evidence(receipt.evidence),
                 ..DecisionFields::default()
             })
         }
@@ -332,6 +389,7 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
         ActivationDecision::UnknownOutcome {
             activation_id,
             receipt,
+            evidence,
         } => Ok(DecisionFields {
             kind: "UNKNOWN_OUTCOME".to_string(),
             activation_id,
@@ -347,6 +405,7 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
                 Some(activation_payload::Value::InlineData(value)) => Some(value),
                 Some(activation_payload::Value::Reference(_)) | None => None,
             },
+            replay_evidence: returned_evidence(evidence),
         }),
         // A decision this binding doesn't handle yet, such as the tool
         // policy's APPROVAL_REQUIRED and DENIED in newer sdk-core releases.
@@ -587,6 +646,7 @@ mod tests {
                 output: bytes("\"done\""),
                 output_digest: bytes("output-digest"),
                 latency_ms: 12,
+                evidence: Vec::new(),
             }),
             None,
         ))
@@ -615,6 +675,7 @@ mod tests {
                 error_data: bytes("{\"message\":\"boom\"}"),
                 retryable: true,
                 latency_ms: 9,
+                evidence: Vec::new(),
             }),
         ))
         .unwrap();
@@ -640,6 +701,60 @@ mod tests {
         }
     }
 
+    /// An evidence item whose every field holds a value no other holds.
+    fn state_changes() -> EvidenceFields {
+        EvidenceFields {
+            evidence_type: "workflow_state_changes_v1".into(),
+            payload: bytes("{\"changes\":[]}"),
+            sha256: bytes("state-digest"),
+        }
+    }
+
+    fn recorded_state_changes() -> ActivationEvidence {
+        ActivationEvidence {
+            evidence_type: "workflow_state_changes_v1".into(),
+            payload: Some(ActivationPayload {
+                value: Some(activation_payload::Value::InlineData(
+                    b"{\"changes\":[]}".to_vec(),
+                )),
+            }),
+            sha256: b"state-digest".to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_write_carries_the_evidence_of_its_outcome() {
+        let completed = activation_write(write(
+            Some(CompletionFields {
+                evidence: vec![state_changes()],
+                ..Default::default()
+            }),
+            None,
+        ))
+        .unwrap();
+        match completed.outcome {
+            Some(activation_write::Outcome::Completed(completed)) => {
+                assert_eq!(completed.evidence, vec![recorded_state_changes()]);
+            }
+            other => panic!("expected a completion, got {other:?}"),
+        }
+
+        let failed = activation_write(write(
+            None,
+            Some(FailureFields {
+                evidence: vec![state_changes()],
+                ..Default::default()
+            }),
+        ))
+        .unwrap();
+        match failed.outcome {
+            Some(activation_write::Outcome::Failed(failed)) => {
+                assert_eq!(failed.evidence, vec![recorded_state_changes()]);
+            }
+            other => panic!("expected a failure, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_write_with_both_outcomes_is_refused_before_it_is_sent() {
         let error = activation_write(write(
@@ -647,12 +762,14 @@ mod tests {
                 output: bytes("1"),
                 output_digest: bytes("d"),
                 latency_ms: 1,
+                evidence: Vec::new(),
             }),
             Some(FailureFields {
                 error_code: "STEP_FAILED".into(),
                 error_data: bytes("{}"),
                 retryable: false,
                 latency_ms: 1,
+                evidence: Vec::new(),
             }),
         ))
         .expect_err("both outcomes");
@@ -790,6 +907,47 @@ mod tests {
         );
 
         assert!(decided(None).error_data.is_none());
+    }
+
+    /// A replayed result and a final failure both return what the step changed
+    /// in the workflow's state, and the worker needs it before it goes on.
+    #[test]
+    fn a_decision_has_the_evidence_recorded_with_its_outcome() {
+        let begun = |outcome: BeginActivationOutcome| BeginActivationResponse {
+            outcome: outcome as i32,
+            activation_id: "actv1_a".into(),
+            attempt: 1,
+            replay_result: Some(ActivationPayload {
+                value: Some(activation_payload::Value::InlineData(b"1".to_vec())),
+            }),
+            unknown_outcome: Some(ActivationUnknownOutcomeReceipt {
+                error_code: "STEP_FAILED".into(),
+                ..Default::default()
+            }),
+            replay_evidence: vec![recorded_state_changes()],
+            ..Default::default()
+        };
+        for outcome in [
+            BeginActivationOutcome::Replay,
+            BeginActivationOutcome::UnknownOutcome,
+        ] {
+            let classic = decision_fields(activation_decision(begun(outcome)).unwrap()).unwrap();
+            assert_eq!(classic.replay_evidence, vec![state_changes()]);
+            let payload = format!("{:?}", state_changes().payload);
+            assert!(!format!("{classic:?}").contains(&payload));
+
+            let written = write_result(ActivationWriteReply::Result(Box::new(
+                ActivationWriteResult {
+                    decision: Some(begun(outcome)),
+                    ..result(ActivationWriteOutcome::Decided)
+                },
+            )))
+            .unwrap();
+            assert_eq!(
+                written.decision.expect("decision").replay_evidence,
+                vec![state_changes()]
+            );
+        }
     }
 
     #[test]

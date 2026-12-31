@@ -87,6 +87,7 @@ import {
   timerActivationRequest,
 } from './activation.js';
 import { normalizeStepInput } from './step-input.js';
+import { ACTIVATION_REPLAY_EVIDENCE_V1, StepStateRecovery, WORKFLOW_STATE_THROUGH } from './step-state.js';
 import { SavedSteps } from './step-identity.js';
 import type { ActivationExecution } from './activation.js';
 import { installProcessErrorGuards } from './process-errors.js';
@@ -257,6 +258,40 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/**
+ * Whether a sleep's continuation holds later state than the dispatch's own
+ * metadata. Only a signal wait saves state in metadata, and the dispatch names
+ * the run's last one. A sleep that already holds that signal's answer came
+ * after it. A question saves no state, so it doesn't matter here.
+ */
+function sleepHasNewerState(metadata: Record<string, string>, continuation: Record<string, unknown>): boolean {
+  if (continuation.workflow_state === undefined) return false;
+  if (metadata.workflow_state === undefined) return true;
+  const { signal_name: signal, waiting_step: step } = metadata;
+  const finished = continuation.completed_steps;
+  return !!signal && isPlainRecord(finished) &&
+    Object.prototype.hasOwnProperty.call(finished, signalCacheKey(signal, step || signal));
+}
+
+/** The name an answered signal wait is remembered by. */
+const signalCacheKey = (signalName: string, waitingStep: string) => `signal:${signalName}:${waitingStep}`;
+
+/** Whether a run failed on a state value that no other try could read either. */
+function failedOnLostState(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  const pending: unknown[] = [error];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!(current instanceof Error) || seen.has(current)) continue;
+    seen.add(current);
+    // A step's recorded StateLoadError comes back without the field, and every try gets the same record.
+    if (current instanceof StateLoadError && current.retryable !== true) return true;
+    if (current instanceof AggregateError) pending.push(...current.errors);
+    pending.push((current as { cause?: unknown }).cause);
+  }
+  return false;
+}
+
 function workflowDispatchMetadata(metadata: Record<string, string>): Record<string, string> {
   const merged = { ...metadata };
   const encoded = merged.continuation_b64;
@@ -279,6 +314,14 @@ function workflowDispatchMetadata(metadata: Record<string, string>): Record<stri
         merged[key] = JSON.stringify(isPlainRecord(sent) ? { ...saved, ...sent } : saved);
       } catch {
         merged[key] = JSON.stringify(saved);
+      }
+    }
+    if (merged[ACTIVATION_REPLAY_EVIDENCE_V1] === 'true' && sleepHasNewerState(metadata, continuation)) {
+      // Both keys come from one place: the other pause's say nothing about this state.
+      delete merged.workflow_state;
+      delete merged[WORKFLOW_STATE_THROUGH];
+      if (continuation[WORKFLOW_STATE_THROUGH] !== undefined) {
+        merged[WORKFLOW_STATE_THROUGH] = JSON.stringify(continuation[WORKFLOW_STATE_THROUGH]);
       }
     }
     for (const key of ['completed_steps', 'step_events', 'workflow_state'] as const) {
@@ -376,6 +419,8 @@ class SimpleContext implements Context {
   private _persistWorkflowState = false;
   private _stateDirty = false;
   private _stateWrites: Promise<void> = Promise.resolve();
+  // Set only when the runtime returns what a finished step recorded.
+  private _stepState?: StepStateRecovery;
 
   // HITL state — populated by Worker.processMessage on resume from message metadata.
   // _pauseIndex is the running counter incremented by each waitForUser call.
@@ -604,6 +649,7 @@ class SimpleContext implements Context {
       const continuation = new TextEncoder().encode(JSON.stringify({
         completed_steps: completedSteps,
         workflow_state: workflowState,
+        ...(this._stepState ? { [WORKFLOW_STATE_THROUGH]: this._stepState.through() } : {}),
         workflow_correlation_id: this._workflowCid,
         ...(this._userResponses.size > 0 ? { step_events: this.answeredStepEvents() } : {}),
       }));
@@ -661,7 +707,7 @@ class SimpleContext implements Context {
     if (!metadata) return;
 
     if (metadata.signal_name && metadata.signal_payload !== undefined) {
-      const cacheKey = `signal:${metadata.signal_name}:${metadata.waiting_step || metadata.signal_name}`;
+      const cacheKey = signalCacheKey(metadata.signal_name, metadata.waiting_step || metadata.signal_name);
       let payload: unknown = metadata.signal_payload;
       try { payload = JSON.parse(metadata.signal_payload); } catch { /* string payload */ }
       this._stepCache.set(cacheKey, payload);
@@ -705,14 +751,17 @@ class SimpleContext implements Context {
 
     const workflowStateStr = metadata.workflow_state;
     if (workflowStateStr) {
+      let loaded = false;
       try {
         const parsed = JSON.parse(workflowStateStr) as Record<string, any>;
         for (const [key, value] of Object.entries(parsed)) {
           this.state.set(key, value);
         }
+        loaded = true;
       } catch {
         // Best effort: ignore corrupt continuation state.
       }
+      if (loaded) this._stepState?.load(workflowStateStr, metadata[WORKFLOW_STATE_THROUGH]);
     }
 
     // Then layer the current resume's user_response on top at its pause_index.
@@ -892,7 +941,23 @@ class SimpleContext implements Context {
     };
   }
 
+  /** Bring back what finished steps did to the state, before `loadReplayState`. */
+  enableStepStateRecovery(): StepStateRecovery {
+    this._stepState = new StepStateRecovery(
+      this.state,
+      change => {
+        const done = this._stateWrites.then(change);
+        this._stateWrites = done.catch(() => {});
+        return done;
+      },
+      () => { this._stateDirty = true; },
+    );
+    return this._stepState;
+  }
+
   async get<T>(key: string, defaultValue?: T): Promise<T | undefined> {
+    this._stepState?.checkReadable(key);
+    this._stepState?.noteRead(key);
     return this.state.has(key) ? this.state.get(key) : defaultValue;
   }
 
@@ -900,6 +965,10 @@ class SimpleContext implements Context {
     await this.changeState(key, value, 'set');
   }
 
+  /**
+   * After a step whose changed keys weren't recorded either, this answers
+   * `false` for a key whose value may have been lost: nobody knows it existed.
+   */
   async delete(key: string): Promise<boolean> {
     return this.changeState(key, null, 'delete');
   }
@@ -909,6 +978,7 @@ class SimpleContext implements Context {
   }
 
   private changeState(key: string, value: unknown, operation: 'set' | 'delete'): Promise<boolean> {
+    const step = this._stepState?.currentScope();
     const change = this._stateWrites.then(async () => {
       if (this._persistWorkflowState) {
         if (!this._emitter) throw new Error('Workflow state requires a checkpoint emitter');
@@ -916,14 +986,18 @@ class SimpleContext implements Context {
           key, value, operation, this.metadata.component_name || 'workflow',
         ));
       }
-      const existed = this.state.has(key);
-      if (operation === 'delete') this.state.delete(key);
+      const existed = this.state.has(key) || (this._stepState?.isLost(key) ?? false);
+      if (this._stepState) {
+        if (operation === 'delete') this._stepState.delete(key, step);
+        else this._stepState.set(key, value, step);
+      } else if (operation === 'delete') this.state.delete(key);
       else this.state.set(key, value);
       this._stateDirty = true;
       return existed;
     });
     // Ordering is per workflow. The caller still receives every write error.
     this._stateWrites = change.then(() => {}, () => {});
+    this._stepState?.noteWrite(step, change);
     return change;
   }
 
@@ -1078,7 +1152,7 @@ class SimpleContext implements Context {
     if (!this._workflowCid) throw new ConfigurationError('ctx.waitForSignal requires a managed or workerless workflow');
     if (!signalName.trim()) throw new ConfigurationError('signalName must not be empty');
     const waitingStep = name || signalName;
-    const key = `signal:${signalName}:${waitingStep}`;
+    const key = signalCacheKey(signalName, waitingStep);
     if (this._stepCache.has(key)) return this._stepCache.get(key) as T;
     // A signal may never come; let other steps finish before releasing their lease.
     await this._activationClient?.holdWhileInFlight(this.runId, 0, undefined, this._signal);
@@ -1089,6 +1163,7 @@ class SimpleContext implements Context {
       pause_reason: 'signal', signal_name: signalName, waiting_step: waitingStep,
       completed_steps: JSON.stringify(checkpointState),
       workflow_state: JSON.stringify(Object.fromEntries(this.state)),
+      ...(this._stepState ? { [WORKFLOW_STATE_THROUGH]: JSON.stringify(this._stepState.through()) } : {}),
       ...(stepEvents ? { step_events: JSON.stringify(stepEvents) } : {}),
     };
     if (options?.timeoutMs !== undefined) {
@@ -1610,6 +1685,9 @@ export class Worker {
                 // Only a run the runtime assigned with nothing recorded skips
                 // the begin; a retried or resumed run keeps the classic calls.
                 stepWrites: jobUsesActivationWrites(contextMetadata),
+                stepState: contextMetadata[ACTIVATION_REPLAY_EVIDENCE_V1] === 'true'
+                  ? ctx.enableStepStateRecovery()
+                  : undefined,
               }),
             );
           }
@@ -2129,6 +2207,11 @@ export class Worker {
             logger.error(`${runLine('run.failed')} error=${(error as Error).message}`);
           }
 
+          // The runtime's name for "don't try this run again", for every kind of worker.
+          const metadata = message.metadata?.[ACTIVATION_REPLAY_EVIDENCE_V1] === 'true' && failedOnLostState(error)
+            ? { workerless_retryable: 'false' }
+            : undefined;
+
           if (!isPullDispatch) {
             try {
               await emitter.emit(runFailed(runCid, parentCid, {
@@ -2137,6 +2220,7 @@ export class Worker {
                 attempt,
                 maxAttempts,
                 componentName: message.componentName,
+                metadata,
               }));
             } catch (emitError) {
               console.error('Failed to emit run.failed event:', emitError);
@@ -2150,6 +2234,7 @@ export class Worker {
             errorCode: 'EXECUTION_ERROR',
             ...errorDetails(error),
             eventType: 'run.failed',
+            ...(metadata ? { metadata } : {}),
           });
         } finally {
           // Pull dispatches return their terminal outcome through CompleteJob,

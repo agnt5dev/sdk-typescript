@@ -1,3 +1,4 @@
+import { inspect } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -985,6 +986,32 @@ describe('native step write transport', () => {
     expect(result.errorCode).toBeUndefined();
     expect(result.maybeWritten).toBe(false);
     expect(decoder.decode(result.decision!.replayOutput!)).toBe('"r"');
+  });
+
+  it('returns the evidence recorded with an outcome from a begin and from a decided write, out of sight of logs', async () => {
+    const recorded = { evidenceType: 'workflow_state_changes_v1', payload: Buffer.from('secret'), sha256: Buffer.from('digest') };
+    for (const kind of ['REPLAY', 'UNKNOWN_OUTCOME']) {
+      const decision = {
+        kind, activationId: 'actv1_a', attempt: 1, acceptedJournalOffset: '44', replayOutput: Buffer.from('1'),
+        replayEvidence: [recorded],
+      };
+      const transport = new NativeActivationTransport(native({
+        beginActivation: vi.fn(async () => decision),
+        writeActivation: vi.fn(async () => ({
+          outcome: 'DECIDED', activationId: 'actv1_a', attempt: 1, acceptedJournalOffset: '0', status: 'UNSPECIFIED', decision,
+        })),
+        activationWritesUnsupported: vi.fn(() => false),
+      }));
+      const begun = await transport.begin(request());
+      const written = await transport.write!({ begin: request(), attempt: 1, startedAtMs: 1 });
+      for (const read of [begun, written.decision!]) {
+        expect(read.replayEvidence).toEqual([{
+          evidenceType: recorded.evidenceType, payload: recorded.payload, sha256: recorded.sha256,
+        }]);
+        expect(inspect(read)).not.toContain('replayEvidence');
+        expect(Object.keys(read)).not.toContain('replayEvidence');
+      }
+    }
   });
 
   it('reports writes unavailable only for the worker session the native queue turned them off for', () => {

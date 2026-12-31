@@ -1,11 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-import { ActivationError, ActivationErrorCode, ToolCannotPauseError } from './errors.js';
+import { ActivationError, ActivationErrorCode, StateLoadError, ToolCannotPauseError } from './errors.js';
 import { measureBusiness } from './core-metrics.js';
 import { isControlFlow } from './control-flow.js';
 import { failureRecord, recordedFailure } from './recorded-failure.js';
 import { currentDisplayParentCorrelationId, runWithDisplayParent } from './display-parent-context.js';
 import { normalizeStepInput } from './step-input.js';
+import { STATE_CHANGES_EVIDENCE } from './step-state.js';
+import type { StepStateRecovery, StepStateRun } from './step-state.js';
 
 export const DURABLE_ACTIVATION_V1 = 'durable_activation_v1';
 /**
@@ -164,6 +166,8 @@ export interface ActivationDecision {
   /** On `UNKNOWN_OUTCOME`: the code the failure was recorded under, and its error as JSON. */
   errorCode?: string;
   errorData?: Uint8Array;
+  /** On `REPLAY`, or a recorded failure: the evidence recorded with the outcome. */
+  replayEvidence?: ActivationEvidence[];
 }
 
 export interface ActivationCompletionReceipt {
@@ -190,8 +194,14 @@ export interface ActivationWrite {
   begin: BeginActivationRequest;
   attempt: number;
   startedAtMs: number;
-  completed?: { output: Uint8Array; outputDigest: Uint8Array; latencyMs: number };
-  failed?: { errorCode: string; errorData: Uint8Array; retryable: boolean; latencyMs: number };
+  completed?: { output: Uint8Array; outputDigest: Uint8Array; latencyMs: number; evidence?: ActivationEvidence[] };
+  failed?: {
+    errorCode: string;
+    errorData: Uint8Array;
+    retryable: boolean;
+    latencyMs: number;
+    evidence?: ActivationEvidence[];
+  };
 }
 
 /**
@@ -375,7 +385,7 @@ export class NativeActivationTransport implements ActivationTransport {
     } catch (error) {
       throw nativeActivationError(error);
     }
-    return {
+    return withReplayEvidence({
       kind: response.kind,
       activationId: response.activationId,
       attempt: Number(response.attempt),
@@ -385,7 +395,7 @@ export class NativeActivationTransport implements ActivationTransport {
       message: response.message,
       errorCode: response.errorCode ?? undefined,
       errorData: optionalBytes(response.errorData),
-    };
+    }, response);
   }
 
   async complete(request: Parameters<ActivationTransport['complete']>[0]) {
@@ -442,7 +452,7 @@ export class NativeActivationTransport implements ActivationTransport {
       acceptedJournalOffset: BigInt(response.acceptedJournalOffset),
       status: response.status,
       fenceToken: optionalBytes(response.fenceToken),
-      decision: decision ? {
+      decision: decision ? withReplayEvidence({
         kind: decision.kind,
         activationId: decision.activationId,
         attempt: Number(decision.attempt),
@@ -452,7 +462,7 @@ export class NativeActivationTransport implements ActivationTransport {
         message: decision.message,
         errorCode: decision.errorCode ?? undefined,
         errorData: optionalBytes(decision.errorData),
-      } : undefined,
+      }, decision) : undefined,
       errorCode: response.errorCode ?? undefined,
       message: response.message ?? undefined,
       maybeWritten: Boolean(response.maybeWritten),
@@ -673,6 +683,8 @@ export interface ActivationClientOptions {
   stepWrites?: boolean;
   /** How long a step runs before its start is written on its own. */
   lateBeginAfterMs?: number;
+  /** Records what steps change in the workflow's state, and brings it back. */
+  stepState?: StepStateRecovery;
 }
 
 type ActivationRunResult<T> = { result: T; receipt: ActivationDecision | ActivationCompletionReceipt };
@@ -710,9 +722,31 @@ function failureRetryability<T>(
   // again to get there.
   const retryableOption = options.failureRetryable ?? false;
   const failureRetryable = (typeof retryableOption === 'function' ? retryableOption(error) : retryableOption)
-    && !(error instanceof ToolCannotPauseError);
+    && !(error instanceof ToolCannotPauseError) && !isLostStateError(error);
   const retry = failureRetryable && (options.shouldRetry?.(error) ?? true) && attempt < (options.maxAttempts ?? 1);
   return { retry, recorded: options.maxAttempts === undefined ? failureRetryable : retry };
+}
+
+/** Reading a value that couldn't be brought back fails the same way every time. */
+function isLostStateError(error: unknown): boolean {
+  return error instanceof StateLoadError && !error.retryable;
+}
+
+/** The step's state changes as the evidence to send with its outcome. */
+async function stateEvidence(state: StepStateRun | undefined): Promise<ActivationEvidence[]> {
+  const payload = state?.changes;
+  return payload ? [{ evidenceType: STATE_CHANGES_EVIDENCE, payload, sha256: await sha256(payload) }] : [];
+}
+
+/** Evidence for a step write, which has none of its own to send. */
+async function writeEvidence(state: StepStateRun | undefined): Promise<{ evidence?: ActivationEvidence[] }> {
+  const evidence = await stateEvidence(state);
+  return evidence.length > 0 ? { evidence } : {};
+}
+
+/** The state changes recorded with the outcome `decision` reports. */
+function recordedState(decision: ActivationDecision): Uint8Array | undefined {
+  return decision.replayEvidence?.find(item => item.evidenceType === STATE_CHANGES_EVIDENCE)?.payload;
 }
 
 /**
@@ -754,6 +788,7 @@ export class ActivationClient {
    */
   private stepWritesStopped: boolean;
   private readonly lateBeginAfterMs: number;
+  private readonly stepState?: StepStateRecovery;
   /** The attempt a written step failed as and the runtime left retry-ready. */
   private readonly writeRetrying = new Map<string, number>();
   /**
@@ -772,6 +807,7 @@ export class ActivationClient {
   ) {
     this.stepWritesStopped = !options.stepWrites;
     this.lateBeginAfterMs = options.lateBeginAfterMs ?? LATE_BEGIN_AFTER_MS;
+    this.stepState = options.stepState;
   }
 
   /**
@@ -951,6 +987,10 @@ export class ActivationClient {
     options: ActivationRunOptions<T>,
   ): Promise<ActivationRunResult<T>> {
     const release = this.track(request.runId);
+    // A model call runs no code that could change the state.
+    const state = request.kind === ActivationKind.Model ? undefined : this.stepState?.start(
+      `${request.parentActivationId}/${request.kind}/${request.stableKey}`,
+    );
     try {
       if (request.child) {
         // A child needs its parent active. A written step that hasn't
@@ -959,11 +999,12 @@ export class ActivationClient {
         await this.unstartedSteps.get(request.parentActivationId)?.();
       }
       if (this.usesStepWrites(request)) {
-        const written = await this.runWritten(request, execute, options);
+        const written = await this.runWritten(request, execute, options, state);
         if (written) return written;
       }
-      return await this.runAdmitted(request, execute, options);
+      return await this.runAdmitted(request, execute, options, state);
     } finally {
+      state?.end();
       release();
     }
   }
@@ -988,6 +1029,7 @@ export class ActivationClient {
     request: BeginActivationRequest,
     execute: () => T | Promise<T>,
     options: ActivationRunOptions<T>,
+    state?: StepStateRun,
   ): Promise<ActivationRunResult<T> | undefined> {
     const id = await activationId(
       request.projectId,
@@ -1024,7 +1066,7 @@ export class ActivationClient {
       this.writeClaims.set(id, owned);
       let written: ActivationRunResult<T> | 'retry';
       try {
-        written = await this.writeAttempt(request, id, attempt, execute, options);
+        written = await this.writeAttempt(request, id, attempt, execute, options, state);
       } finally {
         owned.running = false;
       }
@@ -1041,6 +1083,7 @@ export class ActivationClient {
     attempt: number,
     execute: () => T | Promise<T>,
     options: ActivationRunOptions<T>,
+    state?: StepStateRun,
   ): Promise<ActivationRunResult<T> | 'retry'> {
     const admitted: ActivationDecision = {
       kind: 'EXECUTE',
@@ -1054,7 +1097,7 @@ export class ActivationClient {
     this.unstartedSteps.set(id, lateBegin.beforeChild);
     let ran: StepRun<T>;
     try {
-      ran = { ok: true, value: await measureBusiness(request.runId, execute) };
+      ran = { ok: true, value: await measureBusiness(request.runId, () => state ? state.execute(execute) : execute()) };
     } catch (error) {
       ran = { ok: false, error };
     } finally {
@@ -1068,7 +1111,7 @@ export class ActivationClient {
     if (start?.kind === 'classic') {
       // A child run needed this step active and it was begun with the
       // classic call: settle it the same way.
-      return this.runAdmitted(request, execute, options, { run: ran, attempt }, start.decision);
+      return this.runAdmitted(request, execute, options, state, { run: ran, attempt }, start.decision);
     }
     const lateStart = start?.result;
 
@@ -1080,7 +1123,9 @@ export class ActivationClient {
       // path does, and isn't retried: a rerun returns the same kind of value.
       try {
         const output = options.encodeOutput(ran.value);
-        write.completed = { output, outputDigest: await sha256(output), latencyMs: options.latencyMs() };
+        write.completed = {
+          output, outputDigest: await sha256(output), latencyMs: options.latencyMs(), ...await writeEvidence(state),
+        };
       } catch (error) {
         failure = error;
       }
@@ -1095,9 +1140,11 @@ export class ActivationClient {
         errorData: failureRecord(failure),
         retryable: retryability.recorded,
         latencyMs: options.latencyMs(),
+        ...await writeEvidence(state),
       };
     }
 
+    state?.asking();
     const result = await this.transport.write!(write);
     switch (result.outcome) {
       case 'WRITTEN':
@@ -1119,6 +1166,7 @@ export class ActivationClient {
             status: result.status,
             replayed,
           }, failure);
+          if (isRetryReady(result.status)) state?.keepForRetry();
           if (retry && isRetryReady(result.status)) {
             this.writeRetrying.set(id, attempt);
             return 'retry';
@@ -1148,7 +1196,7 @@ export class ActivationClient {
         if (lateStart && !result.maybeWritten) {
           // The step is already active under this attempt, and a begin would
           // answer EXECUTE with the same fence: settle it under that fence.
-          return this.runAdmitted(request, execute, options, { run: ran, attempt }, {
+          return this.runAdmitted(request, execute, options, state, { run: ran, attempt }, {
             kind: 'EXECUTE',
             activationId: id,
             attempt,
@@ -1156,7 +1204,7 @@ export class ActivationClient {
             fenceToken: lateStart.fenceToken,
           });
         }
-        return this.runAdmitted(request, execute, options, { run: ran, attempt });
+        return this.runAdmitted(request, execute, options, state, { run: ran, attempt });
       }
       case 'DECIDED': {
         // The step has a recorded state this invocation didn't know about,
@@ -1184,8 +1232,9 @@ export class ActivationClient {
         // EXECUTE carries no fence: nothing is recorded for the attempt that
         // ran. Begin the step; the body's outcome stands only if the begin
         // admits the attempt that ran.
-        if (decision.kind === 'EXECUTE') return this.runAdmitted(request, execute, options, { run: ran, attempt });
-        if (decision.kind === 'REPLAY') return this.replay(decision, options);
+        if (decision.kind === 'EXECUTE') return this.runAdmitted(request, execute, options, state, { run: ran, attempt });
+        if (decision.kind === 'REPLAY') return this.replay(decision, options, state);
+        await state?.apply(recordedState(decision));
         throw refusedDecision(decision, options);
       }
       case 'REFUSED':
@@ -1281,15 +1330,17 @@ export class ActivationClient {
     options: ActivationRunOptions<T>,
     error: unknown,
     retryable: boolean,
+    state?: StepStateRun,
   ): Promise<ActivationFailureReceipt> {
     const receipt = await this.fail(request, decision, {
       errorCode: options.failureErrorCode ?? 'STEP_FAILED',
       errorData: failureRecord(error),
       retryable,
       externalOutcomeCertainty: options.failureExternalOutcomeCertainty ?? 'UNKNOWN',
-      evidence: await options.failureEvidence?.(error) ?? [],
+      evidence: [...await options.failureEvidence?.(error) ?? [], ...await stateEvidence(state)],
       latencyMs: options.latencyMs(),
     });
+    if (isRetryReady(receipt.status)) state?.keepForRetry();
     await options.onFailed?.(decision, receipt, error);
     return receipt;
   }
@@ -1298,6 +1349,7 @@ export class ActivationClient {
   private async replay<T>(
     decision: ActivationDecision,
     options: ActivationRunOptions<T>,
+    state?: StepStateRun,
   ): Promise<ActivationRunResult<T>> {
     if (!decision.replayOutput) {
       throw new ActivationError(
@@ -1309,6 +1361,7 @@ export class ActivationClient {
     }
     await options.onAdmitted?.(decision);
     const result = options.decodeOutput(decision.replayOutput);
+    await state?.apply(recordedState(decision));
     await options.onCompleted?.(decision, decision, result);
     return { result, receipt: decision };
   }
@@ -1329,14 +1382,17 @@ export class ActivationClient {
     request: BeginActivationRequest,
     execute: () => T | Promise<T>,
     options: ActivationRunOptions<T>,
+    state?: StepStateRun,
     ran?: RanAttempt<T>,
     admitted?: ActivationDecision,
   ): Promise<ActivationRunResult<T>> {
     while (true) {
+    if (!admitted) state?.asking();
     const decision = admitted ?? await this.begin(request);
     admitted = undefined;
-    if (decision.kind === 'REPLAY') return this.replay(decision, options);
+    if (decision.kind === 'REPLAY') return this.replay(decision, options, state);
     if (decision.kind !== 'EXECUTE') {
+      await state?.apply(recordedState(decision));
       throw refusedDecision(decision, options);
     }
     const prior = ran?.attempt === decision.attempt ? ran.run : undefined;
@@ -1349,12 +1405,12 @@ export class ActivationClient {
         if (!prior.ok) throw prior.error;
         result = prior.value;
       } else {
-        result = await measureBusiness(request.runId, execute);
+        result = await measureBusiness(request.runId, () => state ? state.execute(execute) : execute());
       }
     } catch (error) {
       if (isControlFlow(error) || this.failsAsAbandoned()) throw error;
       const { retry, recorded } = failureRetryability(options, error, decision.attempt);
-      const receipt = await this.failExecution(request, decision, options, error, recorded);
+      const receipt = await this.failExecution(request, decision, options, error, recorded, state);
       if (retry && isRetryReady(receipt.status)) {
         await options.retryDelay?.(decision.attempt);
         continue;
@@ -1369,7 +1425,7 @@ export class ActivationClient {
     try {
       output = options.encodeOutput(result);
     } catch (error) {
-      await this.failExecution(request, decision, options, error, false);
+      await this.failExecution(request, decision, options, error, false, state);
       throw error;
     }
     const receipt = await this.complete(
@@ -1380,7 +1436,7 @@ export class ActivationClient {
         ...options.completionUsage?.(result),
         latencyMs: options.latencyMs(),
       },
-      await options.completionEvidence?.(result) ?? [],
+      [...await options.completionEvidence?.(result) ?? [], ...await stateEvidence(state)],
     );
     await options.onCompleted?.(decision, receipt, result);
     return { result, receipt };
@@ -1770,6 +1826,21 @@ function base64Url(value: Uint8Array): string {
 
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+/**
+ * `decision` with the evidence recorded beside its outcome. Hidden from logs
+ * and `inspect`, because it can hold what a workflow keeps in its state.
+ */
+function withReplayEvidence(decision: ActivationDecision, response: any): ActivationDecision {
+  const items: any[] = response.replayEvidence ?? [];
+  if (items.length === 0) return decision;
+  const replayEvidence: ActivationEvidence[] = items.map(item => ({
+    evidenceType: String(item.evidenceType),
+    payload: optionalBytes(item.payload) ?? new Uint8Array(),
+    sha256: optionalBytes(item.sha256) ?? new Uint8Array(),
+  }));
+  return Object.defineProperty(decision, 'replayEvidence', { value: replayEvidence, enumerable: false });
 }
 
 function optionalBytes(value: unknown): Uint8Array | undefined {

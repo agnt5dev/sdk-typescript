@@ -755,12 +755,13 @@ export function runCompleted(
 export function runFailed(
   correlationId: string,
   parentCorrelationId: string | null,
-  opts: { errorCode: string; errorMessage: string; errorType?: string; errorStack?: string; attempt: number; maxAttempts: number; componentName?: string },
+  opts: { errorCode: string; errorMessage: string; errorType?: string; errorStack?: string; attempt: number; maxAttempts: number; componentName?: string; metadata?: Record<string, string> },
 ): RunFailed {
   return {
     ...baseFields(opts.componentName ?? 'run', correlationId, parentCorrelationId, {
       attempt: String(opts.attempt),
       max_attempts: String(opts.maxAttempts),
+      ...opts.metadata,
     }),
     eventType: 'run.failed',
     componentType: 'run',

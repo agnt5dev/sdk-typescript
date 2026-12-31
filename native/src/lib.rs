@@ -329,6 +329,8 @@ pub struct NativeActivationDecision {
     pub message: Option<String>,
     pub error_code: Option<String>,
     pub error_data: Option<Buffer>,
+    /// The evidence recorded with a replayed result or a final failure.
+    pub replay_evidence: Option<Vec<NativeActivationEvidence>>,
 }
 
 #[cfg(feature = "durable-activation-v1")]
@@ -414,6 +416,7 @@ pub struct NativeStepWriteCompletion {
     pub output: Buffer,
     pub output_digest: Buffer,
     pub latency_ms: i64,
+    pub evidence: Option<Vec<NativeActivationEvidence>>,
 }
 
 #[cfg(feature = "durable-activation-v1")]
@@ -423,6 +426,7 @@ pub struct NativeStepWriteFailure {
     pub error_data: Buffer,
     pub retryable: bool,
     pub latency_ms: i64,
+    pub evidence: Option<Vec<NativeActivationEvidence>>,
 }
 
 /// What the runtime did with one step write. `outcome` is the wire outcome
@@ -935,15 +939,18 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 #[cfg(feature = "durable-activation-v1")]
 fn native_activation_evidence(entries: Vec<NativeActivationEvidence>) -> Vec<ActivationEvidence> {
+    step_write_bridge::sent_evidence(evidence_fields(entries))
+}
+
+#[cfg(feature = "durable-activation-v1")]
+fn evidence_fields(
+    entries: Vec<NativeActivationEvidence>,
+) -> Vec<step_write_bridge::EvidenceFields> {
     entries
         .into_iter()
-        .map(|entry| ActivationEvidence {
+        .map(|entry| step_write_bridge::EvidenceFields {
             evidence_type: entry.evidence_type,
-            payload: Some(ActivationPayload {
-                value: Some(activation_payload::Value::InlineData(
-                    entry.payload.to_vec(),
-                )),
-            }),
+            payload: entry.payload.to_vec(),
             sha256: entry.sha256.to_vec(),
         })
         .collect()
@@ -1028,12 +1035,14 @@ impl From<NativeActivationWrite> for step_write_bridge::StepWriteFields {
                     output: completed.output.to_vec(),
                     output_digest: completed.output_digest.to_vec(),
                     latency_ms: completed.latency_ms,
+                    evidence: evidence_fields(completed.evidence.unwrap_or_default()),
                 }),
             failed: write.failed.map(|failed| step_write_bridge::FailureFields {
                 error_code: failed.error_code,
                 error_data: failed.error_data.to_vec(),
                 retryable: failed.retryable,
                 latency_ms: failed.latency_ms,
+                evidence: evidence_fields(failed.evidence.unwrap_or_default()),
             }),
         }
     }
@@ -1052,6 +1061,18 @@ impl From<step_write_bridge::DecisionFields> for NativeActivationDecision {
             message: decision.message,
             error_code: decision.error_code,
             error_data: decision.error_data.map(Into::into),
+            replay_evidence: Some(decision.replay_evidence)
+                .filter(|items| !items.is_empty())
+                .map(|items| {
+                    items
+                        .into_iter()
+                        .map(|item| NativeActivationEvidence {
+                            evidence_type: item.evidence_type,
+                            payload: item.payload.into(),
+                            sha256: item.sha256.into(),
+                        })
+                        .collect()
+                }),
         }
     }
 }
@@ -1237,6 +1258,11 @@ impl Worker {
         // resume_state_by_reference_v1. The runtime offers it only behind its
         // own flag, and without the offer a pause carries every result.
         config.resume_state_by_reference_v1 = true;
+
+        // The worker records what a step changed in the workflow's state with
+        // the step's outcome, and makes those changes again for a step it
+        // skips. Without the runtime's offer it does neither.
+        config.activation_replay_evidence_v1 = true;
 
         // Build service metadata for checkpoint emission. `tenant_id` (the
         // metadata key) is reserved for the customer sub-tenant carried per
