@@ -29,8 +29,9 @@ function withLayout(
   raw: string | undefined,
 ): ToolCall[] {
   // `raw` is the provider's whole response, recorded beside the calls when the
-  // reply has one, so the reasoning is in the record twice.
-  const reply = JSON.stringify([layout, text, toolCalls.map(call => call.arguments), raw ?? '']);
+  // reply has one, so the reasoning is in the record twice. The text counts
+  // twice because a structured reply is recorded with its parsed object too.
+  const reply = JSON.stringify([layout, text, text, toolCalls.map(call => call.arguments), raw ?? '']);
   const bytes = new TextEncoder().encode(reply).byteLength;
   if (bytes > MAX_REPLY_BYTES) {
     console.warn(

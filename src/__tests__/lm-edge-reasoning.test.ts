@@ -192,6 +192,25 @@ describe('reasoning between tool steps on edge runtimes', () => {
     }
   });
 
+  it('counts the parsed object of a structured reply', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const [kib, kept] of [[20, true], [50, false]] as const) {
+      const text = JSON.stringify({ note: 'n'.repeat(kib * 1024) });
+      stub([{ body: JSON.stringify(openaiResponse([
+        { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 's'.repeat(30 * 1024) },
+        { type: 'message', id: 'msg_1', role: 'assistant', content: [{ type: 'output_text', text }] },
+        { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'weather', arguments: '{}' },
+      ])) }]);
+      const reply = await LM.openai({ apiKey: 'test' }).generate({
+        ...weather('openai/gpt-5'),
+        config: { responseFormat: { formatType: 'json' } },
+      });
+      expect(reply.structuredOutput).toEqual(JSON.parse(text));
+      expect(reply.toolCalls?.[0].providerData !== undefined).toBe(kept);
+      expect(JSON.stringify(reply).length).toBeLessThan(256 * 1024);
+    }
+  });
+
   it.each([
     ['claude-opus-5-6', 'high', { effort: 'high' }],
     ['claude-haiku-5-5', 'minimal', { effort: 'low' }],
