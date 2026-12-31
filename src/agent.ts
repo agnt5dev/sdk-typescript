@@ -10,6 +10,8 @@ import { Tool, requireAgentCanPause } from './tool.js';
 import { ContextImpl } from './context.js';
 import {
   LM,
+  callsWithoutProviderData,
+  messageWithoutProviderData,
   normalizeCitations,
   normalizePromptCache,
   validateModelForProvider,
@@ -1068,7 +1070,7 @@ export class Agent {
         lmStarted(lmCid, parentCorrelationId, {
           model: this.modelName,
           provider,
-          messages: request.messages ?? [],
+          messages: (request.messages ?? []).map(messageWithoutProviderData),
           systemPrompt: request.systemPrompt,
           toolsCount: toolDefs.length,
           temperature: request.config?.temperature,
@@ -1265,7 +1267,7 @@ export class Agent {
             model: this.modelName,
             provider,
             output: response.text,
-            toolCalls: response.toolCalls ?? null,
+            toolCalls: response.toolCalls ? callsWithoutProviderData(response.toolCalls) : null,
             citations: response.citations,
             inputTokens: usage?.promptTokens ?? 0,
             outputTokens: usage?.completionTokens ?? 0,
@@ -1349,7 +1351,7 @@ export class Agent {
           lmStarted(lmCid, parentCid, {
             model,
             provider,
-            messages: reqAny.messages ?? [],
+            messages: (reqAny.messages ?? []).map(messageWithoutProviderData),
             systemPrompt: reqAny.systemPrompt ?? reqAny.system_prompt,
             toolsCount: toolDefs.length,
             temperature: reqAny.config?.temperature,
@@ -1428,7 +1430,7 @@ export class Agent {
             model,
             provider,
             output: response.text ?? '',
-            toolCalls: response.toolCalls ?? null,
+            toolCalls: response.toolCalls ? callsWithoutProviderData(response.toolCalls) : null,
             citations: response.citations,
             inputTokens: usage?.promptTokens ?? 0,
             outputTokens: usage?.completionTokens ?? 0,
