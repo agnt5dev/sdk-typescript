@@ -77,7 +77,9 @@ function itemAt(value: unknown, path: Path): unknown {
 
 /** Whether giving it other contents only does that. An accessor would run code, and a frozen object refuses. */
 function canBeEdited(container: Container): boolean {
+  // A list's length isn't among its keys.
   return Object.isExtensible(container)
+    && (!Array.isArray(container) || Object.getOwnPropertyDescriptor(container, 'length')!.writable === true)
     && Object.keys(container).every(key => Object.getOwnPropertyDescriptor(container, key)?.writable);
 }
 
@@ -89,8 +91,11 @@ export class HeldObjects {
   /** A list's items, or an object's keys, each with what is under it. A large state has many of them, so they are kept flat. */
   private readonly held = new Map<object, unknown[]>();
   private places?: Map<object, Place>;
+  /** The JSON of a value that isn't a list or an object of keys, such as a date. */
+  private readonly json?: string;
 
   constructor(readonly value: object) {
+    if (!isContainer(value)) this.json = toJson(value);
     const found: Container[] = isContainer(value) ? [value] : [];
     for (const container of found) {
       if (this.held.has(container)) continue;
@@ -104,6 +109,7 @@ export class HeldObjects {
 
   /** Whether anything in the value was edited since. */
   hasChanged(): boolean {
+    if (!isContainer(this.value)) return toJson(this.value) !== this.json;
     for (const [container, contents] of this.held) if (!holds(container as Container, contents)) return true;
     return false;
   }

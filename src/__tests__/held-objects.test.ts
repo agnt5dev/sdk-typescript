@@ -261,6 +261,19 @@ describe('values that only JavaScript has', () => {
     expect(value.items).toBe(own.items);
   });
 
+  it('replaces a list whose length is read-only', async () => {
+    const make = () => Object.defineProperty([1], 'length', { writable: false });
+    const { own, value } = await afterSkipping(make, log => { log[0] = 2; });
+    expect(value).toEqual([2]);
+    expect(own).toEqual([1]);
+  });
+
+  it('records a date that a step changed in place, as its text', async () => {
+    const { value, change } = await afterSkipping(() => new Date(0), date => { date.setTime(1000); });
+    expect(change).toEqual({ key: 'log', at: expect.any(Number), value: '1970-01-01T00:00:01.000Z' });
+    expect(value).toBe('1970-01-01T00:00:01.000Z');
+  });
+
   it('keeps a list inside an object that it has to replace', async () => {
     const { own, value } = await afterSkipping(
       () => ({ config: Object.freeze({ tags: [] as string[] }), n: 0 }), log => { log.config.tags.push('a'); log.n = 1; });
