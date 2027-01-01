@@ -28,14 +28,16 @@ interface Work {
   names: string[];
   /** What each of them was called with. */
   args: string[];
-  /** Only the model of an agent reads the answer. */
-  forModel: boolean;
+  /** The innermost is a tool that an agent's model called. */
+  byAgent: boolean;
+  /** Only the model reads the answer. Gets `told` when the answer is a sentence about another question. */
+  forModel?: { told: boolean };
 }
 
 const works = new AsyncLocalStorage<Work>();
 
 /** Run a tool call or a step that may ask, so its questions are known as its own. */
-export function runInWork<T>(name: string, args: unknown, run: () => T, options: { agent?: string; forModel?: boolean } = {}): T {
+export function runInWork<T>(name: string, args: unknown, run: () => T, agent?: string): T {
   const outer = works.getStore();
   let encoded: string;
   try {
@@ -44,10 +46,22 @@ export function runInWork<T>(name: string, args: unknown, run: () => T, options:
     encoded = 'not JSON';
   }
   return works.run({
-    names: [...(outer?.names ?? []), ...(options.agent === undefined ? [] : [`agent ${options.agent}`]), name],
+    names: [...(outer?.names ?? []), ...(agent === undefined ? [] : [`agent ${agent}`]), name],
     args: [...(outer?.args ?? []), encoded],
-    forModel: options.forModel ?? false,
+    byAgent: agent !== undefined,
   }, run);
+}
+
+/**
+ * Ask from a built-in tool. Called by an agent, it may get a sentence that says
+ * what the person was asked instead of an answer, and `told` is then true. Code
+ * that decides by the answer must not take it for one.
+ */
+export async function askForTool<T>(ask: () => Promise<T>): Promise<{ answer: T; told: boolean }> {
+  const work = works.getStore();
+  if (!work?.byAgent) return { answer: await ask(), told: false };
+  const forModel = { told: false };
+  return { answer: await works.run({ ...work, forModel }, ask), told: forModel.told };
 }
 
 interface Identity {
@@ -218,6 +232,7 @@ export class Questions {
         // pause. It is told what was asked, so it can't take the answer for
         // one to its new words, and the person isn't asked again.
         this.used.add(told);
+        work!.forModel!.told = true;
         const answer = this.answers.get(told)!;
         const reply = answer === null ? 'skipped it' : `answered ${JSON.stringify(answer)}`;
         return { answered: true, answer: `The user was asked ${JSON.stringify(this.asked.get(told)!.text)} and ${reply}.` };

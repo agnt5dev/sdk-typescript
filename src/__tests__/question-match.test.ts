@@ -20,17 +20,23 @@ afterEach(() => { vi.restoreAllMocks(); });
 const branch = (ctx: any, name: string, ms: number, question: string) =>
   ctx.step(name, () => wait(ms)).then(() => ctx.waitForUser(question));
 
-/** An agent's own model, which is called again after each pause. `reply` gets what its tools returned. */
+/**
+ * An agent's own model, which is called again after each pause. `reply` gets
+ * what its tools returned. Its calls keep their ids: on a worker, a call with a
+ * new id is a new call, and runs again.
+ */
 function agent(name: string, tools: any[], reply: (results: string[]) => any): Agent {
   return new Agent({
     name, instructions: 'Ask.', tools,
     model: {
       generate: async (request: any) => {
-        const answer = reply(request.messages.filter((message: any) => message.toolCallId).map((message: any) => message.content));
+        const results = request.messages.filter((message: any) => message.toolCallId).map((message: any) => message.content);
+        const done = results.length;
+        const answer = reply(results);
         return typeof answer === 'string'
           ? { text: answer, finishReason: 'stop' }
           : { text: '', finishReason: 'tool_calls', toolCalls: answer.map((call: any, index: number) => ({
-            id: `call-${index}-${Math.random()}`, name: call[0], arguments: JSON.stringify(call[1]),
+            id: `call-${done + index}`, name: call[0], arguments: JSON.stringify(call[1]),
           })) };
       },
     } as any,
@@ -296,6 +302,83 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     expect(refund).toContain('did not run');
     expect(paid.filter(order => order === 'refund')).toEqual([]);
     expect(paid.length).toBeLessThanOrEqual(1);
+  });
+
+  /** Pays what the model asks for, one list of calls per pass, and says what the model was told. */
+  const payer = (calls: string[][], body?: (ctx: any, result: string) => Promise<unknown>) => {
+    const paid: string[] = [];
+    tool('pay', { description: 'Pay', confirmation: true }, async (_ctx: any, args: any) => {
+      paid.push(args.order);
+      return `paid ${args.order}`;
+    });
+    const run = start(async (ctx, pass) => {
+      const orders = calls[Math.min(pass, calls.length) - 1];
+      const { output } = await agent('payer', [ToolRegistry.get('pay')!], results => (
+        results.length < orders.length ? [['pay', { order: orders[results.length] }]] : results.join(' | ')
+      )).run('Go', ctx as any);
+      return body ? body(ctx, output) : output;
+    });
+    run.answer = () => 'approve';
+    return { run, paid };
+  };
+
+  it('never runs an agent\'s call on the approval of another one, and asks once', async () => {
+    const { run, paid } = payer([['one'], ['two'], ['three']]);
+
+    const output = await run.output();
+
+    expect(output).toMatch(/^"The user was asked .*one.* and answered .*approve.*\. This call is a different one, so it did not run\."$/);
+    expect(run.asked).toHaveLength(1);
+    expect(paid).toEqual([]);
+  });
+
+  it('runs an approved call once when the model goes back to it', async () => {
+    const { run, paid } = payer([['one'], ['two'], ['one'], ['one']],
+      async (ctx, result) => [result, await ctx.waitForUser('Ready?'), await ctx.waitForUser('Sure?')]);
+
+    const [result] = await run.output();
+
+    expect(result).toContain('paid one');
+    expect(paid).toEqual(['one']);
+    expect(run.asked.map(asked => asked.question.split('\n')[0])).toEqual(['Allow `pay` to run?', 'Ready?', 'Sure?']);
+  });
+
+  it('asks for a later call of the same pass by itself', async () => {
+    const { run, paid } = payer([['one'], ['two', 'three']]);
+
+    const output = await run.output();
+
+    expect(output).toContain('This call is a different one');
+    expect(output).toContain('paid three');
+    expect(paid).toEqual(['three']);
+    expect(run.asked).toHaveLength(2);
+    expect(run.asked[1].question).toContain('three');
+  });
+
+  it('stops when the workflow\'s own code changes what it asks approval for', async () => {
+    const paid: string[] = [];
+    const pay = tool('pay', { description: 'Pay', confirmation: true }, async (_ctx: any, args: any) => { paid.push(args.to); }) as any;
+    const run = start(async (ctx, pass) => pay(ctx, { to: ['Ann', 'Bob', 'Cid'][pass - 1] }));
+    run.answer = () => 'approve';
+
+    await expect(run.output()).rejects.toThrow('the question at place 0');
+    expect(paid).toEqual([]);
+  });
+
+  it('asks again when a tool of your own, called by an agent, asks with other words', async () => {
+    const gated: unknown[] = [];
+    let calls = 0;
+    tool('gate', { description: 'Gate', durable: false }, async (ctx: any) => {
+      gated.push(await ctx.waitForUser(`Let ${['Ann', 'Bob', 'Bob'][calls++]} in?`));
+      return 'done';
+    });
+    const run = start(async ctx => (await agent('helper', [ToolRegistry.get('gate')!],
+      results => (results.length === 0 ? [['gate', {}]] : 'done')).run('Go', ctx as any)).output);
+
+    await run.output();
+
+    expect(run.questions).toEqual(['Let Ann in?', 'Let Bob in?']);
+    expect(gated).toEqual([to('Let Bob in?')]);
   });
 
   it('goes on with a run that paused on a version that saved no questions', async () => {

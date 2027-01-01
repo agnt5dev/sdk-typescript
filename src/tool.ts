@@ -26,7 +26,7 @@ import {
 } from './activation.js';
 import type { ActivationDecision } from './activation.js';
 import { normalizeStepInput } from './step-input.js';
-import { runInWork } from './questions.js';
+import { askForTool, runInWork } from './questions.js';
 import { inWorkflowStep } from './step-scope.js';
 import type { NestedAgent } from './tool-calls.js';
 
@@ -155,8 +155,7 @@ export class Tool<TInput = any, TOutput = any> {
     options?: ToolInvokeOptions,
   ): Promise<TOutput> {
     return runInWork(
-      `tool ${this.name}`, args, () => this.invokeAsked(ctx, args, stableKey, options),
-      { agent: options?.agent, forModel: options?.agent !== undefined && this.waitsForUser },
+      `tool ${this.name}`, args, () => this.invokeAsked(ctx, args, stableKey, options), options?.agent,
     );
   }
 
@@ -294,13 +293,16 @@ export class Tool<TInput = any, TOutput = any> {
     confirmationCounts.set(ctx, ordinal + 1);
     const key = String(ordinal);
     const approvedProposal = await step.call(ctx, 'confirm', () => proposal, { key });
-    const decision = await waitForUser.call(ctx, question, {
+    const { answer: decision, told } = await askForTool(() => waitForUser.call(ctx, question, {
       inputType: 'approval',
       options: [
         { id: 'approve', label: 'Approve' },
         { id: 'reject', label: 'Reject' },
       ],
-    });
+    }));
+    // The person decided on a call with other arguments, which the model made
+    // before the pause.
+    if (told) return `${decision} This call is a different one, so it did not run.`;
     // Older Studio versions answer approval pauses with "approved".
     if (typeof decision !== 'string' || !['approve', 'approved'].includes(decision.trim().toLowerCase())) {
       return `The user rejected the call to '${this.name}', so it did not run.`;
@@ -562,7 +564,7 @@ export class AskUserTool extends Tool<{ question: string }, string | null> {
       async (_ctx: Context, args: any) => {
         const question = typeof args === 'string' ? args : args.question;
         requirePauseBoundary('ask_user', 'AskUserTool');
-        return wfContext.waitForUser(question, { inputType: 'text' });
+        return (await askForTool(() => wfContext.waitForUser(question, { inputType: 'text' }))).answer;
       },
       {
         inputSchema: {
@@ -613,13 +615,13 @@ export class RequestApprovalTool extends Tool<{ action: string; details?: string
         }
         question += '\n\nDo you approve?';
         requirePauseBoundary('request_approval', 'RequestApprovalTool');
-        return wfContext.waitForUser(question, {
+        return (await askForTool(() => wfContext.waitForUser(question, {
           inputType: 'approval',
           options: [
             { id: 'approve', label: 'Approve' },
             { id: 'reject', label: 'Reject' },
           ],
-        });
+        }))).answer;
       },
       {
         inputSchema: {
