@@ -155,6 +155,7 @@ describe('the runs shared with the Python SDK', () => {
     const withHeld = (value: any): any => {
       if (value === null || typeof value !== 'object') return value;
       if ('$held' in value) return held.get(value.$held);
+      if ('$copy' in value) return [...held.get(value.$copy), ...value.and];
       return Array.isArray(value) ? value.map(withHeld) : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withHeld(item)]));
     };
     const within = <T>(name: string | undefined, act: () => T): T => {
@@ -268,10 +269,79 @@ describe('values that only JavaScript has', () => {
     expect(own).toEqual([1]);
   });
 
-  it('records a date that a step changed in place, as its text', async () => {
+  it('gives a date that a step changed in place the new time', async () => {
     const { value, change } = await afterSkipping(() => new Date(0), date => { date.setTime(1000); });
     expect(change).toEqual({ key: 'log', at: expect.any(Number), value: '1970-01-01T00:00:01.000Z' });
-    expect(value).toBe('1970-01-01T00:00:01.000Z');
+    expect(value).toEqual(new Date(1000));
+  });
+
+  it.each<[string, (job: any, set: (value: unknown) => void) => void]>([
+    ['edits the object around it', job => { job.due = new Date(1000); }],
+    ['sets a copy of that object', (job, set) => set({ ...job, due: new Date(1000) })],
+    ['sets a new object', (_job, set) => set({ due: new Date(1000), list: [{ at: new Date(2000) }], text: 'none' })],
+  ])('has a date where the held value has one, when a step %s', async (_name, change) => {
+    const make = () => ({ due: new Date(0), list: [{ at: new Date(2000) }], text: 'none' });
+    const first = new Worker();
+    first.set('job', make());
+    const record = await first.step('edit', () => change(first.get('job'), value => first.set('job', value)));
+    const next = new Worker();
+    next.set('job', make());
+    await next.reach('edit', record);
+    expect(next.get('job')).toEqual({ due: new Date(1000), list: [{ at: new Date(2000) }], text: 'none' });
+  });
+
+  it('leaves a text that a step put in the place of a date', async () => {
+    const { value } = await afterSkipping(() => ({ due: new Date(0) as unknown }), job => { job.due = '1970-01-01'; });
+    expect(value).toEqual({ due: '1970-01-01' });
+  });
+
+  it.each<[string, () => unknown, (value: any) => unknown]>([
+    ['a Map', () => new Map([['a', 1]]), value => new Map(value)],
+    ['an object with a Set in it', () => ({ seen: new Set([1]) }), value => ({ ...value, more: true })],
+    ['an object with a function in it', () => ({ format: () => 'x' }), value => ({ ...value, more: true })],
+  ])("keeps the workflow's own %s that it set again, and warns", async (_name, make, change) => {
+    const first = new Worker();
+    first.set('log', make());
+    const record = await first.step('edit', () => first.set('log', change(first.get('log'))));
+    const through = JSON.parse(JSON.stringify(first.recovery.through()));
+    for (const saved of [undefined, { state: JSON.parse(JSON.stringify(Object.fromEntries(first.state))), through }]) {
+      const next = new Worker(saved);
+      const own = make();
+      next.set('log', own);
+      await next.reach('edit', record);
+      expect(next.get('log')).toBe(own);
+      expect(next.warnings).toEqual([expect.stringContaining('JSON can\'t hold')]);
+      expect(next.warnings[0]).not.toContain('log');
+    }
+  });
+
+  it("can't bring back such a value when the workflow didn't set it again", async () => {
+    const first = new Worker();
+    const record = await first.step('edit', () => first.set('log', new Map()));
+    const next = new Worker();
+    await next.reach('edit', record);
+    expect(() => next.get('log')).toThrow(StateLoadError);
+  });
+
+  it.each<[string, () => any]>([
+    ['a getter', () => Object.defineProperty({ n: 0 }, 'total', { enumerable: true, get: () => { throw new Error('no total'); } })],
+    ['a nested getter', () => ({ n: 0, inside: [Object.defineProperty({}, 'total', { enumerable: true, get: () => { throw new Error('no total'); } })] })],
+    ['a proxy', () => new Proxy({ n: 0 }, { ownKeys: () => { throw new Error('no keys'); } })],
+  ])("goes on when %s in a value throws, and warns once", async (_name, make) => {
+    const worker = new Worker();
+    const value = make();
+    worker.set('log', value);
+    worker.set('ok', { n: 0 });
+    for (const name of ['one', 'two']) {
+      const record = await worker.step(name, () => { worker.get('log').n += 1; worker.get('ok').n += 1; });
+      expect(read(record).changes.map((change: any) => change.key)).toEqual(['ok']);
+    }
+    expect(worker.get('log')).toBe(value);
+    expect(worker.warnings).toEqual([expect.stringContaining('can\'t be compared')]);
+    const next = new Worker();
+    next.set('log', value);
+    await next.reach('edit', bytes({ cleared_at: null, changes: [{ key: 'log', at: 5, value: { n: 2 }, edited: [[[], []]] }] }));
+    expect(next.get('log')).toEqual({ n: 2 });
   });
 
   it('keeps a list inside an object that it has to replace', async () => {

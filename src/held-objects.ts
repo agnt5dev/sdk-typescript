@@ -30,7 +30,7 @@ export function isObject(value: unknown): value is object {
   return typeof value === 'object' && value !== null;
 }
 
-function isContainer(value: unknown): value is Container {
+export function isContainer(value: unknown): value is Container {
   if (!isObject(value)) return false;
   if (Array.isArray(value)) return true;
   // The first check is only the faster one, for most objects.
@@ -75,6 +75,13 @@ function itemAt(value: unknown, path: Path): unknown {
   return item;
 }
 
+const isDate = (value: object) => Object.prototype.toString.call(value) === '[object Date]';
+
+/** Whether it is what a date's JSON says. */
+function isDateText(value: unknown): value is string {
+  return typeof value === 'string' && !Number.isNaN(Date.parse(value)) && new Date(value).toJSON() === value;
+}
+
 /** Whether giving it other contents only does that. An accessor would run code, and a frozen object refuses. */
 function canBeEdited(container: Container): boolean {
   // A list's length isn't among its keys.
@@ -92,9 +99,27 @@ export class HeldObjects {
   private readonly held = new Map<object, unknown[]>();
   private places?: Map<object, Place>;
   /** The JSON of a value that isn't a list or an object of keys, such as a date. */
-  private readonly json?: string;
+  private json?: string;
+  /** Code in the value, such as a getter, threw while it was compared. It then counts as unchanged. */
+  private isBroken = false;
 
-  constructor(readonly value: object) {
+  /** `onBroken` is told once when the value can't be compared. */
+  constructor(readonly value: object, private readonly onBroken: () => void = () => {}) {
+    this.unlessBroken(() => this.look(value), undefined);
+  }
+
+  private unlessBroken<T>(compare: () => T, otherwise: T): T {
+    if (this.isBroken) return otherwise;
+    try {
+      return compare();
+    } catch {
+      this.isBroken = true;
+      this.onBroken();
+      return otherwise;
+    }
+  }
+
+  private look(value: object): void {
     if (!isContainer(value)) this.json = toJson(value);
     const found: Container[] = isContainer(value) ? [value] : [];
     for (const container of found) {
@@ -109,9 +134,11 @@ export class HeldObjects {
 
   /** Whether anything in the value was edited since. */
   hasChanged(): boolean {
-    if (!isContainer(this.value)) return toJson(this.value) !== this.json;
-    for (const [container, contents] of this.held) if (!holds(container as Container, contents)) return true;
-    return false;
+    return this.unlessBroken(() => {
+      if (!isContainer(this.value)) return toJson(this.value) !== this.json;
+      for (const [container, contents] of this.held) if (!holds(container as Container, contents)) return true;
+      return false;
+    }, false);
   }
 
   /**
@@ -125,6 +152,23 @@ export class HeldObjects {
    * value itself always, unless the step set it.
    */
   keptIn(now: object, isSet: boolean): Edited {
+    return this.unlessBroken(() => this.findKept(now, isSet), []);
+  }
+
+  /** Whether one of the lists and objects is in `value`, as in a copy. */
+  hasPartOf(value: unknown): boolean {
+    return this.unlessBroken(() => {
+      const found = new Set([value]);
+      for (const item of found) {
+        if (!isContainer(item)) continue;
+        if (this.held.has(item)) return true;
+        for (const key of keysOf(item)) if (isObject(itemOf(item, key))) found.add(itemOf(item, key));
+      }
+      return false;
+    }, false);
+  }
+
+  private findKept(now: object, isSet: boolean): Edited {
     const places = this.places ??= this.findPlaces();
     const found: Array<Kept | undefined> = [];
     /** Where the visit is. */
@@ -220,33 +264,41 @@ function holds(container: Container, contents: unknown[]): boolean {
  * The value that `value`, read from JSON, stands for, with the lists and objects
  * of the held one that a step kept. Each of them gets what `value` has in its
  * place. Returns `held` when the step kept the value itself, and else a new one.
+ * JSON makes a text of a date, so a text that is one becomes a date again where
+ * the held value has a date.
  */
-export function editInPlace(held: object, value: object, edited: Edited): object {
+export function editInPlace(held: unknown, value: unknown, edited: Edited): unknown {
   // All of them first, because the edits move them.
   const named = new Map<string, unknown>();
   for (const each of edited) if (each) named.set(JSON.stringify(each[0]), each[1] === null ? undefined : itemAt(held, each[1]));
   const othersAreNew = edited[edited.length - 1] === null;
   const edits: Array<() => void> = [];
 
-  const build = (item: unknown, path: Path, around: Container | undefined): unknown => {
-    const key = path[path.length - 1];
-    const was = around && key !== undefined && has(around, key) ? itemOf(around, key) : undefined;
-    // A date stays one, though JSON makes it a text.
-    if (!isContainer(item)) return isObject(was) && !isContainer(was) && sameJson(was, item) ? was : item;
+  const partOf = (value: unknown, key: string | number) => isContainer(value) && has(value, key) ? itemOf(value, key) : undefined;
+  /** `was` is what the held list or object around it had there, and `beside` what the held value has at the same path. */
+  const build = (item: unknown, path: Path, was: unknown, beside: unknown, isInNew: boolean): unknown => {
+    if (!isContainer(item)) {
+      if (!isObject(was) || isContainer(was)) return item;
+      return sameJson(was, item) ? was : isDate(was) && isDateText(item) ? new Date(item) : item;
+    }
     const name = JSON.stringify(path);
-    const same = named.has(name) ? named.get(name) : around && !othersAreNew ? itemAt(held, path) : undefined;
+    const same = named.has(name) ? named.get(name) : isInNew || othersAreNew ? undefined : beside;
     let own = sameKind(same, item) ? same as Container : undefined;
     if (own && !canBeEdited(own)) {
       if (sameJson(own, item)) return own;
       own = undefined;
     }
     const target: Container = own ?? (Array.isArray(item) ? [] : {});
-    const contents = new Map(keysOf(item).map(each => [each, build(itemOf(item, each), [...path, each], own)]));
+    const contents = new Map(keysOf(item).map(key => {
+      const now = partOf(beside, key);
+      // A new one had nothing before, so what is in it goes by its path.
+      return [key, build(itemOf(item, key), [...path, key], own ? partOf(own, key) : now, now, !own)];
+    }));
     edits.push(() => fill(target, contents));
     return target;
   };
 
-  const built = build(value, [], undefined) as object;
+  const built = build(value, [], held, held, true);
   for (const edit of edits) edit();
   return built;
 }

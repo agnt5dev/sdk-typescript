@@ -253,15 +253,14 @@ describe('a stream whose callback changes the state', () => {
     expect(await run({})).toEqual(['one two', 'one two']);
   });
 
-  it('beside a step that changed the same key is no worse than without the recovery', async () => {
+  it('beside a step that set another list for the same key is the same as without the recovery', async () => {
     const run = (options: RunOptions) => aroundQuestion(async ctx => {
       await ctx.set('lines', []);
       const streamed = ask(text => { void ctx.get('lines').then((lines: string[]) => { lines.push(text); }); });
       await Promise.all([streamed, ctx.step('beside', async () => { await streamed; await ctx.set('lines', ['beside']); return null; })]);
     }, 'lines', options);
     expect((await run({ recovers: false }))[1]).toEqual(['one two']);
-    // The callback runs again beside the finished step, and can come after it.
-    expect((await run({}))[1]).toEqual(['beside', 'one two']);
+    expect((await run({}))[1]).toEqual(['one two']);
   });
 });
 

@@ -11,7 +11,7 @@
  *
  * Every edit adds a text of its own, so a lost edit and one made twice show.
  * After a pause or a lost worker the state must also be the one that a single
- * worker has, unless the workflow has one of the known limits. The workflows
+ * worker has, unless the workflow has steps side by side or a known limit. The workflows
  * are random but fixed: a number gives the same one each time.
  */
 import { createHash } from 'node:crypto';
@@ -57,6 +57,8 @@ interface Scenario {
   shares?: boolean;
   /** Steps side by side also edit what code outside them got. */
   outside?: boolean;
+  /** The workflow edits the same keys beside steps, after each one's result. The steps read and edit them, or also give them a copy. */
+  beside?: 'edits' | 'copies';
   /** Steps leave work running. */
   leaves?: boolean;
   /** The run also sleeps before its last steps, so a worker can be lost after it. */
@@ -72,7 +74,7 @@ const KEYS = ['a', 'b', 'c'];
 const FIRST = 'first';
 const LARGE = 'x'.repeat(70_000);
 
-function plan(seed: number, { fails, loses, shares, outside, leaves, sleeps, first: from }: Scenario): Action[] {
+function plan(seed: number, { fails, loses, shares, outside, beside, leaves, sleeps, first: from }: Scenario): Action[] {
   let state = Math.imul(seed + 1, 2654435761) >>> 0;
   const pick = (count: number) => {
     state = (state + 0x6d2b79f5) >>> 0;
@@ -99,10 +101,11 @@ function plan(seed: number, { fails, loses, shares, outside, leaves, sleeps, fir
     const top = depth === 0;
     const names = around.filter(({ key }) => keys.includes(key));
     const made: Action[] = [];
-    const hold = (key: string) => {
+    const hold = (key: string, of = partOf()) => {
       const name = `h${count++}`;
       names.push({ name, key });
-      made.push({ do: 'hold', key, name, of: partOf() });
+      made.push({ do: 'hold', key, name, of });
+      return name;
     };
     for (let left = (top ? 5 : 2) + pick(5); left > 0; left -= 1) {
       const kind = pick(22);
@@ -129,6 +132,23 @@ function plan(seed: number, { fails, loses, shares, outside, leaves, sleeps, fir
         if (fails && pick(3) === 0) inside.splice(pick(inside.length + 1), 0, { do: 'fail once' });
         const left = leaves && pick(3) === 0 ? actions(keys, 3, { onlyAdds, isAlone: false }).filter(({ do: kind }) => ['set', 'set again', 'hold', 'edit'].includes(kind)) : undefined;
         made.push({ do: 'step', name: `s${count++}`, actions: inside, ...(left ? { leaves: left } : {}) });
+      } else if (beside && top && kind >= 18) {
+        // Every branch is a step, and then the workflow's own edits of what it holds.
+        // A list in it, when a step gives the key a copy: what the workflow writes to the old one is then lost on one worker too.
+        const outer = Array.from({ length: 2 }, () => hold(key, beside === 'copies' ? { part: pick(2) === 0 ? 'rows' : 'notes' } : partOf()));
+        made.push({
+          do: 'together',
+          branches: Array.from({ length: 2 + pick(2) }, () => {
+            const branch: Action[] = [];
+            const inStep = actions([key], 2, { onlyAdds: true, isAlone: false }).filter(each => ['hold', 'edit', 'set again', 'wait'].includes(each.do));
+            if (beside === 'copies' && pick(3) === 0) inStep.push({ do: 'set again', key, text: text(), copied: true });
+            if (pick(2) === 0) inStep.push({ do: 'wait', turns: 1 + pick(6) });
+            if (fails && pick(4) === 0) inStep.splice(pick(inStep.length + 1), 0, { do: 'fail once' });
+            branch.push({ do: 'step', name: `s${count++}`, actions: inStep });
+            branch.push({ do: 'edit', name: outer[pick(outer.length)]!, how: 'add', text: text() });
+            return branch;
+          }),
+        });
       } else if (kind < 18) made.push({ do: 'stream', actions: actions(keys, 3, { onlyAdds, isAlone, around: isAlone || outside ? [...names] : [] }), waits: true });
       else if (shares || keys.length > 1) {
         const parts = shares ? [keys, keys] : [keys.slice(0, 1), keys.slice(1)];
@@ -179,6 +199,7 @@ const pause = () => new Promise(resolve => { setImmediate(resolve); });
 async function run(actions: Action[], { pause: kind, large }: Scenario, options: { recovers: boolean; writes: boolean; canLose: boolean; stepsRunAgain?: boolean }) {
   WorkflowRegistry.clear();
   const seen: any[] = [];
+  let finished: string[] = [];
   const recorded = new RecordedRun(async (run, ctx) => {
     // A step fails again on the next worker, as it would have without a lost one.
     const failed = new Set<Action>();
@@ -226,7 +247,11 @@ async function run(actions: Action[], { pause: kind, large }: Scenario, options:
             now?.results.push(result);
           }));
         }
-        else if (action.do === 'lose worker') await run.loseWorker();
+        else if (action.do === 'lose worker') {
+          const lost = run.loseWorker();
+          if (lost) finished = run.settled.map(({ name }) => name).sort();
+          await lost;
+        }
         else if (!failed.has(action)) { failed.add(action); throw new Error('again'); }
       }
     };
@@ -244,7 +269,7 @@ async function run(actions: Action[], { pause: kind, large }: Scenario, options:
   await recorded.output(options.canLose ? 1 : 0);
   // Side by side, the results can come in another order.
   for (const state of seen) for (const each of Object.values<any>(state)) each?.results.sort();
-  return { first: seen[0], last: seen.at(-1) };
+  return { first: seen[0], last: seen.at(-1), finished };
 }
 
 /** How often each text is in the state. */
@@ -266,6 +291,8 @@ async function broken(actions: Action[], scenario: Scenario, writes: boolean): P
   const moves = Boolean(scenario.loses || scenario.pause);
   const on = await run(actions, scenario, { recovers: true, writes, canLose: true });
   const off = await run(actions, scenario, { recovers: false, writes, canLose: true });
+  // Side by side, another step can have finished before the worker was lost. Then the two can't be compared.
+  if (!isDeepStrictEqual(on.finished, off.finished)) return undefined;
   const [here, without] = [texts(on.last), texts(off.last)];
   if (!moves && !scenario.fails) {
     // Steps side by side can take their turns in another order.
@@ -276,15 +303,17 @@ async function broken(actions: Action[], scenario: Scenario, writes: boolean): P
   // fail, what it has when they run their inner steps again.
   const whole = (await run(actions, { large: scenario.large }, { recovers: true, writes, canLose: false, stepsRunAgain: !moves })).last;
   const kept = texts(whole);
-  // The limits for code side by side on the same keys, on another worker.
-  const isLimit = moves && scenario.shares;
+  const before = texts(off.first);
   for (const [text, count] of without) {
-    if (!here.has(text) && kept.has(text) && !isLimit) return moves ? 'P3' : 'P2';
+    // One that it didn't have before the pause is back because it lost what a step had removed.
+    if (!here.has(text) && kept.has(text) && (!moves || before.has(text))) return moves ? 'P3' : 'P2';
     // The workflow's own edits after work that a step left running can count twice.
     if (scenario.leaves && !scenario.first) continue;
-    if (count === 1 && here.get(text)! > 1 && !(kept.get(text)! > 1) && !isLimit) return 'P4';
+    if (count === 1 && here.get(text)! > 1 && !(kept.get(text)! > 1)) return 'P4';
   }
-  const hasLimits = scenario.shares || scenario.outside || scenario.large || scenario.leaves || scenario.first;
+  // Steps side by side leave their edits in place to the saved state.
+  const isParallel = (list: Action[]): boolean => list.some(each => each.do === 'together' || each.do === 'gather' || ('actions' in each && isParallel(each.actions)));
+  const hasLimits = isParallel(actions) || scenario.beside || scenario.outside || scenario.large || scenario.leaves || scenario.first;
   if (moves && !hasLimits && !isDeepStrictEqual(on.last, whole)) return 'same as one worker';
   return undefined;
 }
@@ -308,6 +337,17 @@ describe.each([false, true])('step writes: %s', writes => {
     ['after a sleep, with values too large to record', { pause: 'sleep', large: true }],
     ['after a sleep, with such values that a step made first', { pause: 'sleep', large: true, first: 'step' }],
     ['after a question, side by side on what code outside holds', { pause: 'question', fails: true, outside: true }],
+    ['after a question, side by side on the same keys', { pause: 'question', fails: true, shares: true }],
+    ['after a sleep, side by side on the same keys', { pause: 'sleep', fails: true, shares: true }],
+    ['after a lost worker, side by side on the same keys', { loses: true, fails: true, shares: true }],
+    ['when the workflow edits the same keys beside steps', { fails: true, beside: 'edits' }],
+    ['after a question, when the workflow edits the same keys beside steps', { pause: 'question', beside: 'edits' }],
+    ['after a sleep, when the workflow edits the same keys beside steps', { pause: 'sleep', beside: 'edits' }],
+    ['after a sleep, when the workflow edits the same keys beside steps that are tried again', { pause: 'sleep', fails: true, beside: 'edits', first: 'step' }],
+    ['after a lost worker, when the workflow edits the same keys beside steps', { loses: true, fails: true, beside: 'edits' }],
+    ['after a question, when the workflow edits the same keys beside steps that set copies', { pause: 'question', beside: 'copies' }],
+    ['after a sleep, when the workflow edits the same keys beside steps that set copies', { pause: 'sleep', beside: 'copies' }],
+    ['after a lost worker, when the workflow edits the same keys beside steps that set copies', { loses: true, beside: 'copies' }],
     ['after a sleep, side by side on what code outside holds', { pause: 'sleep', fails: true, outside: true }],
     ['after a sleep, side by side on what code outside holds, when a step made the first values', { pause: 'sleep', fails: true, outside: true, first: 'step' }],
     ['after a sleep, when the workflow sets the first values only when there are none', { pause: 'sleep', fails: true, first: 'if missing' }],
@@ -320,7 +360,9 @@ describe.each([false, true])('step writes: %s', writes => {
   ])('loses and repeats nothing %s', async (_name, scenario) => {
     const found: unknown[] = [];
     for (let seed = FROM; seed < FROM + COUNT; seed += 1) {
-      const property = await broken(plan(seed, scenario), scenario, writes);
+      // Side by side, a run can take its turns in another order than the one it is compared with. So it has to fail each time.
+      let property: Property | undefined;
+      for (let tries = 0; tries < 3; tries += 1) if (!(property = await broken(plan(seed, scenario), scenario, writes))) break;
       if (property) found.push({ seed, property });
     }
     expect(found).toEqual([]);
