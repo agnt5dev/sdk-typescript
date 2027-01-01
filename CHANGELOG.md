@@ -35,6 +35,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- On Node 20 and 22, a worker no longer gets slower with each run that uses steps or calls a function in a workflow. Every such run left something behind that Node then visited for each promise, until the worker restarted.
 - Messages that `ConversationMemory.add` adds at the same time in one process are all kept, and so are keys that `StateManager.set` sets at the same time. One could replace the other, which tool calls that run together make likelier.
 - Calls that overlap on a `Sandbox` with a provider share one instance. Each call made before the first instance had started made its own, and `close()` destroyed only the last. `close()` also destroys an instance that is still starting.
 - On edge runtimes, a model keeps its reasoning between the steps of an agent's tool loop. Claude's thinking and OpenAI's reasoning now go back to the model with the result of the call they led to. Before, they were dropped, so the model started each step without the reasoning behind its last call. The earlier reasoning counts as input tokens. It is left out when the recorded reply, with the provider's full response, would pass 224 KiB. A run started on an older version resumes as it would have there.
