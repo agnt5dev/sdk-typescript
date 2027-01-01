@@ -293,6 +293,14 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     expect(run.asked).toHaveLength(3);
   });
 
+  it('knows a printed date again from another time zone', async () => {
+    const run = start(async (ctx, pass) => ctx.waitForUser(pass === 1
+      ? 'Close Fri Jan 01 2027 11:00:00 GMT+0100 (Central European Standard Time)?' : 'Close 2027-01-01T10:00:00.000Z?', APPROVAL as any));
+
+    await run.output();
+    expect(run.asked).toHaveLength(1);
+  });
+
   it.each([
     ['Close id=0?', "Close {'id': 0}?"],
     ['Close (1, 2)?', 'Close [1, 2]?'],
@@ -311,7 +319,9 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     ['the sign', 'Pay -5?', 'Pay 5?'],
     ['the decimal point', 'Pay 1.5?', 'Pay 15?'],
     ['the order', 'Move 1, 2?', 'Move 2, 1?'],
-    ['the instant of a date', `Close ${new Date(DAY)}?`, `Close ${new Date(DAY + 1000).toISOString()}?`],
+    ['the day of a date', 'Close Fri Jan 01 2027 10:00:00 GMT+0000 (Coordinated Universal Time)?', 'Close 2027-01-02T10:00:00.000Z?'],
+    ['the second of a date', 'Close Fri Jan 01 2027 10:00:00 GMT+0000 (Coordinated Universal Time)?', 'Close 2027-01-01T10:00:01.000Z?'],
+    ['the offset of a date', 'Close Fri Jan 01 2027 10:00:00 GMT+0100 (Central European Standard Time)?', 'Close 2027-01-01T10:00:00.000Z?'],
   ])('asks again when %s of a question changes', async (_name, first, later) => {
     const run = start(async (ctx, pass) => ctx.waitForUser(pass === 1 ? first : later, APPROVAL as any));
 
@@ -887,6 +897,46 @@ describe('a local context', () => {
     await expect(resume(items(own))).rejects.toThrow("step 'approve' asked a question");
   });
 
+  it('stops too when a tool inside the step asks', async () => {
+    const ask = tool('ask', { description: 'Ask', durable: false }, async (ctx: any, { item }: any) => ctx.waitForUser(`Item ${item}?`)) as any;
+
+    await expect(resume(ctx => Promise.all([1, 2].map(async item => {
+      await ctx.step(`load ${item}`, () => wait(item === 1 ? 40 : 2));
+      return [item, await ctx.step('approve', () => ask(ctx, { item }))];
+    })))).rejects.toThrow("step 'approve' asked a question");
+  });
+
+  it.each(['alone', 'with a step of its own inside'])('goes on after a step that asked %s when an earlier step is skipped', async inside => {
+    let notified = false;
+    const { output, asked } = await resume(async ctx => {
+      if (!notified) await ctx.step('notify', () => wait(2));
+      const approved = await ctx.step('approve', async () => {
+        if (inside !== 'alone') await Promise.all([ctx.step('load', () => wait(2)), ctx.step('check', () => wait(5))]);
+        return ctx.waitForUser('Go?');
+      });
+      notified = true;
+      return [approved, await ctx.waitForUser('Ready?'), await ctx.waitForUser('Sure?')];
+    });
+
+    expect(output).toEqual(['answer 1', 'answer 2', 'answer 3']);
+    expect(asked).toEqual(['Go?', 'Ready?', 'Sure?']);
+  });
+
+  it('stops when an earlier step is skipped in a branch beside another', async () => {
+    let notified = false;
+    const outcome = resume(ctx => Promise.all([
+      (async () => {
+        if (!notified) await ctx.step('notify', () => wait(2));
+        const approved = await ctx.step('approve', () => ctx.waitForUser('Go?'));
+        notified = true;
+        return [approved, await ctx.waitForUser('Ready?')];
+      })(),
+      ctx.step('slow', () => wait(60)),
+    ]));
+
+    await expect(outcome).rejects.toThrow("step 'approve' asked a question");
+  });
+
   it('gives same-named steps side by side their own answers', async () => {
     const { output, asked } = await resume(async ctx => {
       const answers = await items(async () => {})(ctx);
@@ -909,6 +959,19 @@ describe('a local context', () => {
 
     expect(output).toEqual(['answer 3', 'answer 4']);
     expect(asked).toHaveLength(4);
+  });
+
+  it('gives a branch that is still at work after the pause no answer to a later question', async () => {
+    const { output, asked } = await resume(async ctx => {
+      const answers = await Promise.all([
+        (async () => [await ctx.waitForUser('A?'), await ctx.waitForUser('B?')])(),
+        wait(60).then(() => ctx.step('approve', () => ctx.waitForUser('C?'))),
+      ]);
+      return [...answers.flat(), await ctx.waitForUser('D?'), await ctx.waitForUser('E?')];
+    });
+
+    expect(output).toEqual(['A?', 'B?', 'C?', 'D?', 'E?'].map(question => `answer ${asked.indexOf(question) + 1}`));
+    expect(asked).toHaveLength(5);
   });
 
   it('goes on with a step that asked on an earlier version', async () => {

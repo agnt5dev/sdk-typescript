@@ -39,13 +39,16 @@ interface Work {
   steps: Questions[];
   /** Set when the innermost is a tool that an agent's model called. */
   agent?: AgentCall;
-  /** Is set once a question was asked inside, for each step around it. */
-  asking?: Array<{ asked: boolean }>;
+  /** What is known of each step around it that may ask. */
+  asking?: StepNote[];
   /** What a confirmed call does. It stands for the question's text, which shows the arguments in the order they came in. */
   says?: string;
   /** Only the model reads the answer. Gets `told` when the answer is a sentence about another question. */
   forModel?: { told: boolean };
 }
+
+/** Whether a step asked a question, and whether another branch was at work beside it. */
+export interface StepNote { asked: boolean; beside: boolean }
 
 /** One run of an agent: who, and what it was asked to do. */
 export interface AgentCall { name: string; input: string }
@@ -66,6 +69,7 @@ export function runInWork<T>(name: string, args: unknown, run: () => T, agent?: 
     names: [...(outer?.names ?? []), ...(agent === undefined ? [] : [`agent ${agent.name}`]), name],
     args: [...(outer?.args ?? []), encoded],
     unclear,
+    asking: outer?.asking,
     steps: outer?.steps ?? [],
     agent,
   }, run);
@@ -241,6 +245,7 @@ export class Questions {
   /** How many questions of this attempt have this plain text. */
   private readonly askedPlain = new Map<string, number>();
   private openCalls = 0;
+  private readonly stepsAtWork = new Set<StepNote>();
   private changedAt = 0;
 
   /** The place of the next question: how many this attempt asked before it. */
@@ -296,18 +301,39 @@ export class Questions {
   }
 
   /** Run the body of a step that may ask. {@link during} counts the step. */
-  insideStep<T>(label: string, run: () => T, asking = { asked: false }): T {
+  async insideStep<T>(label: string, run: () => Promise<T>, note: StepNote): Promise<T> {
+    const outer = works.getStore();
+    // One of the open calls is this step.
+    note.beside = this.openBeside(outer) > 1 || this.waiting.size > 0;
+    this.stepsAtWork.add(note);
+    try {
+      return await this.runStep(label, run, [...(outer?.asking ?? []), note]);
+    } finally {
+      this.stepsAtWork.delete(note);
+    }
+  }
+
+  private runStep<T>(label: string, run: () => T, asking: StepNote[]): T {
     const outer = works.getStore();
     return works.run({
-      asking: [...(outer?.asking ?? []), asking],
+      asking,
       names: [...(outer?.names ?? []), `step ${label}`], args: outer?.args ?? [], unclear: outer?.unclear,
       steps: [...(outer?.steps ?? []), this],
     }, run);
   }
 
   /** A step around this one holds its answer too. */
-  askedBefore(): void {
-    for (const step of works.getStore()?.asking ?? []) step.asked = true;
+  askedBefore(beside: boolean): void {
+    for (const step of works.getStore()?.asking ?? []) {
+      step.asked = true;
+      step.beside ||= beside;
+    }
+  }
+
+  /** A call, or a question, is beside every step that it isn't inside of. */
+  private besideSteps(): void {
+    const around = works.getStore()?.asking ?? [];
+    for (const step of this.stepsAtWork) if (!around.includes(step)) step.beside = true;
   }
 
   /** How many calls are open, apart from the steps around the question. */
@@ -327,6 +353,7 @@ export class Questions {
 
   openCall(): () => void {
     this.openCalls += 1;
+    this.besideSteps();
     this.changedAt = Date.now();
     for (const question of this.waiting) question.beside = true;
     let ended = false;
@@ -343,7 +370,8 @@ export class Questions {
     const place = this.places++;
     const running = options.running ?? (() => 0);
     const work = works.getStore();
-    for (const step of work?.asking ?? []) step.asked = true;
+    this.askedBefore(false);
+    this.besideSteps();
     // A step that is at work already has to end before the run can pause. One
     // that starts after the question may wait for its answer.
     const limitMs = running() > 0 ? undefined : TURN_LIMIT_MS;
@@ -353,6 +381,7 @@ export class Questions {
     this.changedAt = Date.now();
     const use = (number: number): Outcome => {
       this.used.add(number);
+      this.askedBefore(this.asked.get(number)?.beside !== false);
       if (options.call) options.call.number = number;
       return { answered: true, answer: this.answers.get(number)! };
     };

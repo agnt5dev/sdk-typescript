@@ -223,6 +223,7 @@ export class ContextImpl implements Context {
   private storage: StorageBackend;
   private readonly _questions = new Questions();
   private readonly _agentRuns = new Map<string, number>();
+  private _paused = false;
   private _questionsLoaded = false;
   private _emitter?: EventEmitter;
   private _checkpointSnapshot = new Map<string, any>();
@@ -411,19 +412,19 @@ export class ContextImpl implements Context {
       return saved.value as T;
     }
     const call = saved.runAs;
-    const asking = { asked: false };
+    const note = { asked: false, beside: false };
 
     let result: T;
     try {
       result = await runInsideStep(this._stepCalls, call, () =>
         runNestedCountingReads(`step:${callLabel(call)}`,
-          () => this._questions.insideStep(callLabel(call), () => runInWorkflowStep(body), asking), `step:${call.name}`));
+          () => this._questions.insideStep(callLabel(call), async () => runInWorkflowStep(body), note), `step:${call.name}`));
     } catch (error) {
       if (!isControlFlow(error)) await steps.fail(call, error);
       throw error;
     }
     try {
-      if (asking.asked) await this.storage.setCheckpoint(this.askedKey(call), await describeCalls(before));
+      if (note.asked) await this.storage.setCheckpoint(this.askedKey(call), { beside: note.beside, ...await describeCalls(before) });
       await steps.record(call, result);
     } catch (error) {
       // JSON can't hold the result, or the storage failed. The workflow sees
@@ -438,13 +439,17 @@ export class ContextImpl implements Context {
     return `asked_step:${callLabel(call)}`;
   }
 
-  /** A finished step that asked goes only to a call that comes after the same calls as the one that asked. */
+  /**
+   * A finished step that asked beside another branch goes only to a call that
+   * comes after the same calls as the one that asked. One after another, steps
+   * keep their order, and an earlier one may be skipped by now.
+   */
   private async checkWhoAsked(call: StepCall, before: Call[]): Promise<void> {
-    const saved = await this.storage.getCheckpoint(this.askedKey(call)) as Before | undefined;
+    const saved = await this.storage.getCheckpoint(this.askedKey(call)) as Before & { beside: boolean } | undefined;
     // None when the step asked nothing, or was saved by an earlier version.
     if (!saved) return;
-    this._questions.askedBefore();
-    if (sameCalls(saved, await describeCalls(before))) return;
+    this._questions.askedBefore(saved.beside);
+    if (!saved.beside || sameCalls(saved, await describeCalls(before))) return;
     throw new ActivationError(
       ActivationErrorCode.NonDeterministicReplay,
       `step '${call.name}' asked a question, and now comes after other steps or questions than it did then, so the run ` +
@@ -564,14 +569,19 @@ export class ContextImpl implements Context {
     // Check for a saved response (resume path)
     const outcome = await this._questions.ask({ text: question, inputType: options?.inputType, options: options?.options }, {
       running: () => this._activationClient?.inFlight(this.runId) ?? 0,
-      refresh: place => this.loadAnswers(place),
+      // After a pause, an answer is for the attempt that goes on with the run.
+      refresh: place => (this._paused ? Promise.resolve() : this.loadAnswers(place)),
       call,
       signal: this.signal,
     });
     if (outcome.answered) return outcome.answer;
     const pauseIndex = outcome.number;
     const stepName = `wait_for_user_${pauseIndex}`;
-    await this.storage.setCheckpoint(this.questionsKey, this._questions.saved());
+    // A branch can still be at work after another one paused the run. Once an
+    // answer came, what it asks must not replace what the next attempt saves.
+    const goesOn = this._paused && await this.answeredSince();
+    this._paused = true;
+    if (!goesOn) await this.storage.setCheckpoint(this.questionsKey, this._questions.saved());
 
     // First call — throw to pause execution
     throw new WaitingForUserInputError({
@@ -591,6 +601,15 @@ export class ContextImpl implements Context {
   /** Where this run keeps what it asked. The answers have keys of their own. */
   private get questionsKey(): string {
     return `user_questions:${this.runId}`;
+  }
+
+  /** Whether an answer came that this attempt doesn't have. */
+  private async answeredSince(): Promise<boolean> {
+    for (const number of this._questions.numbers()) {
+      if (!this._questions.answers.has(number)
+        && await this.storage.getCheckpoint(`user_response:${this.runId}:${number}`) !== undefined) return true;
+    }
+    return false;
   }
 
   private async loadAnswers(place: number): Promise<void> {
