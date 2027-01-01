@@ -33,6 +33,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `agent_judge` reports an error when the model's score is outside 0 to 1, instead of capping it. If your own prompt, criteria or `output_schema` asks for a larger scale, such as 1 to 5, change it to 0 to 1 or use `choice_scores`. Other judges still cap the score.
 - A child run fails to start when its parent step can't be started, as in the Python and Go SDKs. Under a step write, the parent's start is recorded before the child begins. When both that write and the `BeginActivation` that replaces it failed, the SDK ignored the error and began the child anyway, under a parent the runtime might not have as active. The child call now rejects with the parent's error, and the child's function doesn't run. The next child call in the step tries the parent again.
 
+### Removed
+
+- Tools no longer read simulated failures from the run's metadata. The setting was an unfinished, undocumented part of evals that nothing in AGNT5 ever wrote.
+
 ### Fixed
 
 - On Node 20 and 22, a worker no longer gets slower with each run that uses steps or calls a function in a workflow. Every such run left something behind that Node then visited for each promise, until the worker restarted.
