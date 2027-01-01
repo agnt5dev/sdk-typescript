@@ -12,7 +12,7 @@
     "The acts on the run: wait opens a question or a sleep, which step says is inside a step, and waited ends it without a pause. pause saves the state and goes on from it on a new worker, where nothing is held. Its last names, for each key in the last of the saved workflow_state_through, the step whose record has that at for the key, and without it that has no last. lose_worker starts a new worker, which has only the records and no saved state.",
     "The acts on values: set, delete and clear change the state, and set gives a key a value, or the very object that held names. get reads a key and keeps the list or object it finds at path, or the value itself, under the name in as. put, append, insert and remove change the one that in names, in place. An edit while a step runs is one that its code makes. expect says what a key reads as at that point.",
     "A value to set can have {\"$held\": name} in it, which is the very list or object under that name. {\"$copy\": name, \"and\": items} is a new list with the very items of the one under that name, and then those of and.",
-    "A record that doesn't fit is made shorter in rounds. In each round every change, the largest first by its bytes and the earliest at first among equals, takes its next shorter form, until the record fits. A change whose next form isn't shorter uses its turn too, and stays as it is. The forms are the value with edited, the value with the short edited for an edit in place and the value alone for a set, too_large with edited, too_large with the short edited for an edit in place, and too_large alone. A change without edited has only the value and too_large alone. The short edited is [[[], []], null].",
+    "A record that doesn't fit is made shorter in rounds. In each round every change, the largest first by its bytes and the earliest at first among equals, takes its next shorter form, until the record fits. A change whose next form isn't shorter uses its turn too, and stays as it is. The forms are the value with edited, the value with the short edited for an edit in place and the value alone for a set, too_large with edited, too_large with the short edited for an edit in place, and too_large alone. A change without edited has only the value and too_large alone. The short edited is [[[], []], null]. A change with the whole edited also has before, a digest of what the containers in it held when the step first saw them. Each SDK has its own digest, so the changes here leave it out.",
     "{\"$text\": n} stands for a text of n times the letter x, which doesn't fit in a record. {\"$rows\": [from, to]} stands for a list of {\"id\": n} for each number from the one to the other."
   ],
   "cases": [
@@ -3056,6 +3056,174 @@
         {"do": "finish", "step": "outer", "changes": [{"key": "status", "value": "done"}]}
       ],
       "values": {"status": "done"}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "an item that the workflow took stays the one in the list, where two steps added to the list before a pause",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "start", "step": "a"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "a"},
+        {"do": "append", "in": "rows", "value": "a", "step": "a"},
+        {"do": "finish", "step": "a", "changes": [{"key": "rows", "value": [{"id": 1}, "a"], "edited": [[[], []]]}]},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "append", "in": "rows", "value": "b", "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 1}, "a", "b"], "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "a"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 1, "done": true}, "a", "b"]}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "the same where a step edited the item",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "get", "key": "rows", "path": [0], "as": "first", "step": "b"},
+        {"do": "put", "in": "first", "at": "seen", "value": true, "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 1, "seen": true}], "edited": [[[], []], [[0], [0]]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 1, "seen": true, "done": true}]}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: an item that the workflow took isn't the one in the list after a pause, where an earlier step put one before it. Its edit is missing, and never in the other one",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "start", "step": "a"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "a"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 0}, "step": "a"},
+        {"do": "finish", "step": "a", "changes": [{"key": "rows", "value": [{"id": 0}, {"id": 1}], "edited": [[[], []], [[0], null], [[1], [0]]]}]},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "append", "in": "rows", "value": "b", "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 0}, {"id": 1}, "b"], "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "a"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 0}, {"id": 1}, "b"]}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: the same where the workflow put it there, and doesn't again after the pause",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "get", "key": "rows", "as": "rows"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 0}},
+        {"do": "set", "key": "moved", "value": true},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "append", "in": "rows", "value": "b", "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 0}, {"id": 1}, "b"], "edited": [[[], []]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 0}, {"id": 1}, "b"], "moved": true}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: the same where two steps each put an item first",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "start", "step": "a"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "a"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 0}, "step": "a"},
+        {"do": "finish", "step": "a", "changes": [{"key": "rows", "value": [{"id": 0}, {"id": 1}], "edited": [[[], []], [[0], null], [[1], [0]]]}]},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 9}, "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 9}, {"id": 0}, {"id": 1}], "edited": [[[], []], [[0], null], [[1], [0]], [[2], [1]]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "a"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 9}, {"id": 0}, {"id": 1}]}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: the same where the workflow put the first one there, and doesn't again after the pause",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "get", "key": "rows", "as": "rows"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 0}},
+        {"do": "set", "key": "moved", "value": true},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 9}, "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 9}, {"id": 0}, {"id": 1}], "edited": [[[], []], [[0], null], [[1], [0]], [[2], [1]]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 9}, {"id": 0}, {"id": 1}], "moved": true}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: the same where a step set another list, and the next one edited the item in it",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "start", "step": "a"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "a"},
+        {"do": "set", "key": "rows", "value": [{"id": 5}], "step": "a"},
+        {"do": "finish", "step": "a", "changes": [{"key": "rows", "value": [{"id": 5}]}]},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "get", "key": "rows", "path": [0], "as": "first", "step": "b"},
+        {"do": "put", "in": "first", "at": "seen", "value": true, "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 5, "seen": true}], "edited": [[[], []], [[0], [0]]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "a"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 5, "seen": true}]}, "absent": [], "unreadable": []
+    },
+    {
+      "name": "known limit: the same where the workflow put an item first, which the step then edited",
+      "acts": [
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "get", "key": "rows", "as": "rows"},
+        {"do": "insert", "in": "rows", "at": 0, "value": {"id": 0}},
+        {"do": "set", "key": "moved", "value": true},
+        {"do": "start", "step": "b"},
+        {"do": "get", "key": "rows", "as": "rows", "step": "b"},
+        {"do": "get", "key": "rows", "path": [0], "as": "first", "step": "b"},
+        {"do": "put", "in": "first", "at": "seen", "value": true, "step": "b"},
+        {"do": "finish", "step": "b", "changes": [{"key": "rows", "value": [{"id": 0, "seen": true}, {"id": 1}], "edited": [[[], []], [[0], [0]]]}]},
+        {"do": "pause", "last": {"rows": "b"}},
+        {"do": "set", "key": "rows", "value": [{"id": 1}]},
+        {"do": "get", "key": "rows", "path": [0], "as": "item"},
+        {"do": "reach", "step": "b"},
+        {"do": "put", "in": "item", "at": "done", "value": true}
+      ],
+      "values": {"rows": [{"id": 0, "seen": true}, {"id": 1}], "moved": true}, "absent": [], "unreadable": []
     }
   ]
 }

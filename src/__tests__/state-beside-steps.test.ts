@@ -130,7 +130,8 @@ describe.each(MOVES)('after %s', move => {
       await Promise.all(['a', 'b'].map(unit => ctx.step(unit, async () => { (await ctx.get('doc')).items.push(unit); return null; })));
     }, 'doc');
     // Only the sleep saves the state. Without it, steps side by side bring nothing back, and nor does the one before them.
-    expect(doc.items).toEqual(move === 'a sleep' ? ['first', 'a', 'b'] : []);
+    // Either of the two can start first.
+    expect([doc.items[0], ...doc.items.slice(1).sort()]).toEqual(move === 'a sleep' ? ['first', 'a', 'b'] : [undefined]);
   });
 
   it("goes on with the workflow's own Map when a step set another", async () => {

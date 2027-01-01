@@ -16,7 +16,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { StateLoadError } from './errors.js';
-import { editInPlace, HeldObjects, isObject, toJson } from './held-objects.js';
+import { editInPlace, HeldObjects, isEditInPlace, isObject, onlyItself, toJson } from './held-objects.js';
 import type { Edited, Undo } from './held-objects.js';
 import {
   encodeChanges, MAX_STATE_CHANGES_BYTES, parseChanges, parseThrough, recordedJson, SavedState,
@@ -194,6 +194,13 @@ export interface StepStateRun {
  * - After a pause, code between two skipped steps reads the saved state. What
  *   it adds to the state without a check is there twice. When it sets a key
  *   again first, a skipped step's change can be missing.
+ * - After a pause that saved the state, code can hold an item that it took out
+ *   of a value before the steps, and edit it. The edit is missing when earlier
+ *   steps or code had changed what the last step then edited, because nothing
+ *   tells which item it is now. Items that look the same can't be told apart.
+ * - Steps are found again by name and number. A flag in the state that makes the
+ *   workflow leave out a step changes the numbers after it, and a finished step
+ *   without a `key` runs again. After a question such a flag used to be lost.
  * - An edit by work that a finished step left running, of an object that it got
  *   before the step ended, isn't noticed.
  * - A step replaces a list with a copy, fails, and edits the old list when it is
@@ -264,6 +271,8 @@ export class StepStateRecovery {
   private readonly givenByCode = new Set<string>();
   /** Keys whose value lacks a finished step's change, so places in it aren't those that the next record means. */
   private readonly behind = new Set<string>();
+  /** Keys to which a step from before the last pause gave a new value, and the run didn't. So the next step edited another one. */
+  private readonly replacedBefore = new Set<string>();
   private readonly lost = new Set<string>();
   /** Every key without a value is unreadable, except the ones deleted since. */
   private allLost = false;
@@ -708,7 +717,7 @@ export class StepStateRecovery {
 
   /** Change what a key holds now. */
   private make(key: string, effect: Effect): void {
-    for (const each of [this.has, this.behind, this.looks]) each.delete(key);
+    for (const each of [this.has, this.behind, this.replacedBefore, this.looks]) each.delete(key);
     if (effect.kind === 'value') this.state.set(key, effect.value);
     else this.state.delete(key);
     if (effect.kind === 'lost') this.lost.add(key);
@@ -750,7 +759,11 @@ export class StepStateRecovery {
     }
     const { payload, isWhole, allTooLargeAt } = encodeChanges(
       scope.cleared ?? null, [...scope.changes].map(([key, at]) => [key, { at, effect: this.nowIn(key) }]),
-      (key, value) => scope.first.get(key)?.keptIn(value) ?? [], limit);
+      (key, value) => {
+        const first = scope.first.get(key);
+        const edited = first?.keptIn(value) ?? [];
+        return { edited, before: first?.digestOf(edited) };
+      }, limit);
     holdAll(allTooLargeAt);
     if (!isWhole) {
       this.warn('A step changed the workflow\'s state in a way that can\'t be recorded with it: its changes are over '
@@ -867,8 +880,22 @@ export class StepStateRecovery {
       if ((change?.at ?? otherwiseAt) !== at || !this.setUnseen.has(key) || this.stays(key, at, reached)) continue;
       const isUnknown = change ? 'too_large' in change : 'all_too_large_at' in recorded;
       if (isUnknown && this.isOwnValue(key)) this.keepOwnValue(key, at, reached);
-      else this.bring(key, this.saved.read(key), at, reached, change && 'edited' in change ? change.edited : undefined);
+      else this.bring(key, this.saved.read(key), at, reached, this.keptInSaved(key, change));
     }
+  }
+
+  /**
+   * What a skipped step kept of the value that the key has now, for the saved
+   * value to go in. Changes from before this step may be missing in it, as the
+   * code that made them didn't run again. Then its places are others than the
+   * step's, and what code does to an item would end up in another one.
+   */
+  private keptInSaved(key: string, change: RecordedChange | undefined): Edited | undefined {
+    if (!change || !('edited' in change) || !change.edited || this.replacedBefore.has(key)) return undefined;
+    const { edited, before } = change;
+    const [now, saved] = [this.state.get(key), this.saved!.read(key)];
+    if (!isObject(now) || saved.kind !== 'value') return undefined;
+    return new HeldObjects(now, () => this.warnOfBroken()).isBefore(saved.value, edited, before) ? edited : onlyItself(edited);
   }
 
   private applyChanges({ cleared_at: clearedAt, changes }: KeyChanges, reached: Reached): void {
@@ -880,8 +907,9 @@ export class StepStateRecovery {
     for (const change of changes) {
       const { key, at } = change;
       if (this.saved?.includes(at)) {
-        // `putBackSaved` was here first. Without this change, what the next record says about places doesn't fit.
-        if (this.setUnseen.has(key) && !this.has.get(key)?.some(each => each.identity === step.identity)) this.behind.add(key);
+        // `putBackSaved` was here first.
+        const isGiven = this.has.get(key)?.some(each => each.identity === step.identity);
+        if (!isGiven && !isEditInPlace('edited' in change ? change.edited : undefined)) this.replacedBefore.add(key);
         continue;
       }
       if (this.stays(key, at, reached)) {
@@ -1085,7 +1113,7 @@ export class StepStateRecovery {
   /** The value as it was after the step, from the held one, unless that is the same already. */
   private edit(key: string, at: number, now: unknown, value: unknown, edited: Edited): unknown {
     // Of the held ones only the value itself is sure to be the one that the record means.
-    if (this.behind.delete(key)) edited = [...edited.filter(each => each?.[0].length === 0), null];
+    if (this.behind.delete(key)) edited = onlyItself(edited);
     if (toJson(now) === toJson(value)) return now;
     if (!isObject(now) || !isObject(value)) return value;
     // A change made after the step isn't in the value any more.

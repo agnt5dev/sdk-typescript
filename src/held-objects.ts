@@ -7,6 +7,7 @@
  * and objects a step kept, by where they were and are. Nothing here pairs them
  * by position or likeness: an edit on the wrong item is worse than a lost one.
  */
+import { createHash } from 'node:crypto';
 
 /** Object keys and list indexes, from the value down. `[]` is the value itself. */
 type Path = Array<string | number>;
@@ -22,6 +23,9 @@ export const KEPT_AS_A_WHOLE: Edited = [[[], []], null];
 
 /** Whether the step kept the value itself, and only edited it in place. */
 export const isEditInPlace = (edited: Edited | undefined): boolean => edited?.some(each => each?.[0].length === 0) ?? false;
+
+/** What was there stays the one in the state only as far as the value itself goes. */
+export const onlyItself = (edited: Edited): Edited => [...edited.filter(each => each?.[0].length === 0), null];
 
 /** A list, or an object that JSON writes as its keys. That includes a class's. */
 type Container = unknown[] | Record<string, unknown>;
@@ -130,6 +134,8 @@ export class HeldObjects {
   /** A list's items, or an object's keys, each with what is under it. A large state has many of them, so they are kept flat. */
   private readonly held = new Map<object, unknown[]>();
   private places?: Map<object, Place>;
+  /** What the objects held by key, for the ones that were asked for. */
+  private readonly byKey = new Map<object, Map<unknown, unknown>>();
   /** The JSON of a value that isn't a list or an object of keys, such as a date. */
   private json?: string;
   /** Code in the value, such as a getter, threw while it was compared. It then counts as unchanged. */
@@ -307,17 +313,69 @@ export class HeldObjects {
   }
 
   private hadOneAt(path: Path): boolean {
+    return this.heldAt(path) !== undefined;
+  }
+
+  /** The list or object that was at `path`. */
+  private heldAt(path: Path): Container | undefined {
     let item: unknown = this.value;
     for (const key of path) {
       const contents = this.held.get(item as object);
-      if (!contents) return false;
+      if (!contents) return undefined;
       if (Array.isArray(item)) item = contents[key as number];
       else {
-        const index = contents.findIndex((each, at) => at % 2 === 0 && each === key);
-        item = index < 0 ? undefined : contents[index + 1];
+        const byKey = this.byKey.get(item as object) ?? new Map(pairsOf(contents));
+        this.byKey.set(item as object, byKey);
+        item = byKey.get(key);
       }
     }
-    return this.held.has(item as object);
+    return this.held.has(item as object) ? item as Container : undefined;
+  }
+
+  /** What one held of its own, as JSON. Of a list or object in it, that is only which of the two it is. */
+  private ownContent(container: Container | undefined): string | undefined {
+    const contents = container && this.held.get(container);
+    if (!contents) return undefined;
+    const dates = new Set(this.others.get(contents)?.map(({ index }) => index));
+    const plain = contents.map((item, index) => {
+      if (isContainer(item)) return Array.isArray(item) ? [] : {};
+      return dates.has(index) && item !== undefined ? JSON.parse(item as string) as unknown : item;
+    });
+    if (Array.isArray(container)) return toJson(plain);
+    // JSON leaves out a key that holds `undefined`, and the order of the keys doesn't matter.
+    const left = pairsOf(plain).filter(([, item]) => item !== undefined);
+    return `{${toJson(left.sort(([one], [other]) => ((one as string) < (other as string) ? -1 : 1)))}}`;
+  }
+
+  /**
+   * A digest of what the lists and objects that a step kept held before it,
+   * without the value itself. Undefined when it kept no others.
+   */
+  digestOf(edited: Edited): string | undefined {
+    const places = edited.flatMap(each => (each?.[1]?.length ? [each[1]] : []));
+    if (places.length === 0) return undefined;
+    return this.unlessBroken(() => createHash('sha256')
+      .update(JSON.stringify(places.map(path => this.ownContent(this.heldAt(path)) ?? null))).digest('hex').slice(0, 16), undefined);
+  }
+
+  /**
+   * Whether this is what the step saw that left `saved` and recorded `edited`
+   * and `before`. What the step didn't list, it didn't change, so that must
+   * hold the same as in `saved`.
+   */
+  isBefore(saved: unknown, edited: Edited, before: string | undefined): boolean {
+    if (this.digestOf(edited) !== before) return false;
+    const kept = new Map(edited.flatMap(each => (each ? [[JSON.stringify(each[0]), each[1] !== null] as const] : [])));
+    const after = new HeldObjects(saved as object);
+    // What is in a new one is new too, unless it is listed.
+    const visit = (item: unknown, path: Path, isInNew: boolean): boolean => {
+      if (!isContainer(item)) return true;
+      const isKept = kept.get(JSON.stringify(path)) ?? (isInNew ? false : undefined);
+      const held = isKept === undefined ? this.heldAt(path) : undefined;
+      if (held && this.ownContent(held) !== after.ownContent(item)) return false;
+      return keysOf(item).every(key => visit(itemOf(item, key), [...path, key], isKept === false));
+    };
+    return edited[edited.length - 1] === null || !kept.get('[]') || this.unlessBroken(() => visit(saved, [], false), false);
   }
 }
 
@@ -329,6 +387,10 @@ function pathOf(place: Place): Path {
   for (let each = place; each.inside; each = each.inside) path.unshift(each.key!);
   return path;
 }
+
+/** An object's keys with what was under them, from its flat contents. */
+const pairsOf = (contents: unknown[]): Array<[unknown, unknown]> =>
+  contents.flatMap((key, index) => (index % 2 === 0 ? [[key, contents[index + 1]] as [unknown, unknown]] : []));
 
 /** Whether a list or object holds the same as before. */
 function holds(container: Container, contents: unknown[]): boolean {

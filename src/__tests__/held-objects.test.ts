@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { StateLoadError } from '../errors.js';
+import { HeldObjects } from '../held-objects.js';
 import { StepStateRecovery } from '../step-state.js';
 import type { StepStateRun } from '../step-state.js';
 
@@ -135,7 +136,7 @@ describe('the edits shared with the Python SDK', () => {
       expect(held).toEqual(start(before));
     });
     const [change] = read(record).changes;
-    expect(change).toEqual({ key: 'rows', at: expect.any(Number), value: expected, edited: expect.any(Array) });
+    expect(change).toMatchObject({ key: 'rows', value: expected, edited: expect.any(Array) });
     const sorted = (all: unknown[]) => all.map(each => JSON.stringify(each)).sort();
     expect(sorted(change.edited)).toEqual(sorted(edited));
 
@@ -204,7 +205,7 @@ describe('the runs shared with the Python SDK', () => {
         each.step.end();
         expect(read(record)?.not_recorded).toBe(notRecorded);
         if (!changes) return;
-        expect((read(record)?.changes ?? []).map(({ at: _at, ...change }: any) => change)).toEqual(changes);
+        expect((read(record)?.changes ?? []).map(({ at: _at, before: _before, ...change }: any) => change)).toEqual(changes);
       },
       reach: async ({ step, inside }) => {
         const called = steps.get(step!);
@@ -643,5 +644,24 @@ describe('what one step around another finds', () => {
       await worker.reach(inner);
     });
     expect(worker.get('list')).toEqual(['inner']);
+  });
+});
+
+describe('the digest of what a step kept', () => {
+  const digest = (value: object, path: Array<string | number> = [0]) => new HeldObjects(value).digestOf([[[], []], [path, path]]);
+
+  it('is the same for the same keys and plain values, in any order', () => {
+    expect(digest([{ id: 1, at: new Date(0), none: undefined }])).toBe(digest([{ at: new Date(0).toJSON(), id: 1 }]));
+    expect(digest([{ id: 1 }])).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it('is another one for other values, and for a list in place of an object', () => {
+    const all = [[{ id: 1 }], [{ id: 2 }], [{ id: '1' }], [{ id: null }], [{}], [[]], [{ id: [] }], [{ id: {} }], []].map(value => digest(value));
+    expect(new Set(all).size).toBe(all.length);
+  });
+
+  it('leaves out what is inside a list or object in it, and the value itself', () => {
+    expect(digest([{ id: [1] }, 'a'])).toBe(digest([{ id: [2] }]));
+    expect(new HeldObjects([1]).digestOf([[[], []], [[0], null], null])).toBeUndefined();
   });
 });

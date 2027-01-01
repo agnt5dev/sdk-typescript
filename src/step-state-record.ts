@@ -17,10 +17,11 @@ export const MAX_STATE_CHANGES_BYTES = 64 * 1024;
 /**
  * `edited` says which lists and objects of the value before the step kept, so
  * code that holds them on another worker holds the ones in the state. The value
- * itself is one of them when the step only edited it in place.
+ * itself is one of them when the step only edited it in place. `before` is a
+ * digest of what the others held before the step, when `edited` lists them all.
  */
 export type RecordedChange = { key: string; at: number } &
-  ({ value: unknown; edited?: Edited } | { deleted: true } | { too_large: true; edited?: Edited });
+  ({ value: unknown; edited?: Edited; before?: string } | { deleted: true } | { too_large: true; edited?: Edited; before?: string });
 
 export interface KeyChanges { cleared_at: number | null; changes: RecordedChange[] }
 
@@ -160,7 +161,7 @@ export function parseChanges(payload: Uint8Array): RecordedChanges {
     : (parsed.cleared_at == null || isTime(parsed.cleared_at)) && isListOf(parsed.changes, change =>
         isRecord(change) && isText(change.key) && isTime(change.at)
           && (change.deleted === true || change.too_large === true || 'value' in change)
-          && (change.edited === undefined || isEdited(change.edited))));
+          && (change.edited === undefined || isEdited(change.edited)) && (change.before === undefined || isText(change.before))));
   if (!valid) {
     throw new StateLoadError('The state changes recorded with a finished step have an unexpected shape', { retryable: false });
   }
@@ -175,14 +176,14 @@ export type MadeChange = { at: number; effect: Effect };
 /**
  * A step's changes as its evidence, at most `limit` bytes. The largest values
  * are left out first. When the keys alone don't fit, only the time is recorded.
- * `edited` says what the step kept of each value.
+ * `kept` says what the step kept of each value, as `edited` and `before`.
  * `isWhole` is whether every value that the state still has is there, and
  * `allTooLargeAt` the time, when that is all there is.
  */
 export function encodeChanges(
   clearedAt: number | null,
   changes: Array<[string, MadeChange]>,
-  edited: (key: string, value: object) => Edited,
+  kept: (key: string, value: object) => { edited: Edited; before?: string },
   limit: number,
 ): { payload: string; isWhole: boolean; allTooLargeAt?: number } {
   const entries = changes.map(([key, { at, effect }]) => {
@@ -190,14 +191,15 @@ export function encodeChanges(
     const gone = effect.kind === 'deleted' || (effect.kind === 'value' && effect.value === undefined);
     const value = effect.kind === 'value' ? effect.value : undefined;
     const json = gone || effect.kind === 'lost' ? undefined : recordedJson(value);
-    const kept = json !== undefined && isObject(value) ? edited(key, value) : [];
+    const { edited, before } = json !== undefined && isObject(value) ? kept(key, value) : { edited: [], before: undefined };
     // The first says the most, and each one after it takes less room.
     let bodies = [gone ? '"deleted":true' : TOO_LARGE];
     if (json !== undefined) {
       const asJson = (each: Edited) => `"edited":${JSON.stringify(each)}`;
-      const short = isEditInPlace(kept) ? `,${asJson(KEPT_AS_A_WHOLE)}` : '';
+      const whole = `${asJson(edited)}${before ? `,"before":"${before}"` : ''}`;
+      const short = isEditInPlace(edited) ? `,${asJson(KEPT_AS_A_WHOLE)}` : '';
       bodies = [`"value":${json}`, TOO_LARGE]
-        .flatMap(body => [...(kept.length > 0 ? [`${body},${asJson(kept)}`] : []), `${body}${short}`]);
+        .flatMap(body => [...(edited.length > 0 ? [`${body},${whole}`] : []), `${body}${short}`]);
       if (short) bodies.push(TOO_LARGE);
     }
     return {

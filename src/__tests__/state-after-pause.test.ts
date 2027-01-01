@@ -111,6 +111,65 @@ const programs: Array<[string, unknown, Program]> = [
   }],
 ];
 
+type Item = Record<string, unknown>;
+const once = async (ctx: Ctx, change: () => unknown) => {
+  if (await ctx.get('changed')) return;
+  await change();
+  await ctx.set('changed', true);
+};
+/** Code takes the first row, which has the id 1, out of a new list before the steps, and marks it after the pause. */
+const held = (change: (ctx: Ctx, rows: () => Promise<any[]>, item: Item) => Promise<unknown>): Program => async (ctx, pause) => {
+  const item: Item = { id: 1 };
+  await ctx.set('rows', [item]);
+  await change(ctx, () => ctx.get('rows'), item);
+  await pause();
+  item.done = true;
+  return ctx.get('rows');
+};
+/** With what the program gives on one worker. After a saving pause `done` may be missing in some. */
+const heldItems: Array<[string, unknown[], 'done stays' | 'done can be missing', Program]> = [
+  ['two steps that add a row', [{ id: 1, done: true }, 'a', 'b'], 'done stays', held(async (ctx, rows) => {
+    await run(ctx, 'a', async () => (await rows()).push('a'));
+    await run(ctx, 'b', async () => (await rows()).push('b'));
+  })],
+  ['a step that edits the row', [{ id: 1, seen: 1, done: true }], 'done stays', held((ctx, _rows, item) =>
+    run(ctx, 'b', async () => { await ctx.get('rows'); item.seen = 1; }))],
+  ['a row put first, then one added', [{ id: 0 }, { id: 1, done: true }, 'b'], 'done can be missing', held(async (ctx, rows) => {
+    await run(ctx, 'a', async () => (await rows()).unshift({ id: 0 }));
+    await run(ctx, 'b', async () => (await rows()).push('b'));
+  })],
+  ['a row put first by the workflow, then one added', [{ id: 0 }, { id: 1, done: true }, 'b'], 'done can be missing', held(async (ctx, rows) => {
+    await once(ctx, async () => (await rows()).unshift({ id: 0 }));
+    await run(ctx, 'b', async () => (await rows()).push('b'));
+  })],
+  ['two rows put first', [{ id: 9 }, { id: 0 }, { id: 1, done: true }], 'done can be missing', held(async (ctx, rows) => {
+    await run(ctx, 'a', async () => (await rows()).unshift({ id: 0 }));
+    await run(ctx, 'b', async () => (await rows()).unshift({ id: 9 }));
+  })],
+  ['another list, then an edit in it', [{ id: 5, seen: 1 }], 'done stays', held(async (ctx, rows) => {
+    await run(ctx, 'a', () => ctx.set('rows', [{ id: 5 }]));
+    await run(ctx, 'b', async () => { (await rows())[0].seen = 1; });
+  })],
+  ['a row put first by the workflow, then an edit in it', [{ id: 0, seen: 1 }, { id: 1, done: true }], 'done can be missing', held(async (ctx, rows) => {
+    await once(ctx, async () => (await rows()).unshift({ id: 0 }));
+    await run(ctx, 'b', async () => { (await rows())[0].seen = 1; });
+  })],
+  ['another object in the place of the held one', [{ id: 5, seen: 1 }], 'done stays', async (ctx, pause) => {
+    const item: Item = { id: 1 };
+    await ctx.set('current', item);
+    await run(ctx, 'a', () => ctx.set('current', { id: 5 }));
+    await run(ctx, 'b', async () => { (await ctx.get('current')).seen = 1; });
+    await pause();
+    item.done = true;
+    return [await ctx.get('current')];
+  }],
+];
+const withoutDone = (rows: unknown[]) => rows.map(row => {
+  if (typeof row !== 'object') return row;
+  const { done: _done, ...others } = row as Item;
+  return others;
+});
+
 beforeEach(() => {
   for (const method of ['log', 'warn', 'error'] as const) vi.spyOn(console, method).mockImplementation(() => {});
 });
@@ -131,6 +190,17 @@ describe.each(['pull', 'push'] as const)('on a %s worker', mode => {
         WorkflowRegistry.clear();
       }
       expect(got).toEqual(new Map([...got.keys()].map(lostAt => [lostAt, expected])));
+    });
+
+    it.each(heldItems)('marks no other row than the one that code holds, after %s', async (_name, expected, done, program) => {
+      for (const lostAt of [undefined, ...Array(MOST_ANSWERS).keys()]) {
+        const recorded = new RecordedRun((_run, ctx) => program(ctx, () => pause(ctx)), { mode, writes: (lostAt ?? 0) % 2 === 1 });
+        let answers = 0;
+        recorded.beforeAnswer = async () => { if (answers++ === lostAt) await recorded.loseWorker(); };
+        const got = await recorded.output(lostAt === undefined ? 0 : 1);
+        WorkflowRegistry.clear();
+        expect(done === 'done stays' ? [expected] : [expected, withoutDone(expected)], `worker lost at ${lostAt}`).toContainEqual(got);
+      }
     });
   });
 });
