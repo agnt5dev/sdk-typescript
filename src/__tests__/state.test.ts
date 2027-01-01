@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { StateManager, MemoryStateAdapter, ScopedState, SessionContext, UserContext } from '../state.js';
 
 describe('StateManager', () => {
@@ -13,6 +13,38 @@ describe('StateManager', () => {
 
     await state.set('key1', 'value1');
     expect(await state.get('key1')).toBe('value1');
+  });
+
+  it('should keep keys set at the same time when one load takes longer', async () => {
+    const state = new StateManager(adapter, 'run', 'run-1');
+    let release!: () => void;
+    const late = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(adapter, 'load').mockResolvedValueOnce(null).mockImplementationOnce(async () => { await late; return null; });
+    await Promise.all([state.set('a', 1).then(release), state.set('b', 2)]);
+    expect(await state.getAll()).toEqual({ a: 1, b: 2 });
+  });
+
+  it('should save keys set at the same time in the order they were set', async () => {
+    const state = new StateManager(adapter, 'run', 'run-1');
+    let saved = {};
+    let started!: () => void;
+    let release!: () => void;
+    const saving = new Promise<void>(resolve => { started = resolve; });
+    const slow = new Promise<void>(resolve => { release = resolve; });
+    vi.spyOn(adapter, 'save').mockImplementation(async (_scope, _id, data) => { saved = { ...data }; })
+      .mockImplementationOnce(async (_scope, _id, data) => {
+        const copy = { ...data };
+        started();
+        await slow;
+        saved = copy;
+      });
+    const first = state.set('a', 1);
+    await saving;
+    const second = state.set('b', 2);
+    await new Promise(resolve => setImmediate(resolve));
+    release();
+    await Promise.all([first, second]);
+    expect(saved).toEqual({ a: 1, b: 2 });
   });
 
   it('should return default value for missing key', async () => {

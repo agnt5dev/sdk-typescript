@@ -77,6 +77,9 @@ export interface MemoryMessage {
   metadata: Record<string, any>;
 }
 
+/** The last change under way to each conversation of an adapter. */
+const conversationChanges = new WeakMap<StateAdapter, Map<string, Promise<void>>>();
+
 /**
  * Conversation memory backed by a StateAdapter.
  *
@@ -117,6 +120,24 @@ export class ConversationMemory {
   }
 
   /**
+   * Make one change to the conversation at a time. Each loads all of it and
+   * saves it again, so changes made together, as by the tools of one model
+   * reply, would replace each other.
+   */
+  private async inTurn(change: () => Promise<void>): Promise<void> {
+    let changes = conversationChanges.get(this._adapter);
+    if (!changes) conversationChanges.set(this._adapter, changes = new Map());
+    const done = (changes.get(this._storeKey) ?? Promise.resolve()).then(change);
+    const settled = done.catch(() => {});
+    changes.set(this._storeKey, settled);
+    try {
+      await done;
+    } finally {
+      if (changes.get(this._storeKey) === settled) changes.delete(this._storeKey);
+    }
+  }
+
+  /**
    * Get conversation messages, most recent first.
    *
    * @param limit - Maximum number of messages to return (default: 50)
@@ -131,30 +152,32 @@ export class ConversationMemory {
    * Add a message to the conversation.
    */
   async add(role: string, content: string, metadata?: Record<string, any>): Promise<void> {
-    const data = await this.loadData();
-    const messages: MemoryMessage[] = data.messages || [];
+    await this.inTurn(async () => {
+      const data = await this.loadData();
+      const messages: MemoryMessage[] = data.messages || [];
 
-    messages.push({
-      role,
-      content,
-      timestamp: Date.now() / 1000,
-      metadata: metadata || {},
+      messages.push({
+        role,
+        content,
+        timestamp: Date.now() / 1000,
+        metadata: metadata || {},
+      });
+
+      data.messages = messages;
+      data.last_message_at = Date.now() / 1000;
+      data.message_count = messages.length;
+      await this.saveData(data);
     });
-
-    data.messages = messages;
-    data.last_message_at = Date.now() / 1000;
-    data.message_count = messages.length;
-    await this.saveData(data);
   }
 
   /** Clear all messages */
   async clear(): Promise<void> {
-    await this.saveData({
+    await this.inTurn(() => this.saveData({
       messages: [],
       session_id: this._sessionId,
       created_at: Date.now(),
       message_count: 0,
-    });
+    }));
   }
 
   /**

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   MemoryScope,
   ConversationMemory,
@@ -50,6 +50,21 @@ describe('ConversationMemory', () => {
     expect(messages[0].role).toBe('user');
     expect(messages[0].content).toBe('Hello!');
     expect(messages[1].role).toBe('assistant');
+  });
+
+  it('should keep every message added at the same time', async () => {
+    // Tools of one reply can each open the conversation.
+    await Promise.all(['a', 'b', 'c'].map(text => new ConversationMemory('session-1', adapter).add('user', text)));
+    const messages = await new ConversationMemory('session-1', adapter).getMessages();
+    expect(messages.map(message => message.content)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('should go on after a message that could not be saved', async () => {
+    const memory = new ConversationMemory('session-1', adapter);
+    vi.spyOn(adapter, 'save').mockRejectedValueOnce(new Error('offline'));
+    const [first, second] = await Promise.allSettled([memory.add('user', 'a'), memory.add('user', 'b')]);
+    expect([first.status, second.status]).toEqual(['rejected', 'fulfilled']);
+    expect((await memory.getMessages()).map(message => message.content)).toEqual(['b']);
   });
 
   it('should limit returned messages', async () => {
