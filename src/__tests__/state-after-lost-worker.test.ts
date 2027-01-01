@@ -221,54 +221,20 @@ describe('what a new worker starts from', () => {
     expect(await run.output()).toBe('told');
   });
 
-  it('lets the later change win between steps side by side, whichever is reached first', async () => {
+  it('brings back nothing of steps side by side, nor of the one before them, whichever is reached first', async () => {
     for (const reversed of [false, true]) {
       WorkflowRegistry.clear();
-      let earlierDone!: () => void;
-      const earlier = new Promise<void>(resolve => { earlierDone = resolve; });
       const run = new RecordedRun(async (run, ctx) => {
-        const first = () => ctx.step('earlier', async () => { await ctx.set('winner', 'earlier'); earlierDone(); return null; }, { key: 'e' });
-        const second = () => ctx.step('later', async () => { await earlier; await ctx.set('winner', 'later'); return null; }, { key: 'l' });
+        const set = (key: string) => ctx.step(key, async () => { await ctx.set(key, 'set'); return null; }, { key });
+        await set('before');
         // On the second worker, answers come in the order the steps are reached.
-        await Promise.all(reversed ? [second(), first()] : [first(), second()]);
+        await Promise.all(reversed ? [set('b'), set('a')] : [set('a'), set('b')]);
         await lastStep(run, ctx);
-        return ctx.get('winner');
+        return Promise.all(['before', 'a', 'b'].map(key => ctx.get(key, 'nothing')));
       });
-      expect(await run.output(), `reversed: ${reversed}`).toBe('later');
+      expect(await run.output(), `reversed: ${reversed}`).toEqual(['nothing', 'nothing', 'nothing']);
+      expect(run.changes('a')).toEqual({ not_recorded: true, at: expect.any(Number) });
     }
-  });
-
-  it('keeps a value a running step sets while the worker waits for the answer about another', async () => {
-    let answers = 0;
-    let set!: () => void;
-    const isSet = new Promise<void>(resolve => { set = resolve; });
-    const run = new RecordedRun(async (run, ctx) => {
-      const done = ctx.step('done', async () => { await ctx.set('k', 'recorded'); return null; });
-      if (answers === 0) await done;
-      const running = ctx.step('running', async () => {
-        if (answers === 0) await run.loseWorker();
-        await ctx.set('k', 'running');
-        set();
-        // It still runs when the answer about the other step comes.
-        await done;
-        return null;
-      });
-      await Promise.all([done, running]);
-      await lastStep(run, ctx);
-      return ctx.get('k');
-    });
-    // The first worker's clock was an hour ahead, so its change looks later.
-    const now = Date.now();
-    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 60 * MINUTE);
-    expect(await run.dispatch()).toBe('lost');
-    clock.mockReturnValue(now);
-    answers = 1;
-    run.beforeAnswer = name => (name === 'done' ? isSet : undefined);
-    expect(await run.dispatch()).toBe('lost');
-    run.beforeAnswer = undefined;
-    // The third worker has both records, and must agree with the second.
-    expect(run.changes('running').changes[0].at).toBeGreaterThan(run.changes('done').changes[0].at);
-    expect(await run.output()).toBe('running');
   });
 
   it('never goes back in time when the next worker\'s clock is behind', async () => {
@@ -379,7 +345,7 @@ describe('a pause', () => {
     // Code outside steps edits the saved value again, as today.
     expect(await run.output()).toEqual([70_000, 14, 14]);
     const { at } = run.changes('write').changes[0];
-    expect(savedBySleep(run.pauses[0]).workflow_state_through).toEqual({ at, too_large: [at] });
+    expect(savedBySleep(run.pauses[0]).workflow_state_through).toEqual({ at });
   });
 
   it('keeps a lost value lost over a pause, and carries what the first pause included to the next', async () => {
@@ -395,14 +361,12 @@ describe('a pause', () => {
     expect(failed).toMatchObject({ errorType: 'StateLoadError', error: expect.stringContaining('"lost"') });
     const { at } = run.changes('two').changes[0];
     for (const pause of run.pauses) {
-      expect(savedBySleep(pause).workflow_state_through).toEqual({ at, lost: ['lost'], too_large: [at] });
+      expect(savedBySleep(pause).workflow_state_through).toEqual({ at, lost: ['lost'] });
       expect(Object.keys(savedBySleep(pause).workflow_state)).toEqual(['kept']);
     }
   });
 
   it('does not take a saved value for a change that is not in the saved state', async () => {
-    // Side by side, a step can finish with an earlier `at` than the saved
-    // state has, and still not be in it. Only the list says what is.
     const run = new RecordedRun(async (_run, ctx) => {
       await ctx.step('write', async () => { await ctx.set('doc', 'x'.repeat(70_000)); return null; });
       await ctx.sleep(MINUTE, 'nap');
@@ -411,7 +375,7 @@ describe('a pause', () => {
     run.resume(await run.dispatch());
     const saved = savedBySleep(run.pauses[0]);
     saved.workflow_state.doc = 'older';
-    delete saved.workflow_state_through.too_large;
+    saved.workflow_state_through.at -= 1;
     run.row.continuation_b64 = Buffer.from(JSON.stringify(saved)).toString('base64');
     expect(await run.dispatch()).toMatchObject({ eventType: 'run.failed', errorType: 'StateLoadError' });
   });

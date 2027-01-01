@@ -41,7 +41,7 @@ export async function executeFunction<T>(ctx: Context, name: string, input: unkn
     const key = anyCtx.allocateActivationKey?.('function', name);
     if (!client || !key) throw new ActivationError(ActivationErrorCode.DurabilityUnavailable, 'nested retries require activation authority');
     const snapshot = normalizeStepInput(input);
-    const request = await activationRequestFromContext(ctx, {
+    const request = activationRequestFromContext(ctx, {
       kind: ActivationKind.Function, stableKey: key, input: snapshot,
       recoveryPolicy: ActivationRecoveryPolicy.IdempotentRetry, displayName: name,
     });

@@ -123,14 +123,14 @@ describe.each(MOVES)('after %s', move => {
   it.each<[string, (ctx: any) => unknown]>([
     ['adds to it', async ctx => (await ctx.get('doc')).items.push('first')],
     ['sets it', ctx => ctx.set('doc', { items: ['first'] })],
-  ])('has every entry when the workflow fills in what is missing in the saved value, and the first step %s', async (_what, change) => {
+  ])('has every entry or none when the workflow fills in what is missing in the saved value, and the first step %s', async (_what, change) => {
     const doc = await afterMove(move, async ctx => {
       await ctx.set('doc', { items: [], notes: [], ...await ctx.get('doc') });
       await ctx.step('first', async () => { await change(ctx); return null; });
       await Promise.all(['a', 'b'].map(unit => ctx.step(unit, async () => { (await ctx.get('doc')).items.push(unit); return null; })));
     }, 'doc');
-    // Only the sleep saves the state. Without it, what steps side by side add is lost.
-    expect(doc.items).toEqual(move === 'a sleep' ? ['first', 'a', 'b'] : ['first']);
+    // Only the sleep saves the state. Without it, steps side by side bring nothing back, and nor does the one before them.
+    expect(doc.items).toEqual(move === 'a sleep' ? ['first', 'a', 'b'] : []);
   });
 
   it("goes on with the workflow's own Map when a step set another", async () => {
@@ -168,16 +168,16 @@ describe('a pause beside steps', () => {
   };
   const append = (ctx: any, name: string, ms: number) => ctx.step(name, async () => { (await ctx.get('rows')).push(name); await pause(ms); return null; });
 
-  it.each<[string, (ctx: any) => unknown, RunOptions, string[]]>([
+  it.each<[string, (ctx: any) => unknown, RunOptions, string[] | undefined]>([
     ['a sleep', ctx => ctx.sleep(60_000, 'nap'), {}, ['first', 'a', 'b']],
     ['a signal on a push worker', ctx => ctx.waitForSignal('go'), { mode: 'push' }, ['first', 'a', 'b']],
-    // These save no state. Without the recovery even the first entry is gone.
-    ['a question', ctx => ctx.waitForUser('ok?'), {}, ['first']],
-    ['a signal on a pull worker', ctx => ctx.waitForSignal('go'), {}, ['first']],
+    // These save no state, so the next worker has none of the entries.
+    ['a question', ctx => ctx.waitForUser('ok?'), {}, undefined],
+    ['a signal on a pull worker', ctx => ctx.waitForSignal('go'), {}, undefined],
   ])('waits for them, so %s has what they added when it saves the state', async (_what, wait, options, expected) => {
     const body = (ctx: any) => Promise.all([append(ctx, 'a', 10), append(ctx, 'b', 30), pause(5).then(() => wait(ctx))]);
     expect(await afterPause(body, options)).toEqual(expected);
-    expect(await afterPause(body, { ...options, recovers: false })).toEqual(expected.length > 1 ? expected : undefined);
+    expect(await afterPause(body, { ...options, recovers: false })).toEqual(expected);
   });
 
   it.each(['sleep', 'waitForUser', 'waitForSignal'])('cannot be a %s in a step', async method => {

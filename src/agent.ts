@@ -823,7 +823,7 @@ export class Agent {
       );
     }
     const stableKey = reserved?.stableKey ?? this.allocateChildKey(ctx);
-    const request = await childActivationRequestFromContext(ctx, {
+    const called = childActivationRequestFromContext(ctx, {
       childName: this.name,
       stableKey,
       input: {
@@ -836,7 +836,7 @@ export class Agent {
     });
     let decision: ActivationDecision | undefined;
     const startMs = Date.now();
-    const response = await client.run(request, async () => {
+    const response = await client.run(called, async () => {
       if (!decision) {
         throw new ActivationError(
           ActivationErrorCode.UnknownOutcome,
@@ -870,6 +870,7 @@ export class Agent {
       failureRetryable: true,
       failureExternalOutcomeCertainty: 'UNKNOWN',
     });
+    const request = await called;
     const expectedId = await activationId(
       request.projectId,
       request.runId,

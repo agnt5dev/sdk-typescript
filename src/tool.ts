@@ -178,7 +178,7 @@ export class Tool<TInput = any, TOutput = any> {
       }
       // The arguments the activation hashes, and the ones the handler runs on.
       const toolArgs = normalizeStepInput(args) as Record<string, any>;
-      const request = await activationRequestFromContext(ctx, {
+      const request = activationRequestFromContext(ctx, {
         kind: ActivationKind.Tool,
         stableKey: stableKey ? `tool:${this.name}:${stableKey}` : sequentialToolKey(ctx, this.name),
         input: { name: this.name, arguments: toolArgs },

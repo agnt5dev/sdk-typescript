@@ -528,6 +528,7 @@ class SimpleContext implements Context {
 
     const unnamed = `sleep:sleep_${this._stepCounter}`;
     this._stepCounter += 1;
+    const ended = this._stepState?.startWait();
     if (this.metadata.durable_suspension_v1 !== 'true') {
       await new Promise<void>(resolve => setTimeout(resolve, durationMs));
     } else if (name) {
@@ -535,6 +536,8 @@ class SimpleContext implements Context {
     } else {
       await this.durableSleep(unnamed, durationMs);
     }
+    // Not when it throws. A sleep that pauses the run goes on in the next dispatch.
+    ended?.();
   }
 
   /**
@@ -980,7 +983,7 @@ class SimpleContext implements Context {
   }
 
   private changeState(key: string, value: unknown, operation: 'set' | 'delete'): Promise<boolean> {
-    const step = this._stepState?.currentScope();
+    const moment = this._stepState?.moment();
     const change = this._stateWrites.then(async () => {
       if (this._persistWorkflowState) {
         if (!this._emitter) throw new Error('Workflow state requires a checkpoint emitter');
@@ -989,9 +992,9 @@ class SimpleContext implements Context {
         ));
       }
       const existed = this.state.has(key) || (this._stepState?.isLost(key) ?? false);
-      if (this._stepState) {
-        if (operation === 'delete') this._stepState.delete(key, step);
-        else this._stepState.set(key, value, step);
+      if (this._stepState && moment) {
+        if (operation === 'delete') this._stepState.delete(key, moment);
+        else this._stepState.set(key, value, moment);
       } else if (operation === 'delete') this.state.delete(key);
       else this.state.set(key, value);
       this._stateDirty = true;
@@ -999,7 +1002,7 @@ class SimpleContext implements Context {
     });
     // Ordering is per workflow. The caller still receives every write error.
     this._stateWrites = change.then(() => {}, () => {});
-    this._stepState?.noteWrite(step, change);
+    if (moment) this._stepState?.noteWrite(moment, change);
     return change;
   }
 
@@ -1051,6 +1054,7 @@ class SimpleContext implements Context {
       return this._userResponses.get(pauseIndex)!;
     }
 
+    this._stepState?.startWait();
     // First-time path: emit workflow.paused for push execution, then throw to
     // unwind the handler. Pull execution returns the pause through CompleteJob.
     //
@@ -1156,6 +1160,7 @@ class SimpleContext implements Context {
     const waitingStep = name || signalName;
     const key = signalCacheKey(signalName, waitingStep);
     if (this._stepCache.has(key)) return this._stepCache.get(key) as T;
+    this._stepState?.startWait();
     // A signal may never come; let other steps finish before releasing their lease.
     await this._activationClient?.holdWhileInFlight(this.runId, 0, undefined, this._signal);
     const checkpointState = this.resumeCheckpointState();
@@ -1223,7 +1228,7 @@ class SimpleContext implements Context {
     const body = () => (fn as (input: I) => T | Promise<T>)(input);
 
     if (this._activationClient) {
-      const request = await stepActivationRequest({
+      const request = stepActivationRequest({
         metadata: this.metadata,
         invocationId: this.invocationId,
         runId: this.runId,

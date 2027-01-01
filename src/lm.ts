@@ -45,6 +45,7 @@ import {
   recordedState,
   runWithActivation,
   sha256,
+  identifyState,
   stateEvidence,
 } from './activation.js';
 import type {
@@ -1186,14 +1187,7 @@ export class LM {
     }
     const policy = modelRecoveryPolicy(request.config?.recoveryPolicy);
     const model = validateModelForProvider(request.model, this.providerName);
-    const activationRequest = await activationRequestFromContext(context, {
-      kind: ActivationKind.Model,
-      stableKey: context.allocateActivationKey('model', model),
-      input: await durableModelInput({ ...request, model }),
-      recoveryPolicy: policy,
-      displayName: model,
-      inputData: durableModelRecordInput({ ...request, model }, this.providerName),
-    });
+    const activationRequest = this.activationRequest(request, context, model, policy);
     let decision: ActivationDecision | undefined;
     const started = Date.now();
     const response = await client.run<GenerateResponse>(activationRequest, () => {
@@ -1221,6 +1215,7 @@ export class LM {
         model,
       }),
       completionEvidence: modelTerminalEvidence,
+      runsCode: false,
     });
     // A replayed final recorded before the fallback existed can lack
     // structuredOutput; recover it the same way the first call would.
@@ -1329,6 +1324,19 @@ export class LM {
       : chunk)).catch((error: unknown) => { throw nativeLmError(error); }));
   }
 
+  private async activationRequest(
+    request: GenerateRequest, context: DurableModelContext, model: string, recoveryPolicy: ActivationRecoveryPolicy,
+  ): Promise<BeginActivationRequest> {
+    return activationRequestFromContext(context, {
+      kind: ActivationKind.Model,
+      stableKey: context.allocateActivationKey!('model', model),
+      input: await durableModelInput({ ...request, model }),
+      recoveryPolicy,
+      displayName: model,
+      inputData: durableModelRecordInput({ ...request, model }, this.providerName),
+    });
+  }
+
   private async streamDurable(
     request: GenerateRequest,
     context: DurableModelContext,
@@ -1343,18 +1351,12 @@ export class LM {
     }
     const policy = modelRecoveryPolicy(request.config?.recoveryPolicy);
     const model = validateModelForProvider(request.model, this.providerName);
-    const activationRequest = await activationRequestFromContext(context, {
-      kind: ActivationKind.Model,
-      stableKey: context.allocateActivationKey('model', model),
-      input: await durableModelInput({ ...request, model }),
-      recoveryPolicy: policy,
-      displayName: model,
-      inputData: durableModelRecordInput({ ...request, model }, this.providerName),
-    });
     // The callback can change the workflow's state, which only a stream that fails
     // records. Its own evidence is far under 1 KiB.
-    const state = client.startState(activationRequest, MAX_STATE_CHANGES_BYTES - 1024);
+    const state = client.startState(MAX_STATE_CHANGES_BYTES - 1024);
     try {
+      const activationRequest = await this.activationRequest(request, context, model, policy);
+      identifyState(state, activationRequest);
       return await this.streamRecorded(request, model, policy, client, activationRequest, callback, state);
     } finally {
       state?.end();
@@ -1370,7 +1372,6 @@ export class LM {
     callback: (chunk: StreamChunk) => void,
     state: StepStateRun | undefined,
   ): Promise<void> {
-    state?.asking();
     const decision = await client.begin(activationRequest);
     if (decision.kind === 'REPLAY') {
       if (!decision.replayOutput) {
@@ -1385,6 +1386,7 @@ export class LM {
         decodeDurableModelResponse(decision.replayOutput),
         request.config?.responseFormat,
       );
+      await state?.apply(undefined, decision.acceptedJournalOffset);
       // The callback runs again, so it makes its own changes to the state again.
       if (replayed.text) callback({ chunkType: 'delta', content: replayed.text });
       callback({ chunkType: 'completed', response: replayed });
@@ -1392,7 +1394,7 @@ export class LM {
     }
     if (decision.kind !== 'EXECUTE') {
       // The callback of a stream that failed doesn't run again.
-      await state?.apply(recordedState(decision));
+      await state?.apply(recordedState(decision), decision.acceptedJournalOffset);
       const failed = recordedFailure(decision, 'MODEL_STREAM_INTERRUPTED');
       // A stream that ended without a response failed with an unknown outcome
       // the first time too.

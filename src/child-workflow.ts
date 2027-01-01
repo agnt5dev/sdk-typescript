@@ -69,20 +69,24 @@ export async function runChildWorkflow<T>(ctx: Context, name: string, input: unk
   }
   const activationClient = (ctx as Context & { getActivationClient?(): ActivationClient }).getActivationClient?.();
   if (!activationClient || !allocator) throw new ConfigurationError('Managed child workflows require activation authority');
-  let request = await childActivationRequestFromContext(ctx, { childName: name, stableKey: key, input });
-  const id = await activationId(request.projectId, request.runId, request.parentActivationId, request.kind, request.stableKey);
-  const idempotencyKey = `agnt5:child:${id}`;
-  const childRunId = invocationRunId(request.projectId, idempotencyKey);
-  request = { ...request, child: { ...request.child!, childRunId } };
+  let [idempotencyKey, childRunId] = ['', ''];
+  const childRequest = async () => {
+    const request = await childActivationRequestFromContext(ctx, { childName: name, stableKey: key, input });
+    const id = await activationId(request.projectId, request.runId, request.parentActivationId, request.kind, request.stableKey);
+    idempotencyKey = `agnt5:child:${id}`;
+    childRunId = invocationRunId(request.projectId, idempotencyKey);
+    return { ...request, child: { ...request.child!, childRunId } };
+  };
   let decision: ActivationDecision | undefined;
   const start = Date.now();
-  const { result } = await activationClient.run(request, () => runWithActivation(decision!, () => join(idempotencyKey, childRunId)), {
+  const { result } = await activationClient.run(childRequest(), () => runWithActivation(decision!, () => join(idempotencyKey, childRunId)), {
     encodeOutput: encodeActivationOutput,
     decodeOutput: decodeActivationOutput<T>,
     latencyMs: () => Date.now() - start,
     onAdmitted: admitted => { decision = admitted; },
     failureErrorCode: 'CHILD_FAILED',
     failureRetryable: true,
+    runsCode: false,
   });
   return result;
 }

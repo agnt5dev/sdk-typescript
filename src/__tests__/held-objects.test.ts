@@ -14,7 +14,7 @@ type Path = Array<string | number>;
 interface Edit { name: string; before: unknown; after: unknown; edited: Array<[Path, Path | null]> }
 interface Act {
   do: string; step?: string; inside?: string; key: string; value?: unknown; held?: string; path?: Path; as: string;
-  in: string; at: string | number; late?: string[]; unless_set?: string[]; changes?: any[];
+  in: string; at: string | number; not_recorded?: true; changes?: any[];
 }
 interface Run {
   name: string; saved?: { state: Record<string, unknown>; through?: unknown }; records?: Record<string, unknown>; acts: Act[];
@@ -51,21 +51,28 @@ class Worker {
   }
 
   set(key: string, value: unknown): void {
-    this.recovery.set(key, value, this.recovery.currentScope());
+    this.recovery.set(key, value, this.recovery.moment());
+  }
+
+  /** A step is called. */
+  call(name: string): StepStateRun {
+    const step = this.recovery.start();
+    step.identify(name, name);
+    return step;
   }
 
   /** Run one whole step. Returns its record. */
-  async step(name: string, body: () => void): Promise<Uint8Array | undefined> {
-    const step = this.recovery.start(name);
+  async step(name: string, body: () => void | Promise<void>): Promise<Uint8Array | undefined> {
+    const step = this.call(name);
     await step.execute(body);
+    const { changes } = step;
     step.end();
-    return step.changes;
+    return changes;
   }
 
-  async reach(name: string, record: Uint8Array | undefined): Promise<void> {
-    const step = this.recovery.start(name);
-    step.asking();
-    await step.apply(record);
+  /** Skip a step that finished before, whose outcome has the place `endedAt` in the journal. */
+  async reach(record: Uint8Array | undefined, endedAt = 1, step = this.call('edit')): Promise<void> {
+    await step.apply(record, BigInt(endedAt));
     step.end();
   }
 }
@@ -137,7 +144,7 @@ describe('the edits shared with the Python SDK', () => {
     const old = objectsIn(own);
     const byPath = new Map(wasIn(after).map(path => [JSON.stringify(path), at(own, path)]));
     next.set('rows', own);
-    await next.reach('edit', record);
+    await next.reach(record);
     expect(next.get('rows')).toEqual(expected);
     checkKept(after, next.get('rows'), path => byPath.get(JSON.stringify(path)), old);
   });
@@ -149,7 +156,10 @@ describe('the runs shared with the Python SDK', () => {
     vi.spyOn(Date, 'now').mockImplementation(() => now += 1);
     let worker = new Worker(run.saved);
     const records = new Map(Object.entries(run.records ?? {}).map(([name, record]) => [name, bytes(record) as Uint8Array | undefined]));
+    /** The place of each outcome in the journal. */
+    const ended = new Map([...records.keys()].map((name, index) => [name, index + 1]));
     const steps = new Map<string, { step: StepStateRun; endTry?: () => Promise<void> }>();
+    const waits = new Map<string | undefined, () => void>();
     const held = new Map<string, any>();
     /** A copy of a value, with the very lists and objects that it names. */
     const withHeld = (value: any): any => {
@@ -170,162 +180,281 @@ describe('the runs shared with the Python SDK', () => {
       const ran = step.execute(() => finished);
       steps.set(name, { step, endTry: async () => { finish(); await ran; } });
     };
+    const moveOn = (next: Worker) => {
+      worker = next;
+      for (const each of [held, steps, waits]) each.clear();
+    };
     const acts: Record<string, (act: Act) => unknown> = {
-      call: ({ step, inside }) => { steps.set(step!, { step: within(inside, () => worker.recovery.start(step!)) }); },
+      call: ({ step, inside }) => { steps.set(step!, { step: within(inside, () => worker.call(step!)) }); },
       start: ({ step, inside }) => {
         const called = steps.get(step!);
-        tryStep(step!, called && !called.endTry ? called.step : within(inside, () => worker.recovery.start(step!)));
+        tryStep(step!, called && !called.endTry ? called.step : within(inside, () => worker.call(step!)));
       },
       try_again: async ({ step }) => {
         const each = steps.get(step!)!;
         await each.endTry!();
         tryStep(step!, each.step);
       },
-      finish: async ({ step, changes }) => {
+      finish: async ({ step, changes, not_recorded: notRecorded }) => {
         const each = steps.get(step!)!;
         await each.endTry!();
-        records.set(step!, each.step.changes);
+        const record = each.step.changes;
+        records.set(step!, record);
+        ended.set(step!, ended.size + 1);
         each.step.end();
+        expect(read(record)?.not_recorded).toBe(notRecorded);
         if (!changes) return;
-        const recorded = (read(each.step.changes)?.changes ?? []).map(({ at: _at, ...change }: any) =>
+        const recorded = (read(record)?.changes ?? []).map(({ at: _at, ...change }: any) =>
           'sha256' in change ? { ...change, sha256: /^[0-9a-f]{64}$/.test(change.sha256) } : change);
         expect(recorded).toEqual(changes);
       },
-      reach: ({ step, inside }) => within(inside, () => worker.reach(step!, records.get(step!))),
+      reach: async ({ step, inside }) => {
+        const called = steps.get(step!);
+        const call = called && !called.endTry ? called.step : within(inside, () => worker.call(step!));
+        await worker.reach(records.get(step!), ended.get(step!), call);
+      },
+      wait: ({ step }) => { waits.set(step, within(step, () => worker.recovery.startWait())); },
+      waited: ({ step }) => { waits.get(step)!(); },
       set: ({ step, key, value, held: name }) => within(step, () => worker.set(key, name ? held.get(name) : withHeld(value))),
+      delete: ({ step, key }) => within(step, () => worker.recovery.delete(key, worker.recovery.moment())),
+      clear: ({ step }) => within(step, () => worker.recovery.clear(worker.recovery.moment())),
+      expect: ({ key, value }) => { expect(worker.get(key)).toEqual(value); },
       get: ({ step, key, path, as }) => { held.set(as, within(step, () => at(worker.get(key), path ?? []))); },
       put: ({ in: name, at: key, value }) => { held.get(name)[key] = structuredClone(value); },
       append: ({ in: name, value }) => { held.get(name).push(structuredClone(value)); },
       insert: ({ in: name, at: key, value }) => { held.get(name).splice(key, 0, structuredClone(value)); },
       remove: ({ in: name, at: key }) => { held.get(name).splice(key, 1); },
-      pause: ({ late, unless_set: unlessSet = [] }) => {
+      pause: ({ not_recorded: notRecorded = false }) => {
         const through = JSON.parse(JSON.stringify(worker.recovery.through()));
-        expect(Object.keys(through.late ?? {})).toEqual(late);
-        expect(Object.keys(through.late_unless_set ?? {})).toEqual(unlessSet);
-        worker = new Worker({ state: JSON.parse(JSON.stringify(Object.fromEntries(worker.state))), through });
-        held.clear();
-        steps.clear();
+        expect('not_recorded_at' in through).toBe(notRecorded);
+        moveOn(new Worker({ state: JSON.parse(JSON.stringify(Object.fromEntries(worker.state))), through }));
       },
-      lose_worker: () => {
-        worker = new Worker();
-        held.clear();
-        steps.clear();
-      },
+      lose_worker: () => moveOn(new Worker()),
     };
     for (const act of run.acts) await acts[act.do]!(act);
     for (const [key, value] of Object.entries(run.values)) expect(worker.get(key)).toEqual(value);
-    for (const key of run.absent) expect(worker.state.has(key) || worker.get(key) !== undefined).toBe(false);
+    for (const key of run.absent) expect(worker.state.has(key) || worker.get(key) !== undefined, key).toBe(false);
     for (const key of run.unreadable) expect(() => worker.get(key)).toThrow(StateLoadError);
     if (run.through) expect(worker.recovery.through()).toEqual(run.through);
   });
 });
 
-describe('steps side by side', () => {
-  /** A step whose code goes on for as long as the test says. */
-  const begin = (worker: Worker, name: string) => {
-    const step = worker.recovery.start(name);
-    let finish = () => {};
-    const ran = step.execute(() => new Promise<void>(resolve => { finish = resolve; }));
-    const end = async () => { finish(); await ran; step.end(); return step.changes; };
-    return { within: <T>(act: () => T): T => { let result!: T; step.within(() => { result = act(); }); return result; }, end };
-  };
-  const marked = (worker: Worker) => Object.keys(worker.recovery.through().late_unless_set ?? {});
-  const clear = (worker: Worker) => worker.recovery.clear(worker.recovery.currentScope());
+describe('a list that a step sets after a clear', () => {
+  const clear = (worker: Worker) => worker.recovery.clear(worker.recovery.moment());
 
   it.each<[string, (worker: Worker) => unknown]>([
     ['the step itself', worker => clear(worker)],
     ['a step inside it', worker => worker.step('inner', () => clear(worker))],
-    ['a finished step inside it', worker => worker.reach('inner', bytes({ cleared_at: 10, changes: [] }))],
-  ])('record a list that is set after a clear by %s', async (_who, clears) => {
+    ['a finished step inside it', worker => worker.reach(bytes({ cleared_at: 10, changes: [] }))],
+  ])('is no edit of the one from before it: %s', async (_who, clears) => {
     const first = new Worker();
     first.set('rows', ['old']);
-    const [a, b] = [begin(first, 'a'), begin(first, 'b')];
-    a.within(() => first.set('rows', ['one']));
-    await a.within(() => clears(first));
-    a.within(() => first.set('rows', ['two']));
-    const record = await a.end();
-    await b.end();
+    const record = await first.step('a', async () => {
+      first.set('rows', ['one']);
+      await clears(first);
+      first.set('rows', ['two']);
+    });
     expect(read(record).changes).toEqual([{ key: 'rows', at: expect.any(Number), value: ['two'] }]);
     const next = new Worker();
     next.set('rows', ['old']);
-    await next.reach('a', record);
+    await next.reach(record);
     expect(next.get('rows')).toEqual(['two']);
   });
+});
 
-  it("don't record an edit of a list that another one set after the step's clear", async () => {
-    const worker = new Worker();
-    worker.set('rows', ['old']);
-    const [a, b] = [begin(worker, 'a'), begin(worker, 'b')];
-    a.within(() => { worker.set('rows', ['one']); clear(worker); });
-    b.within(() => worker.set('rows', ['b']));
-    a.within(() => worker.get('rows').push('a'));
-    expect(read(await a.end()).changes).toEqual([]);
-    expect(read(await b.end()).changes).toEqual([expect.objectContaining({ key: 'rows', value: ['b', 'a'] })]);
+describe('a step that only recorded that it changed something', () => {
+  const marker = (at: number) => bytes({ not_recorded: true, at });
+  const shape = () => ({ rows: [{ id: 1, due: new Date(0) }], more: { tags: ['a'] } });
+
+  it('gives back what the lists, objects and dates had before, in the ones that the workflow holds', async () => {
+    const first = new Worker();
+    first.set('doc', shape());
+    const record = await first.step('edit', () => {
+      const doc = first.get('doc');
+      doc.rows[0].due.setTime(1000);
+      doc.rows.push({ id: 2 });
+      doc.more.tags.length = 0;
+      delete doc.more;
+    });
+    const next = new Worker();
+    const own = shape();
+    const [rows, [row], { more }, { more: { tags } }] = [own.rows, own.rows, own, own];
+    next.set('doc', own);
+    await next.reach(record, 1);
+    expect(next.get('doc')).toEqual({ rows: [{ id: 1, due: new Date(1000) }, { id: 2 }] });
+    await next.reach(marker(read(record).changes[0].at + 1), 2, next.call('beside'));
+    const doc = next.get('doc');
+    expect(doc).toEqual(shape());
+    expect([doc === own, doc.rows === rows, doc.rows[0] === row, doc.more === more, doc.more.tags === tags]).toEqual(Array(5).fill(true));
   });
 
-  it('mark the copy that one of them set, when another that edited the list before ends later', async () => {
+  it('gives a list that the workflow took from the recorded value what the one before had', async () => {
     const worker = new Worker();
-    await worker.step('make', () => worker.set('rows', []));
-    const [a, b] = [begin(worker, 'a'), begin(worker, 'b')];
-    await a.within(() => worker.step('inner', () => worker.get('rows').push('a')));
-    b.within(() => worker.set('rows', [...worker.get('rows'), 'b']));
-    await b.end();
-    await a.end();
-    expect(worker.state.get('rows')).toEqual(['a', 'b']);
-    expect(marked(worker)).toEqual(['rows']);
+    worker.set('doc', { notes: ['first'], rows: [{ id: 1 }] });
+    await worker.reach(bytes({ cleared_at: null, changes: [{ key: 'doc', at: 10, value: { notes: ['step'], rows: [] } }] }));
+    const { notes } = worker.get('doc');
+    await worker.reach(marker(11), 2, worker.call('beside'));
+    notes.push('workflow');
+    expect(worker.get('doc')).toEqual({ notes: ['first', 'workflow'], rows: [{ id: 1 }] });
   });
 
-  it('mark it when another that had set a text before ends later', async () => {
+  it('leaves the lists, objects and dates alone that the workflow changed after they were replaced', async () => {
     const worker = new Worker();
-    worker.set('rows', ['old']);
-    const [a, b, c] = [begin(worker, 'a'), begin(worker, 'b'), begin(worker, 'c')];
-    a.within(() => worker.set('rows', 'busy'));
-    b.within(() => worker.set('rows', ['b']));
-    c.within(() => worker.set('rows', [...worker.get('rows'), 'c']));
-    expect(await c.end()).toBeUndefined();
-    await b.end();
-    await a.end();
-    expect(marked(worker)).toEqual(['rows']);
+    const own = { notes: ['first'], row: { id: 1, tags: ['a'] }, due: new Date(0), list: [1] };
+    const { notes, row, due, list } = own;
+    worker.set('doc', own);
+    worker.set('log', list);
+    const changes = (at: number) => [
+      { key: 'doc', at, value: { notes: ['step'], row: { id: 2, tags: [] }, due: new Date(5).toJSON(), list: [] } },
+      { key: 'log', at, value: ['step'] },
+    ];
+    await worker.reach(bytes({ cleared_at: null, changes: changes(10) }));
+    notes.push('workflow');
+    list.push(2);
+    await worker.reach(bytes({ cleared_at: null, changes: changes(11) }), 2, worker.call('later'));
+    row.id = 3;
+    due.setTime(7);
+    await worker.reach(marker(12), 3, worker.call('beside'));
+    expect(worker.get('doc')).toEqual({ notes: ['first', 'workflow'], row: { id: 3, tags: ['a'] }, due: new Date(7), list: [1, 2] });
+    expect([worker.get('doc').notes === notes, worker.get('log') === list, list]).toEqual([true, true, [1, 2]]);
   });
 
-  /** After every change that these tests make. */
-  const LATER = Date.now() * 1000 + 60_000_000;
-  it.each<[string, Uint8Array | undefined]>([
-    ['its value was too large to record', bytes({ cleared_at: null, changes: [{ key: 'rows', at: LATER, too_large: true }] })],
-    ["that step's changes didn't fit at all", bytes({ all_too_large_at: LATER })],
-  ])('leave a key lost when a finished step beside them lost it, as %s, also after a pause marks it', async (_why, lost) => {
-    const make = bytes({ cleared_at: null, changes: [{ key: 'rows', at: 5, value: ['first'] }] });
-    let worker = new Worker();
-    await worker.reach('make', make);
-    const [a, b] = [begin(worker, 'a'), begin(worker, 'b')];
-    a.within(() => worker.get('rows').push('a'));
-    const records = [make, await a.end(), lost, undefined];
-    await worker.reach('large', lost);
-    await b.end();
-    expect(marked(worker)).toEqual(['rows']);
-    expect(() => worker.get('rows')).toThrow(StateLoadError);
-    for (let pauses = 0; pauses < 2; pauses += 1) {
-      const through = JSON.parse(JSON.stringify(worker.recovery.through()));
-      worker = new Worker({ state: JSON.parse(JSON.stringify(Object.fromEntries(worker.state))), through });
-      expect(() => worker.get('rows')).toThrow(StateLoadError);
-      for (const [index, name] of ['make', 'a', 'large', 'b'].entries()) {
-        await worker.reach(name, records[index]);
-        expect(() => worker.get('rows')).toThrow(StateLoadError);
-      }
-    }
+  it('goes on with the list that the workflow got last, with what it did to the one before', async () => {
+    const worker = new Worker();
+    const first = { notes: ['first'], more: [0] };
+    const { more } = first;
+    worker.set('doc', first);
+    await worker.reach(bytes({ cleared_at: null, changes: [{ key: 'doc', at: 10, value: { notes: ['step'], more: [] } }] }));
+    first.notes.push('before');
+    more.push(1);
+    const doc = worker.get('doc');
+    await worker.reach(marker(11), 2, worker.call('beside'));
+    doc.notes.push('after');
+    doc.more.push(2);
+    expect(worker.get('doc')).toBe(doc);
+    expect(doc).toEqual({ notes: ['first', 'before', 'after'], more: [0, 1, 2] });
   });
 
-  it("don't mark a list that one of them recorded, when another that edited the one before ends later", async () => {
+  it('gives a date that the workflow took from the recorded value the time before', async () => {
     const worker = new Worker();
-    worker.set('rows', ['old']);
-    const [a, b, c] = [begin(worker, 'a'), begin(worker, 'b'), begin(worker, 'c')];
-    await a.within(() => worker.step('inner', () => worker.get('rows').push('a')));
-    b.within(() => worker.set('rows', 'busy'));
-    c.within(() => worker.set('rows', ['c']));
-    await c.end();
-    await b.end();
-    await a.end();
-    expect(marked(worker)).toEqual([]);
+    worker.set('doc', { due: new Date(0) });
+    worker.set('at', new Date(0));
+    await worker.reach(bytes({ cleared_at: null, changes: ['doc', 'at'].map(key => (
+      { key, at: 10, value: key === 'at' ? new Date(5).toJSON() : { due: new Date(5).toJSON() } })) }));
+    const [{ due }, whole] = [worker.get('doc'), worker.get('at')];
+    await worker.reach(marker(11), 2, worker.call('beside'));
+    expect([due, whole]).toEqual([new Date(0), new Date(0)]);
+    expect([worker.get('doc').due === due, worker.get('at') === whole]).toEqual([true, true]);
+  });
+
+  it("gives back a key that was deleted or lost, and one that wasn't there", async () => {
+    const worker = new Worker({ state: { kept: 1 }, through: { at: 5, lost: ['gone'] } });
+    await worker.reach(bytes({ cleared_at: null, changes: [
+      { key: 'kept', at: 10, deleted: true }, { key: 'gone', at: 11, value: 'set' }, { key: 'new', at: 12, value: 'set' },
+    ] }));
+    expect([worker.state.has('kept'), worker.get('gone'), worker.get('new')]).toEqual([false, 'set', 'set']);
+    await worker.reach(marker(13), 2, worker.call('beside'));
+    expect(Object.fromEntries(worker.state)).toEqual({ kept: 1 });
+    expect(() => worker.get('gone')).toThrow(StateLoadError);
+    expect(worker.recovery.through()).toEqual({ at: expect.any(Number), not_recorded_at: expect.any(Number), lost: ['gone'] });
+  });
+
+  it('warns once, with its name and no key or value', async () => {
+    const worker = new Worker();
+    worker.set('secret-key', ['secret value']);
+    await worker.reach(marker(10), 1, worker.call('vote'));
+    await worker.reach(marker(11), 2, worker.call('vote again'));
+    expect(worker.warnings).toEqual([expect.stringContaining('"vote"')]);
+    expect(worker.warnings[0]).not.toContain('secret');
+  });
+
+  it('does nothing when the last pause saved what it changed', async () => {
+    const worker = new Worker({ state: { k: 'saved' }, through: { at: 20, not_recorded_at: 20 } });
+    await worker.reach(bytes({ cleared_at: null, changes: [{ key: 'k', at: 30, value: 'later' }] }), 2);
+    await worker.reach(marker(10), 1, worker.call('beside'));
+    expect(worker.get('k')).toBe('later');
+    expect(worker.warnings).toEqual([]);
+  });
+});
+
+describe('a step that leaves changes without a record', () => {
+  const isMarker = { not_recorded: true, at: expect.any(Number) };
+
+  it('goes on from a failed try, and records what both did', async () => {
+    const worker = new Worker();
+    const failed = worker.call('write');
+    await failed.execute(() => worker.set('a', 1));
+    failed.keepForRetry();
+    failed.end();
+    expect(read(await worker.step('write', () => worker.set('b', 2))).changes).toMatchObject([{ key: 'a', value: 1 }, { key: 'b', value: 2 }]);
+    expect(read(await worker.step('next', () => worker.set('c', 3))).changes).toHaveLength(1);
+  });
+
+  it('records nothing when other code changed the key between its tries', async () => {
+    const worker = new Worker();
+    const failed = worker.call('write');
+    await failed.execute(() => worker.set('a', 1));
+    failed.keepForRetry();
+    failed.end();
+    worker.set('a', 'workflow');
+    expect(read(await worker.step('write', () => worker.set('b', 2)))).toEqual(isMarker);
+  });
+
+  it('stops the records of later steps when its outcome was never sent', async () => {
+    const worker = new Worker();
+    const cancelled = worker.call('cancelled');
+    await cancelled.execute(() => worker.set('a', 1));
+    cancelled.end();
+    expect(read(await worker.step('next', () => worker.set('b', 2)))).toEqual(isMarker);
+    expect(worker.recovery.through()).toEqual({ at: expect.any(Number), not_recorded_at: expect.any(Number) });
+  });
+
+  it('stops them when work that it left running changes the state', async () => {
+    const worker = new Worker();
+    let change = () => {};
+    const isTime = new Promise<void>(resolve => { change = resolve; });
+    let work: Promise<void> | undefined;
+    const record = await worker.step('starts work', () => { work = isTime.then(() => worker.set('a', 1)); });
+    expect(record).toBeUndefined();
+    change();
+    await work;
+    expect(read(await worker.step('next', () => worker.set('b', 2)))).toEqual(isMarker);
+  });
+
+  it("isn't one that runs no code of the user's, whatever the workflow edits meanwhile", async () => {
+    const worker = new Worker();
+    worker.set('log', []);
+    const call = worker.recovery.start({ runsCode: false });
+    call.identify('model', 'model');
+    await call.execute(async () => { worker.get('log').push('meanwhile'); });
+    expect(call.changes).toBeUndefined();
+    call.end();
+    expect(read(await worker.step('next', () => worker.set('b', 2))).changes).toHaveLength(1);
+  });
+});
+
+describe('a finished step that the runtime gives no place in the journal', () => {
+  const record = bytes({ cleared_at: null, changes: [{ key: 'k', at: 10, value: 'recorded' }] });
+  it('leaves a key alone that the workflow set after any other result', async () => {
+    const worker = new Worker();
+    await worker.reach(undefined, 1, worker.call('other'));
+    worker.set('k', 'workflow');
+    await worker.reach(record, 0);
+    expect(worker.get('k')).toBe('workflow');
+  });
+
+  it('still changes a key that the workflow set before the first result', async () => {
+    const worker = new Worker();
+    worker.set('k', 'workflow');
+    await worker.reach(record, 0);
+    expect(worker.get('k')).toBe('recorded');
+  });
+
+  it('still changes a key that only finished steps changed', async () => {
+    const worker = new Worker();
+    await worker.reach(bytes({ cleared_at: null, changes: [{ key: 'k', at: 5, value: 'first' }] }), 0, worker.call('first'));
+    await worker.reach(record, 0);
+    expect(worker.get('k')).toBe('recorded');
   });
 });
 
@@ -338,7 +467,7 @@ describe('values that only JavaScript has', () => {
     const next = new Worker();
     const own = make();
     next.set('log', own);
-    await next.reach('edit', record);
+    await next.reach(record);
     return { own, value: next.get('log'), change: read(record).changes[0] };
   };
 
@@ -395,7 +524,7 @@ describe('values that only JavaScript has', () => {
     const record = await first.step('edit', () => change(first.get('job'), value => first.set('job', value)));
     const next = new Worker();
     next.set('job', make());
-    await next.reach('edit', record);
+    await next.reach(record);
     expect(next.get('job')).toEqual({ due: new Date(1000), list: [{ at: new Date(2000) }], text: 'none' });
   });
 
@@ -417,7 +546,7 @@ describe('values that only JavaScript has', () => {
       const next = new Worker(saved);
       const own = make();
       next.set('log', own);
-      await next.reach('edit', record);
+      await next.reach(record);
       expect(next.get('log')).toBe(own);
       expect(next.warnings).toEqual([expect.stringContaining('JSON can\'t hold')]);
       expect(next.warnings[0]).not.toContain('log');
@@ -428,7 +557,7 @@ describe('values that only JavaScript has', () => {
     const first = new Worker();
     const record = await first.step('edit', () => first.set('log', new Map()));
     const next = new Worker();
-    await next.reach('edit', record);
+    await next.reach(record);
     expect(() => next.get('log')).toThrow(StateLoadError);
   });
 
@@ -449,7 +578,7 @@ describe('values that only JavaScript has', () => {
     expect(worker.warnings).toEqual([expect.stringContaining('can\'t be compared')]);
     const next = new Worker();
     next.set('log', value);
-    await next.reach('edit', bytes({ cleared_at: null, changes: [{ key: 'log', at: 5, value: { n: 2 }, edited: [[[], []]] }] }));
+    await next.reach(bytes({ cleared_at: null, changes: [{ key: 'log', at: 5, value: { n: 2 }, edited: [[[], []]] }] }));
     expect(next.get('log')).toEqual({ n: 2 });
   });
 
@@ -495,42 +624,21 @@ describe('what one step around another finds', () => {
 
     const second = new Worker();
     second.set('log', make());
-    const step = second.recovery.start('outer');
-    let reached: Promise<void> | undefined;
-    await step.execute(async () => {
-      reached = second.reach('inner', inner);
-      await reached;
+    const record = await second.step('outer', async () => {
+      await second.reach(inner);
       second.get('log').items.push('outer');
     });
-    step.end();
-    expect(read(step.changes).changes[0]).toMatchObject({ value: { items: ['inner', 'outer'] }, edited: [[[], []], [['items'], ['items']]] });
+    expect(read(record).changes[0]).toMatchObject({ value: { items: ['inner', 'outer'] }, edited: [[[], []], [['items'], ['items']]] });
   });
 
   it("doesn't take its own change for one of a finished inner step with the same time", async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1000);
     const worker = new Worker();
     const inner = bytes({ cleared_at: null, changes: [{ key: 'list', at: 1_000_000, value: ['inner'], edited: [[[], []]] }] });
-    let reached: Promise<void> | undefined;
-    await worker.step('outer', () => {
+    await worker.step('outer', async () => {
       worker.set('list', []);
-      reached = worker.reach('inner', inner);
+      await worker.reach(inner);
     });
-    await reached;
     expect(worker.get('list')).toEqual(['inner']);
-  });
-
-  it('compares steps with the same time by the outermost steps that differ', async () => {
-    const record = (value: string) => bytes({ cleared_at: null, changes: [{ key: 'k', at: 10, value }] });
-    // `b` inside `a-outer` is not greater than `a` inside `b-outer`.
-    for (const order of [['a-outer', 'b-outer'], ['b-outer', 'a-outer']]) {
-      const worker = new Worker();
-      const steps = order.map(name => [name, worker.recovery.start(name)] as const);
-      const running = steps.map(([name, step]) => step.execute(async () => {
-        await worker.reach(name === 'a-outer' ? 'b' : 'a', record(name));
-        await new Promise(resolve => { setTimeout(resolve, 5); });
-      }));
-      await Promise.all(running);
-      expect(worker.get('k')).toBe('b-outer');
-    }
   });
 });

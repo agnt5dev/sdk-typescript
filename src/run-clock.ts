@@ -156,7 +156,7 @@ export async function readRunTime(
   const position = step && step.activation === currentActivation()
     ? positionIn(step)
     : `${NAMESPACE}:${nextActivationOrdinal(NAMESPACE) ?? clock.nextOrdinal()}`;
-  const request = await activationRequestFromContext(ctx, {
+  const request = activationRequestFromContext(ctx, {
     kind: ActivationKind.Step,
     stableKey: position,
     input: null,
@@ -167,6 +167,7 @@ export async function readRunTime(
     encodeOutput: encodeCheckpointOutput,
     decodeOutput: value => decodeCheckpointOutput<string>(value),
     latencyMs: () => 0,
+    runsCode: false,
   });
   return observed(clock, result);
 }

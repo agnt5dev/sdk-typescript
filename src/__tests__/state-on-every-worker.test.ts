@@ -1,7 +1,9 @@
 /**
- * Whatever steps do side by side, inside each other and over their tries, the
- * worker that ran them and one that only has their records must hold the same
- * state. The workflows are random but fixed: a number gives the same one each time.
+ * Whatever steps do one after another, inside each other and over their tries,
+ * the worker that ran them and one that only has their records must hold the
+ * same state. After steps side by side, the next worker has all that they did or
+ * nothing, and all of it when a pause saved the state. The workflows are random
+ * but fixed: a number gives the same one each time.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { step } from '../step.js';
@@ -59,7 +61,9 @@ function inOrder(steps: Planned[]): Record<string, string> {
   return state;
 }
 
-async function compare(seed: number, { loses, writes, together }: { loses: boolean; writes: boolean; together: boolean }): Promise<{ here: unknown; next: unknown; expected?: unknown }> {
+async function compare(
+  seed: number, { loses, writes, together, saves }: { loses: boolean; writes: boolean; together: boolean; saves: boolean },
+): Promise<{ here: unknown; next: unknown; expected?: unknown }> {
   WorkflowRegistry.clear();
   const failed = new Set<string>();
   const seen: unknown[] = [];
@@ -79,7 +83,8 @@ async function compare(seed: number, { loses, writes, together }: { loses: boole
     if (together) await Promise.all(top.map(each => execute(each, ctx)));
     else for (const each of top) await execute(each, ctx);
     seen.push(Object.fromEntries(await Promise.all(KEYS.map(async key => [key, await ctx.get(key, 'nothing')]))));
-    await ctx.waitForUser('ok?');
+    if (saves) await ctx.sleep(60_000, 'nap');
+    else await ctx.waitForUser('ok?');
     return null;
   }, { writes });
   await run.output(loses ? 1 : 0);
@@ -93,15 +98,28 @@ afterEach(() => vi.restoreAllMocks());
 const COUNT = Number(process.env.STATE_WORKFLOWS ?? 60);
 
 describe.each([false, true])('step writes: %s', writes => {
-  it.each([
-    ['side by side', 'is never lost'], ['side by side', 'is lost once'],
-    ['one after another', 'is never lost'], ['one after another', 'is lost once'],
-  ])('holds the same state on the next worker after steps %s, when the worker %s', async (order, worker) => {
+  const differences = async (options: { loses: boolean; together: boolean; saves?: boolean }, allowsNone = false) => {
     const different: unknown[] = [];
     for (let seed = 0; seed < COUNT; seed += 1) {
-      const { here, next, expected = here } = await compare(seed, { loses: worker === 'is lost once', writes, together: order === 'side by side' });
-      if (![here, next].every(each => JSON.stringify(each) === JSON.stringify(expected))) different.push({ seed, here, next, expected });
+      const { here, next, expected = here } = await compare(seed, { saves: false, writes, ...options });
+      const [inNext, ...others] = [next, here, expected].map(each => JSON.stringify(each));
+      const hasNone = allowsNone && inNext === JSON.stringify(inOrder([]));
+      if (others[0] !== others[1] || (inNext !== others[0] && !hasNone)) different.push({ seed, here, next, expected });
     }
-    expect(different).toEqual([]);
-  }, 60_000 + COUNT * 200);
+    return different;
+  };
+
+  describe.each([['is never lost', false], ['is lost once', true]])('when the worker %s', (_worker, loses) => {
+    it.each([['a question', false], ['a sleep', true]])('the next one holds the same state after steps one after another and %s', async (_pause, saves) => {
+      expect(await differences({ loses, together: false, saves })).toEqual([]);
+    }, 60_000 + COUNT * 200);
+
+    it('the next one holds the same state after steps side by side and a sleep', async () => {
+      expect(await differences({ loses, together: true, saves: true })).toEqual([]);
+    }, 60_000 + COUNT * 200);
+
+    it('the next one holds the same state or none after steps side by side and a question', async () => {
+      expect(await differences({ loses, together: true }, true)).toEqual([]);
+    }, 60_000 + COUNT * 200);
+  });
 });

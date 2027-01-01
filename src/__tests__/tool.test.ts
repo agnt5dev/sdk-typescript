@@ -125,10 +125,11 @@ describe('Tool', () => {
     let capturedOptions: any;
     const client = {
       async run(
-        request: BeginActivationRequest,
+        called: Promise<BeginActivationRequest>,
         execute: () => Promise<unknown>,
         options: any,
       ) {
+        const request = await called;
         capturedRequest = request;
         capturedOptions = options;
         const decision: ActivationDecision = {
@@ -195,7 +196,8 @@ describe('Tool', () => {
     const registered = ToolRegistry.get('lookup')!;
     let capturedRequest: BeginActivationRequest | undefined;
     const client = {
-      async run(request: BeginActivationRequest, execute: () => Promise<unknown>, options: any) {
+      async run(called: Promise<BeginActivationRequest>, execute: () => Promise<unknown>, options: any) {
+        const request = await called;
         capturedRequest = request;
         await options.onAdmitted({ kind: 'EXECUTE', activationId: 'actv1_tool', attempt: 1, acceptedJournalOffset: 7n, fenceToken: new Uint8Array([1]) });
         return { result: await execute(), receipt: {} };
@@ -393,7 +395,8 @@ describe('Tool confirmation', () => {
     // Replays what an activation recorded, the way the runtime does on resume.
     const recorded = new Map<string, unknown>();
     const client = {
-      async run(request: BeginActivationRequest, execute: () => Promise<unknown>, options: any) {
+      async run(called: Promise<BeginActivationRequest>, execute: () => Promise<unknown>, options: any) {
+        const request = await called;
         if (recorded.has(request.stableKey)) return { result: recorded.get(request.stableKey), receipt: {} };
         await options.onAdmitted({
           kind: 'EXECUTE', activationId: `actv1_${request.stableKey}`, attempt: 1,

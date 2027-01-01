@@ -644,6 +644,8 @@ export interface ActivationRunOptions<T> {
   completionUsage?(result: T): ActivationUsage;
   completionEvidence?(result: T): ActivationEvidence[] | Promise<ActivationEvidence[]>;
   failureEvidence?(error: unknown): ActivationEvidence[] | Promise<ActivationEvidence[]>;
+  /** False when `execute` runs no code of the user's, which could change the workflow's state. */
+  runsCode?: boolean;
 }
 
 /** Whether `AGNT5_ACTIVATION_WRITES=classic` turned step writes off. */
@@ -736,6 +738,11 @@ function isLostStateError(error: unknown): boolean {
 export async function stateEvidence(state: StepStateRun | undefined): Promise<ActivationEvidence[]> {
   const payload = state?.changes;
   return payload ? [{ evidenceType: STATE_CHANGES_EVIDENCE, payload, sha256: await sha256(payload) }] : [];
+}
+
+/** Which step it is that the state's changes belong to. */
+export function identifyState(state: StepStateRun | undefined, request: BeginActivationRequest): void {
+  state?.identify(`${request.parentActivationId}/${request.kind}/${request.stableKey}`, request.displayName);
 }
 
 /** Evidence for a step write, which has none of its own to send. */
@@ -982,15 +989,18 @@ export class ActivationClient {
   }
 
   async run<T>(
-    request: BeginActivationRequest,
+    called: BeginActivationRequest | Promise<BeginActivationRequest>,
     execute: () => T | Promise<T>,
     options: ActivationRunOptions<T>,
   ): Promise<ActivationRunResult<T>> {
-    const release = this.track(request.runId);
-    // `LM.generate` runs no code of the user's that could change the state. A
-    // stream does, in its callback, and calls `startState` itself.
-    const state = request.kind === ActivationKind.Model ? undefined : this.startState(request);
+    // Before anything is awaited, because this is open beside what the caller
+    // starts next. So a caller whose request takes a while passes its promise.
+    const state = this.stepState?.start({ runsCode: options.runsCode });
+    let release: (() => void) | undefined;
     try {
+      const request = await called;
+      release = this.track(request.runId);
+      identifyState(state, request);
       if (request.child) {
         // A child needs its parent active. A written step that hasn't
         // recorded its start yet records it now, and the child waits for it.
@@ -1004,12 +1014,13 @@ export class ActivationClient {
       return await this.runAdmitted(request, execute, options, state);
     } finally {
       state?.end();
-      release();
+      release?.();
     }
   }
 
-  startState(request: BeginActivationRequest, limit?: number): StepStateRun | undefined {
-    return this.stepState?.start(`${request.parentActivationId}/${request.kind}/${request.stableKey}`, limit);
+  /** For a call that doesn't go through `run`, in the tick it is made in. `limit` is as in `StepStateRecovery.start`. */
+  startState(limit: number): StepStateRun | undefined {
+    return this.stepState?.start({ limit });
   }
 
   private usesStepWrites(request: BeginActivationRequest): boolean {
@@ -1147,7 +1158,6 @@ export class ActivationClient {
       };
     }
 
-    state?.asking();
     const result = await this.transport.write!(write);
     switch (result.outcome) {
       case 'WRITTEN':
@@ -1237,7 +1247,7 @@ export class ActivationClient {
         // admits the attempt that ran.
         if (decision.kind === 'EXECUTE') return this.runAdmitted(request, execute, options, state, { run: ran, attempt });
         if (decision.kind === 'REPLAY') return this.replay(decision, options, state);
-        await state?.apply(recordedState(decision));
+        await state?.apply(recordedState(decision), decision.acceptedJournalOffset);
         throw refusedDecision(decision, options);
       }
       case 'REFUSED':
@@ -1364,7 +1374,7 @@ export class ActivationClient {
     }
     await options.onAdmitted?.(decision);
     const result = options.decodeOutput(decision.replayOutput);
-    await state?.apply(recordedState(decision));
+    await state?.apply(recordedState(decision), decision.acceptedJournalOffset);
     await options.onCompleted?.(decision, decision, result);
     return { result, receipt: decision };
   }
@@ -1390,12 +1400,11 @@ export class ActivationClient {
     admitted?: ActivationDecision,
   ): Promise<ActivationRunResult<T>> {
     while (true) {
-    if (!admitted) state?.asking();
     const decision = admitted ?? await this.begin(request);
     admitted = undefined;
     if (decision.kind === 'REPLAY') return this.replay(decision, options, state);
     if (decision.kind !== 'EXECUTE') {
-      await state?.apply(recordedState(decision));
+      await state?.apply(recordedState(decision), decision.acceptedJournalOffset);
       throw refusedDecision(decision, options);
     }
     const prior = ran?.attempt === decision.attempt ? ran.run : undefined;

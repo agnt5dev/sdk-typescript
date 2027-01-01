@@ -93,6 +93,38 @@ function canBeEdited(container: Container): boolean {
 /** What a list or object holds, as it is compared. A date can change in place too, so it counts by its JSON. */
 const compared = (item: unknown) => isObject(item) && !isContainer(item) ? toJson(item) : item;
 
+/** A list's items, or an object's keys, each with what is under it. `onOther` is told about dates and the like. */
+function contentsOf(container: Container, onOther?: (item: object, index: number, contents: unknown[]) => void): unknown[] {
+  const contents: unknown[] = [];
+  const note = (item: unknown) => {
+    if (isObject(item) && !isContainer(item)) onOther?.(item, contents.length, contents);
+    contents.push(compared(item));
+  };
+  if (Array.isArray(container)) for (const item of container) note(item);
+  else {
+    for (const key of Object.keys(container)) {
+      contents.push(key);
+      note(itemOf(container, key));
+    }
+  }
+  return contents;
+}
+
+/** Undoes what finished steps' records do to a value, and what they replace it with. */
+export interface Undo {
+  /** Around each of the records. */
+  beforeRecord(): void;
+  afterRecord(): void;
+  /**
+   * Give the lists and objects in the value what they held, and return the value.
+   *
+   * `taken` is the value there now, when code got it since, and can hold the
+   * lists and objects of. Then that one gets what the value held, and so does
+   * each one in it that is where another one was. The code goes on with these.
+   */
+  putBack(taken?: object): object;
+}
+
 /** The lists and objects in a value, and what each of them held when this was made. */
 export class HeldObjects {
   /** A list's items, or an object's keys, each with what is under it. A large state has many of them, so they are kept flat. */
@@ -102,6 +134,8 @@ export class HeldObjects {
   private json?: string;
   /** Code in the value, such as a getter, threw while it was compared. It then counts as unchanged. */
   private isBroken = false;
+  /** The dates and the like, which `held` has as JSON, by where it has them. */
+  private readonly others = new Map<unknown[], Array<{ index: number; item: object }>>();
 
   /** `onBroken` is told once when the value can't be compared. */
   constructor(readonly value: object, private readonly onBroken: () => void = () => {}) {
@@ -124,12 +158,82 @@ export class HeldObjects {
     const found: Container[] = isContainer(value) ? [value] : [];
     for (const container of found) {
       if (this.held.has(container)) continue;
-      const contents: unknown[] = [];
-      for (const key of Array.isArray(container) ? [] : Object.keys(container)) contents.push(key, compared(itemOf(container, key)));
-      if (Array.isArray(container)) for (const item of container) contents.push(compared(item));
+      const contents = contentsOf(container, (item, index, all) => {
+        const others = this.others.get(all) ?? [];
+        others.push({ index, item });
+        this.others.set(all, others);
+      });
       this.held.set(container, contents);
       for (const item of contents) if (isContainer(item)) found.push(item);
     }
+  }
+
+  /**
+   * Call before a finished step's record changes the value, or replaces it. What
+   * this returns can make that undone, except in the lists, objects and dates
+   * that other code changed meanwhile.
+   */
+  startUndo(): Undo {
+    /** What others than code made of the ones that changed. */
+    const made = new Map<object, unknown[]>();
+    const byCode = new Set<object>();
+    const noteCode = () => {
+      for (const [container, contents] of this.held) {
+        if (!byCode.has(container) && !holds(container as Container, made.get(container) ?? contents)) byCode.add(container);
+      }
+    };
+    return {
+      beforeRecord: () => this.unlessBroken(noteCode, undefined),
+      afterRecord: () => this.unlessBroken(() => {
+        for (const [container, contents] of this.held) {
+          if (holds(container as Container, contents)) made.delete(container);
+          else made.set(container, contentsOf(container as Container));
+        }
+      }, undefined),
+      putBack: taken => this.unlessBroken(() => {
+        noteCode();
+        return this.putBack(byCode, taken);
+      }, this.value),
+    };
+  }
+
+  /** `byCode` keep what they have, and `taken` is as in `Undo`. */
+  private putBack(byCode: Set<object>, taken?: object): object {
+    const fills: Array<() => void> = [];
+    const itemsIn = (container: Container) => {
+      const contents = byCode.has(container) ? undefined : this.held.get(container);
+      return contents ? this.itemsOf(container, contents) : new Map(keysOf(container).map(key => [key, itemOf(container, key)]));
+    };
+    /** What to have for `was`, when code can hold `now`, which is in its place. */
+    const choose = (was: unknown, now: unknown): unknown => {
+      if (now === was || !isObject(was) || !isObject(now) || this.held.has(now)) return was;
+      if (isDate(was) && isDate(now)) {
+        (now as Date).setTime(Number(was));
+        return now;
+      }
+      if (!sameKind(now, was) || !canBeEdited(now as Container)) return was;
+      put(now as Container, itemsIn(was as Container), now as Container);
+      return now;
+    };
+    const put = (target: Container, items: Map<string | number, unknown>, taken?: Container) => {
+      if (!canBeEdited(target)) return;
+      if (taken) for (const [key, was] of items) if (has(taken, key)) items.set(key, choose(was, itemOf(taken, key)));
+      fills.push(() => fill(target, items));
+    };
+    const value = choose(this.value, taken) as object;
+    for (const container of this.held.keys()) {
+      if (!byCode.has(container)) put(container as Container, itemsIn(container as Container), container === taken ? container as Container : undefined);
+    }
+    for (const each of fills) each();
+    return value;
+  }
+
+  private itemsOf(container: Container, contents: unknown[]): Map<string | number, unknown> {
+    const own = new Map(this.others.get(contents)?.map(({ index, item }) => [index, item]));
+    const at = (index: number) => own.get(index) ?? contents[index];
+    return new Map<string | number, unknown>(Array.isArray(container)
+      ? contents.map((_, index) => [index, at(index)])
+      : contents.flatMap((key, index) => index % 2 === 0 ? [[key as string, at(index + 1)]] : []));
   }
 
   /** Whether anything in the value was edited since. */
@@ -144,15 +248,14 @@ export class HeldObjects {
   /**
    * What the step kept in `now`, the value after it, which JSON can hold. That
    * is this value when the step edited it in place, or another one that the step
-   * gave the key, such as a copy with the same lists in it. `isSet` says that
-   * the step gave it.
+   * gave the key, such as a copy with the same lists in it.
    *
    * One is listed when its place or anything in it changed, and when it is
    * inside a new one. One that is in several places is listed at each, and the
-   * value itself always, unless the step set it.
+   * value itself always.
    */
-  keptIn(now: object, isSet: boolean): Edited {
-    return this.unlessBroken(() => this.findKept(now, isSet), []);
+  keptIn(now: object): Edited {
+    return this.unlessBroken(() => this.findKept(now), []);
   }
 
   /** Whether one of the lists and objects is in `value`, as in a copy. */
@@ -168,7 +271,7 @@ export class HeldObjects {
     }, false);
   }
 
-  private findKept(now: object, isSet: boolean): Edited {
+  private findKept(now: object): Edited {
     const places = this.places ??= this.findPlaces();
     const found: Array<Kept | undefined> = [];
     /** Where the visit is. */
@@ -179,7 +282,7 @@ export class HeldObjects {
       const before = places.get(item);
       const isInPlace = isRoot ? item === this.value
         : before !== undefined && state === 'stayed' && before.around === around && before.key === path[path.length - 1];
-      const isKept = before !== undefined && !(isRoot && isSet) && canBeEdited(item);
+      const isKept = before !== undefined && canBeEdited(item);
       const index = found.push(undefined) - 1;
       let isListed = isKept && (isRoot || !isInPlace || !holds(item, this.held.get(item)!));
       const inside = !isKept ? 'new' : isInPlace ? 'stayed' : 'moved';

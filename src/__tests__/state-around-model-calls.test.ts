@@ -65,16 +65,18 @@ describe('state that a stream callback changes', () => {
     expect(calls.made).toBe(1);
   });
 
-  it('gives way to a step beside it that changed the key later', async () => {
+  it.each([true, false])('comes back alone when a step beside it changed the key later (recovery: %s)', async recovers => {
     const { seen } = await beforeAndAfter(async ctx => {
-      const streamed = ask(text => { void ctx.set('status', text); });
+      let written: Promise<void> | undefined;
+      const streamed = ask(text => { written = ctx.set('status', text); });
       await Promise.all([streamed, ctx.step('beside', async () => {
         await streamed;
         await ctx.set('status', 'beside');
         return null;
       })]);
-    }, 'status');
-    expect(seen).toEqual(['beside', 'beside']);
+      await written;
+    }, 'status', { recovers });
+    expect(seen).toEqual(['beside', 'one two']);
   });
 
   it('comes back when the stream failed and the workflow caught it, though the callback is not called again', async () => {

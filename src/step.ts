@@ -73,7 +73,7 @@ export async function runDeclaredStep<I, O>(
   if (snapshot === undefined && (handler.length > 1 || Object.prototype.hasOwnProperty.call(options ?? {}, 'input'))) {
     throw new ActivationError(ActivationErrorCode.InvalidArgument, 'declared step input must be supplied and must not be undefined');
   }
-  const request = await stepActivationRequest({ metadata: ctx.metadata ?? {}, invocationId: ctx.invocationId,
+  const request = stepActivationRequest({ metadata: ctx.metadata ?? {}, invocationId: ctx.invocationId,
     runId: ctx.runId, componentName: ctx.metadata?.component_name || ctx.serviceName,
     stepName: declared.name, ordinal, explicitKey: options?.key, input: snapshot });
   let admitted: ActivationDecision | undefined;
@@ -139,5 +139,5 @@ export async function runDeclaredStep<I, O>(
     shouldRetry: () => !ctx.signal.aborted,
   });
   throwIfAborted(ctx.signal);
-  return { result, stableKey: request.stableKey };
+  return { result, stableKey: (await request).stableKey };
 }

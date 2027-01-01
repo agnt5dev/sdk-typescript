@@ -237,8 +237,8 @@ describe('a stream whose callback changes the state', () => {
     // The second try gets the whole text at once, as every replay does.
     expect(await run.output(0)).toEqual([['one ', 'two', 'one two'], 'one two']);
     expect(run.changes('write').changes).toEqual([
-      expect.objectContaining({ key: 'draft', value: 'one two' }),
       expect.objectContaining({ key: 'lines', value: ['one ', 'two', 'one two'], edited: [[[], []]] }),
+      expect.objectContaining({ key: 'draft', value: 'one two' }),
     ]);
     expect(run.changes('openai/gpt-4o-mini')).toBeUndefined();
   });
@@ -279,7 +279,7 @@ describe('across a pause that saves the state', () => {
     return { seen, recorded };
   };
 
-  it('keeps what a finished step left running changed, on every worker after it', async () => {
+  it('goes on with the value that the workflow sets again when work of a finished step changed it, as without the recovery', async () => {
     const body = async (ctx: any) => {
       await ctx.set('status', 'new');
       let work: Promise<unknown> | undefined;
@@ -290,7 +290,7 @@ describe('across a pause that saves the state', () => {
       });
       await work;
     };
-    expect((await run(body, 'status')).seen).toEqual(['checked', 'checked']);
+    for (const recovers of [true, false]) expect((await run(body, 'status', { recovers })).seen).toEqual(['new', 'new']);
   });
 
   it.each([

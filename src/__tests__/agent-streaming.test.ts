@@ -347,10 +347,11 @@ describe('Agent Handoffs', () => {
     const requests: BeginActivationRequest[] = [];
     const client = {
       async run<T>(
-        request: BeginActivationRequest,
+        called: Promise<BeginActivationRequest>,
         execute: () => Promise<T>,
         options: { onAdmitted?: (decision: ActivationDecision) => void | Promise<void> },
       ) {
+        const request = await called;
         requests.push(request);
         const decision: ActivationDecision = {
           kind: 'EXECUTE',
@@ -484,10 +485,11 @@ describe('Agent Handoffs', () => {
     const requests: BeginActivationRequest[] = [];
     const client = {
       async run<T>(
-        request: BeginActivationRequest,
+        called: Promise<BeginActivationRequest>,
         execute: () => Promise<T>,
         options: { onAdmitted?: (decision: ActivationDecision) => void | Promise<void> },
       ) {
+        const request = await called;
         requests.push(request);
         const decision: ActivationDecision = {
           kind: 'EXECUTE',

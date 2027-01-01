@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { vi } from 'vitest';
 import { activationId } from '../activation.js';
 import type { Context } from '../types.js';
 import { Worker } from '../worker.js';
@@ -18,7 +17,11 @@ export interface RunOptions {
   byReference?: boolean;
 }
 
-type Recorded = { output?: Uint8Array; errorCode?: string; errorData?: Uint8Array; evidence: any[]; attempts: number; name: string };
+type Recorded = {
+  /** The place of its outcome in the journal. */
+  offset?: number;
+  output?: Uint8Array; errorCode?: string; errorData?: Uint8Array; evidence: any[]; attempts: number; name: string;
+};
 
 /**
  * The runtime's record of one run, which outlives its workers. It gives the
@@ -42,6 +45,7 @@ export class RecordedRun {
   /** Lets a test hold back the runtime's receipt for what a step recorded. */
   beforeReceipt?: (name: string) => Promise<void> | void;
   private lost?: () => void;
+  private journalled = 0;
 
   constructor(
     private readonly body: (run: RecordedRun, ctx: Context & Record<string, any>) => Promise<unknown>,
@@ -77,21 +81,21 @@ export class RecordedRun {
     // A worker that is gone gets no answers and records nothing.
     const alive = async <T>(answer: () => T | Promise<T>): Promise<T> => (gone ? new Promise<T>(() => {}) : answer());
     const native = {
-      queueEvent: vi.fn(),
-      emitCheckpoint: vi.fn(async (...event: any[]) => { this.events.push(event); }),
-      emitCheckpointBatch: vi.fn(async () => {}),
-      persistWorkflowState: vi.fn(async ({ stateJson }: any) => { this.finalState = JSON.parse(stateJson); }),
-      beginActivation: vi.fn((request: any) => alive(async () => {
+      queueEvent: () => {},
+      emitCheckpoint: async (...event: any[]) => { this.events.push(event); },
+      emitCheckpointBatch: async () => {},
+      persistWorkflowState: async ({ stateJson }: any) => { this.finalState = JSON.parse(stateJson); },
+      beginActivation: (request: any) => alive(async () => {
         const decision = await this.decide(request);
         await this.beforeAnswer?.(request.displayName);
         return decision;
-      })),
-      completeActivation: vi.fn((request: any) => alive(() => this.receive(request.activationId, request, 'COMPLETED'))),
-      failActivation: vi.fn((request: any) => alive(() => this.receive(
+      }),
+      completeActivation: (request: any) => alive(() => this.receive(request.activationId, request, 'COMPLETED')),
+      failActivation: (request: any) => alive(() => this.receive(
         request.activationId, request, request.retryable ? 'RETRY_READY' : 'FAILED',
-      ))),
+      )),
       ...(writes ? {
-        writeActivation: vi.fn((write: any) => alive(async () => {
+        writeActivation: (write: any) => alive(async () => {
           const decision = await this.decide(write.begin);
           if (decision.kind !== 'EXECUTE') return { outcome: 'DECIDED', activationId: '', attempt: 0, acceptedJournalOffset: '0', status: '', decision };
           const outcome = write.completed ?? write.failed;
@@ -99,29 +103,23 @@ export class RecordedRun {
           const status = write.completed ? 'COMPLETED' : write.failed.retryable ? 'RETRY_READY' : 'FAILED';
           await this.receive(decision.activationId, { ...outcome, attempt: write.attempt }, status);
           return { outcome: 'WRITTEN', activationId: decision.activationId, attempt: write.attempt, acceptedJournalOffset: '3', status };
-        })),
+        }),
       } : {}),
     };
-    let scope: { disable(): void } | undefined;
-    workflow('order', ctx => {
-      scope = (ctx as any)._correlationScope;
-      return this.body(this, ctx as any);
-    });
+    workflow('order', ctx => this.body(this, ctx as any));
     const worker = new Worker('recorded-run', { serviceVersion: 'v1' });
     (worker as any).nativeWorker = native;
     const response = (worker as any).processMessage({
       invocationId: 'run-1', componentName: 'order', componentType: 'workflow', inputJson: '{}', metadata,
     }).then(JSON.parse);
-    // Node up to 22 keeps every storage that was used, and each one makes every
-    // later promise slower. With thousands of runs in one file that takes minutes.
-    return Promise.race([response, lost]).finally(() => scope?.disable());
+    return Promise.race([response, lost]);
   }
 
   private async decide(request: any): Promise<any> {
     const id = await activationId(request.projectId, request.runId, request.parentActivationId, request.kind, request.stableKey);
     const step = this.steps.get(id) ?? { evidence: [], attempts: 0, name: request.displayName };
     this.steps.set(id, step);
-    const answer = { activationId: id, attempt: step.attempts, acceptedJournalOffset: '1' };
+    const answer = { activationId: id, attempt: step.attempts, acceptedJournalOffset: String(step.offset ?? 0) };
     // It may come back without the capability too, and the worker must ignore it then.
     const replayEvidence = step.evidence;
     if (step.output) return { ...answer, kind: 'REPLAY', replayOutput: step.output, replayEvidence };
@@ -151,9 +149,11 @@ export class RecordedRun {
     const step = this.steps.get(id)!;
     this.settled.push({ ...request, name: step.name });
     step.attempts = request.attempt;
+    this.journalled += 1;
+    if (status !== 'RETRY_READY') step.offset = this.journalled;
     if (status === 'COMPLETED') Object.assign(step, { output: request.output, evidence });
     if (status === 'FAILED') Object.assign(step, { errorCode: request.errorCode, errorData: request.errorData, evidence });
-    return { activationId: id, attempt: request.attempt, acceptedJournalOffset: '2', status, replayed: false };
+    return { activationId: id, attempt: request.attempt, acceptedJournalOffset: String(this.journalled), status, replayed: false };
   }
 
   /** The state changes a step recorded, as sent. */
