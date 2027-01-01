@@ -117,7 +117,7 @@ export async function askForTool<T>(ask: () => Promise<T>): Promise<{ answer: T;
 interface Identity {
   /** Everything that makes it this question. */
   digest: string;
-  /** The same with the times of day left out. */
+  /** The same with the times of day left out of the text. A tool's argument that looks like one can be an ID. */
   shape: string;
   /** Another question may look the same, so no answer is known to be its own. */
   unclear?: boolean;
@@ -310,6 +310,8 @@ export class Questions {
         // pause. It is told what was asked, so it can't take the answer for
         // one to its new words, and the person isn't asked again.
         this.used.add(told);
+        // Now it belongs to this run of the agent, and isn't told to the next one.
+        if (this.asked.get(told)!.call === identity.call) this.ownUsed.add(told);
         work!.forModel!.told = true;
         const answer = this.answers.get(told)!;
         const reply = answer === null ? 'skipped it' : `answered ${JSON.stringify(answer)}`;
@@ -414,7 +416,7 @@ async function identify(question: Question, work: Work | undefined): Promise<Ide
   const args = work?.args ?? [];
   return {
     digest: await digestOf([question.text, ...rest, args]),
-    shape: await digestOf([withoutTimes(question.text), ...rest, args.map(withoutTimes)]),
+    shape: await digestOf([withoutTimes(question.text), ...rest, args]),
     tool: await digestOf(work?.names ?? []),
     ...(work?.unclear ? { unclear: true } : {}),
     ...(work?.forModel ? { call: await digestOf([work.names, work.agent!.input]) } : {}),

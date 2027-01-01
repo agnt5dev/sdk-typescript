@@ -337,6 +337,16 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     await expect(run.output()).rejects.toThrow("Call the tool with plain data");
   });
 
+  it.each([['12:34', '13:35', '14:36'], ['2027-01-01T12:34Z', '2027-01-01T13:35Z', '2027-01-01T14:36Z']])(
+    'stops when a tool is called with another argument that looks like a time: %s, %s, %s', async (...ids) => {
+      const remove = tool('remove', { description: 'Remove', durable: false },
+        async (ctx: any, _args: any) => ctx.waitForUser('Remove it?')) as any;
+      const run = start((ctx, pass) => remove(ctx, { id: ids[pass - 1] }));
+
+      await expect(run.output()).rejects.toThrow('the question at place 0');
+      expect(run.asked).toHaveLength(2);
+    });
+
   it('knows a call again when a step gives its argument as JSON after the pause', async () => {
     const approve = tool('approve', { description: 'Approve', durable: false },
       async (ctx: any, _args: any) => ctx.waitForUser('Approve?')) as any;
@@ -446,6 +456,27 @@ describe.each(MODES)('whose answer it is, %s', mode => {
 
     expect(await run.output()).toEqual([0, 1, 2].map(page => to(`Page ${page} ok?`)));
     expect(run.asked).toHaveLength(3);
+  });
+
+  it("never tells an agent about another item's question when its input names the item", async () => {
+    let next = 0;
+    const told: string[] = [];
+    const run = start(async (ctx, pass) => {
+      while (next < 3) {
+        const page = next;
+        const { output } = await agent('helper', [new AskUserTool(ctx)], results => (
+          results.length === 0 ? [['ask_user', { question: `Page ${page} ok, in pass ${'abcdefghijklmnop'[pass]}?` }]] : results[0]
+        )).run(`Check page ${page}`, ctx as any);
+        told.push(`${page}: ${JSON.parse(output)}`);
+        next += 1;
+        await ctx.sleep(5, `after ${next}`);
+      }
+      return 'done';
+    });
+
+    expect(await run.output()).toBe('done');
+    expect(told).toHaveLength(3);
+    for (const line of told) expect(line).toContain(`asked "Page ${line[0]} ok`);
   });
 
   it('gives an agent the plain answer when its model asks the same question again', async () => {
