@@ -469,8 +469,10 @@ export interface AgentOptions {
    * limit. With 1 they run one at a time, in the order the model made them,
    * and a call starts only once the one before it is done. Use it for tools
    * that rely on an earlier call of the same reply, such as "click" then
-   * "type". It counts this agent's own calls: an agent it calls has a limit
-   * of its own.
+   * "type", or a `beforeTool` that checks what earlier calls did, such as a
+   * spending limit: `beforeTool` runs for all calls that run together before
+   * any of them starts. It counts this agent's own calls: an agent it calls has
+   * a limit of its own.
    */
   maxParallelTools?: number;
   /** Provider-hosted tools that run server-side. */
