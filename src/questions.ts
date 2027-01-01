@@ -19,8 +19,13 @@ import { digestOf } from './digest.js';
  * answer to such a question for another one's.
  */
 const FIRST_EXTRA_NUMBER = 1_000_000;
-/** How long nothing may happen before the other branches have had their turn. */
-const QUIET_MS = 200;
+/**
+ * How many times to look, this far apart, before the other branches have had
+ * their turn. Counted, because a clock also runs while a busy machine holds up
+ * the whole process.
+ */
+const QUIET_LOOKS = 10;
+const LOOK_MS = 20;
 /**
  * How long to wait for that. A call beside the question may itself wait for the
  * question's answer and would never end.
@@ -100,7 +105,12 @@ export function comparable(value: unknown, around: object[] = []): unknown {
   if (value instanceof RegExp) return { pattern: String(value) };
   if (value instanceof Date && Number.isNaN(value.getTime())) return { date: 'invalid' };
   const { toJSON } = value as { toJSON?: unknown };
-  if (typeof toJSON === 'function') return comparable(toJSON.call(value, ''), inside);
+  const json = typeof toJSON === 'function' ? toJSON.call(value, '') as unknown : value;
+  if (json !== value) {
+    // Two that lead back here would look the same, whatever they hold.
+    if (inside.includes(json as object)) throw new TypeError('cannot compare an object whose toJSON leads back to it');
+    return comparable(json, inside);
+  }
 
   const fields = Object.entries(value).filter(([, item]) => item !== undefined);
   if (value instanceof Error) fields.push(['name', value.name], ['message', value.message], ['cause', (value as { cause?: unknown }).cause]);
@@ -196,10 +206,13 @@ const withoutTimes = (text: string) => text.replace(TIME_OF_DAY, '$1<time>$2');
 
 const PRINTED_DATE = /\b(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d\d \d{4} \d\d:\d\d:\d\d GMT[+-]\d{4}(?: \([^()]*\))?/g;
 const JSON_DATE = /\b(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.\d{3}Z/g;
-/** A `Date` prints without its milliseconds. The mark keeps it apart from a text that had them, or never had any. */
+/**
+ * A `Date` prints without its milliseconds. The mark keeps it apart from a text that had them, or never had any.
+ * Only the very text that a `Date` prints here counts: what follows a date in parentheses can be what is asked.
+ */
 const printedDate = (text: string) => text.replace(PRINTED_DATE, printed => {
   const date = new Date(printed.replace(/ \(.*/, ''));
-  return Number.isNaN(date.getTime()) ? printed : `${date.toISOString().slice(0, 19)}\0`;
+  return String(date) === printed ? `${date.toISOString().slice(0, 19)}\0` : printed;
 });
 const asPrinted = (text: string) => text.replace(JSON_DATE, '$1\0');
 
@@ -215,7 +228,8 @@ function chosenIn(answer: string | null, inputType?: string): string[] {
   }
 }
 
-const encodeOption = (option: unknown) => JSON.stringify(comparable(option));
+/** An option as the person gets it: JSON leaves out what it can't carry, such as a function. */
+const encodeOption = (option: unknown) => JSON.stringify(comparable(JSON.parse(JSON.stringify(option) ?? 'null')));
 
 /** The questions of one run, as one attempt asks them. */
 export class Questions {
@@ -237,7 +251,8 @@ export class Questions {
   private readonly askedTexts = new Map<string, number>();
   private openCalls = 0;
   private readonly stepsAtWork = new Set<StepNote>();
-  private changedAt = 0;
+  /** Goes up with each call and question that starts or ends. */
+  private changes = 0;
 
   /** The place of the next question: how many this attempt asked before it. */
   get nextPlace(): number {
@@ -345,14 +360,14 @@ export class Questions {
   openCall(): () => void {
     this.openCalls += 1;
     this.besideSteps();
-    this.changedAt = Date.now();
+    this.changes += 1;
     for (const question of this.waiting) question.beside = true;
     let ended = false;
     return () => {
       if (ended) return;
       ended = true;
       this.openCalls -= 1;
-      this.changedAt = Date.now();
+      this.changes += 1;
     };
   }
 
@@ -369,7 +384,7 @@ export class Questions {
     const own = { beside: this.openBeside(work) > 0 || running() > 0 || this.waiting.size > 0 };
     for (const other of this.waiting) other.beside = true;
     this.waiting.add(own);
-    this.changedAt = Date.now();
+    this.changes += 1;
     const use = (number: number): Outcome => {
       this.used.add(number);
       this.askedBefore(this.asked.get(number)?.beside !== false);
@@ -417,7 +432,10 @@ export class Questions {
       const reworded = () => (work?.forModel ? this.left(place).filter(number => this.asked.get(number)!.text !== undefined
         && this.asked.get(number)!.tool === identity.tool) : []);
       const alike = () => this.onlyOneAlike(question, identity);
-      if (this.left(place).length > 1 || reworded().length > 0 || alike() !== undefined) {
+      // A branch that has its answer may be about to act on it, and one may
+      // still be on its way to its question. What starts just as the run
+      // pauses would be started again when it goes on.
+      if (this.answers.size > 0) {
         await this.othersHadTheirTurn(own, () => running() + this.openBeside(work), options);
       }
       const other = alike();
@@ -441,7 +459,7 @@ export class Questions {
       return { answered: false, number };
     } finally {
       this.waiting.delete(own);
-      this.changedAt = Date.now();
+      this.changes += 1;
     }
   }
 
@@ -470,8 +488,9 @@ export class Questions {
     const same = this.unused().filter(([, asked]) => asked.digest === identity.digest);
     const exact = first(same.filter(([, asked]) => asked.call === identity.call))
       // The same words for another input can be about something else. One after
-      // another they can't be mixed up, and the input may hold the time.
-      ?? (alone ? first(same) : undefined);
+      // another they can't be mixed up, and the input may hold the time. An
+      // approval is never taken over: the input can say what it is for.
+      ?? (alone && question.inputType !== 'approval' ? first(same) : undefined);
     if (exact !== undefined) return exact;
     return this.unused().find(([number, asked]) => asked.place === place && asked.call === identity.call
       && sameText(asked, identity)
@@ -541,14 +560,14 @@ export class Questions {
 
   private async othersHadTheirTurn(own: { beside: boolean }, open: () => number, options: AskOptions): Promise<void> {
     const limit = Math.min(options.deadlineMs ?? Infinity, Date.now() + TURN_LIMIT_MS);
-    while (true) {
+    let changes = this.changes;
+    for (let quiet = 0; quiet < QUIET_LOOKS && Date.now() < limit;) {
+      await new Promise(resolve => setTimeout(resolve, LOOK_MS));
       options.signal?.throwIfAborted();
       const busy = open() > 0;
       if (busy) own.beside = true;
-      const now = Date.now();
-      if (!busy && now - this.changedAt >= QUIET_MS) return;
-      if (now >= limit) return;
-      await new Promise(resolve => setTimeout(resolve, 20));
+      quiet = busy || changes !== this.changes ? 0 : quiet + 1;
+      changes = this.changes;
     }
   }
 }
@@ -559,7 +578,8 @@ const sameOptions = (asked: Asked, identity: Identity) => asked.offered.join() =
 
 async function identify(question: Question, work: Work | undefined): Promise<Identity> {
   const from = [question.inputType ?? null, work?.names ?? [], work?.args ?? []];
-  const text = work?.says ?? question.text;
+  // A model can leave the text out.
+  const text = work?.says ?? String(question.text);
   question.optionDigests = await Promise.all((question.options ?? []).map(option => digestOf(encodeOption(option))));
   const offered = [...question.optionDigests].sort();
   const printed = asPrinted(text);

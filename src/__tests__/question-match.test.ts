@@ -300,12 +300,92 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     expect(run.asked).toHaveLength(1);
   });
 
-  it('knows a printed date again from another time zone', async () => {
-    const run = start(async (ctx, pass) => ctx.waitForUser(pass === 1
-      ? 'Close Fri Jan 01 2027 11:00:00 GMT+0100 (Central European Standard Time)?' : 'Close 2027-01-01T10:00:00.000Z?', APPROVAL as any));
+  it('asks again when what follows a date in parentheses changes', async () => {
+    const at = 'Fri Jan 01 2027 10:00:00 GMT+0000';
+    const [first, later] = [`Pay out ${at} (order 1, $20)?`, `Pay out ${at} (order 2, $99999)?`];
+    const run = start(async (ctx, pass) => ctx.waitForUser(pass === 1 ? first : later, APPROVAL as any));
 
-    await run.output();
+    expect(await run.output()).toBe(to(later));
+    expect(run.questions).toEqual([first, later]);
+  });
+
+  it('asks with an option that JSON can\'t carry in full', async () => {
+    const run = start(ctx => ctx.waitForUser('Which?', {
+      inputType: 'select', options: [{ id: 'a', label: 'A', run: () => 1 }] as any,
+    }));
+    run.answer = () => 'a';
+
+    expect(await run.output()).toBe('a');
     expect(run.asked).toHaveLength(1);
+  });
+
+  it('asks a question without a text', async () => {
+    const run = start(ctx => ctx.waitForUser(undefined as any));
+    run.answer = () => 'yes';
+
+    expect(await run.output()).toBe('yes');
+    expect(run.asked).toHaveLength(1);
+  });
+
+  it.each<[string, (id: number) => unknown]>([
+    ['itself', id => ({ id, toJSON() { return this; } })],
+    ['an object that leads back to it', id => {
+      const order = { id, toJSON: (): unknown => ({ toJSON: () => order }) };
+      return order;
+    }],
+  ])('asks for each call when toJSON of its argument returns %s', async (_name, order) => {
+    const run = start(async (ctx, pass) => {
+      const ok = tool('ok', { description: 'Ask', durable: false }, async () => ctx.waitForUser('Approve?')) as any;
+      if (pass === 1) await ok(ctx, order(1));
+      return ok(ctx, order(2));
+    });
+    run.answer = asked => `answer ${asked.number}`;
+
+    await run.output().catch(() => {});
+    expect(run.asked.length).toBeGreaterThan(1);
+  });
+
+  it.each<[string, (ctx: any, pay: any) => Array<Promise<unknown>>, boolean?]>([
+    ['a question', (ctx, pay) => [pay(ctx, { to: 1 }), ctx.waitForUser('B?')]],
+    ['a question before it', (ctx, pay) => [ctx.waitForUser('B?'), pay(ctx, { to: 1 })]],
+    // Its result is then saved under the number of the approval, not of the call.
+    ['another approved call of a tool that isn\'t durable', (ctx, pay) => [pay(ctx, { to: 1 }), pay(ctx, { to: 2 })], false],
+    ['two questions', (ctx, pay) => [pay(ctx, { to: 1 }), ctx.waitForUser('B?').then(() => ctx.waitForUser('C?'))]],
+  ])('runs an approved call once beside %s', async (_name, calls, durable = true) => {
+    for (let time = 0; time < 3; time++) {
+      ToolRegistry.clear();
+      WorkflowRegistry.clear();
+      const ran: number[] = [];
+      const pay = tool('pay', { description: 'Pay', confirmation: true, durable }, async (_ctx: any, args: any) => {
+        ran.push(args.to);
+        await wait(10);
+        return 'paid';
+      });
+      const run = start(ctx => Promise.all(calls(ctx, pay)));
+      run.answer = () => 'approve';
+
+      await run.output();
+      await wait(15);
+      expect(ran).toEqual([...new Set(ran)]);
+      expect(ran).not.toHaveLength(0);
+    }
+  });
+
+  it('asks an agent\'s approval again when the agent was asked to do something else', async () => {
+    let first = true;
+    const run = start(async ctx => {
+      const refund = (order: number) => agent('refunder', [new RequestApprovalTool(ctx)], results => (
+        results.length === 0 ? [['request_approval', { action: 'issue this refund' }]] : results[0]!
+      )).run(`Handle the refund of order ${order}`, ctx as any);
+      if (first) await refund(1);
+      first = false;
+      await ctx.sleep(5);
+      return (await refund(2)).output;
+    });
+    run.answer = asked => (asked.number === 0 ? 'approve' : 'reject');
+
+    expect(await run.output()).toContain('reject');
+    expect(run.asked).toHaveLength(2);
   });
 
   it.each([
