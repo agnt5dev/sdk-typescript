@@ -7,7 +7,6 @@
  * number, and is only used for that question.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { canonicalActivationValue } from './activation.js';
 import { ActivationError, ActivationErrorCode } from './errors.js';
 import type { HITLInputType, HITLOption } from './errors.js';
 
@@ -32,6 +31,8 @@ interface Work {
   names: string[];
   /** What each of them was called with. */
   args: string[];
+  /** Part of that can't be compared, so another call may look the same. */
+  unclear?: boolean;
   /** Whose steps the question is inside of, once per step. They end after it, so they don't run beside it. */
   steps: Questions[];
   /** Set when the innermost is a tool that an agent's model called. */
@@ -48,18 +49,57 @@ const works = new AsyncLocalStorage<Work>();
 /** Run a tool call that may ask, so its questions are known as its own. */
 export function runInWork<T>(name: string, args: unknown, run: () => T, agent?: AgentCall): T {
   const outer = works.getStore();
-  let encoded: string;
+  let encoded = '';
+  let unclear = outer?.unclear;
   try {
-    encoded = new TextDecoder().decode(canonicalActivationValue(args ?? null));
+    encoded = JSON.stringify(comparable(args));
   } catch {
-    encoded = 'not JSON';
+    unclear = true;
   }
   return works.run({
     names: [...(outer?.names ?? []), ...(agent === undefined ? [] : [`agent ${agent.name}`]), name],
     args: [...(outer?.args ?? []), encoded],
+    unclear,
     steps: outer?.steps ?? [],
     agent,
   }, run);
+}
+
+/**
+ * A tool's arguments in a form that is equal only for equal arguments. Throws
+ * for a value that doesn't show all it holds, such as a function. A value that
+ * JSON carries has the form of its JSON, because a step's result is passed on
+ * as it is at first and comes back as JSON after a pause.
+ */
+function comparable(value: unknown, around: object[] = []): unknown {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : { number: String(value) };
+  if (typeof value === 'bigint') return { bigint: String(value) };
+  if (value === undefined) return { undefined: true };
+  if (typeof value !== 'object') throw new TypeError(`cannot compare a ${typeof value}`);
+
+  const depth = around.indexOf(value);
+  if (depth >= 0) return { around: depth };
+  const inside = [...around, value];
+  const list = (items: Iterable<unknown>) => Array.from(items, item => comparable(item, inside));
+  if (Array.isArray(value)) return list(value);
+  if (value instanceof Map) return { map: list([...value].flat()) };
+  if (value instanceof Set) return { set: list(value) };
+  if (value instanceof ArrayBuffer) return { bytes: Array.from(new Uint8Array(value)) };
+  if (ArrayBuffer.isView(value)) return { bytes: Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)) };
+  if (value instanceof RegExp) return { pattern: String(value) };
+  if (value instanceof Date && Number.isNaN(value.getTime())) return { date: 'invalid' };
+  const { toJSON } = value as { toJSON?: unknown };
+  if (typeof toJSON === 'function') return comparable(toJSON.call(value, ''), inside);
+
+  const fields = Object.entries(value).filter(([, item]) => item !== undefined);
+  if (value instanceof Error) fields.push(['name', value.name], ['message', value.message], ['cause', (value as { cause?: unknown }).cause]);
+  const prototype = Object.getPrototypeOf(value);
+  if (fields.length === 0 && prototype !== null && Object.getPrototypeOf(prototype) !== null) {
+    throw new TypeError('cannot compare an object that shows no fields');
+  }
+  fields.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return { object: fields.map(([key, item]) => [key, comparable(item, inside)]) };
 }
 
 /**
@@ -79,6 +119,8 @@ interface Identity {
   digest: string;
   /** The same with the times of day left out. */
   shape: string;
+  /** Another question may look the same, so no answer is known to be its own. */
+  unclear?: boolean;
   /** The tool that asks, without what it was called with. */
   tool: string;
   /** The run of the agent whose model reads the answer. */
@@ -125,13 +167,13 @@ const CLOCK = String.raw`(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?`;
 const TIME_OF_DAY = new RegExp(
   // Not part of a longer word, number or range, which could be an ID or an amount.
   String.raw`(?<![\p{L}\p{N}\p{Sc}_:.,/#+-])`
-  + String.raw`(?:\d{4}-\d\d-\d\dT${CLOCK}(?:Z|[+-]\d\d:?\d\d)?|${CLOCK}(?: ?[ap]m)?)`
+  + String.raw`(?:(\d{4}-\d\d-\d\dT)${CLOCK}(Z|[+-]\d\d:?\d\d)?|${CLOCK}(?: ?[ap]m)?)`
   + String.raw`(?![\p{L}\p{N}\p{Sc}_:/%+-]|[.,]\d)`,
   'giu',
 );
 
 /** Only a time of day may change and leave it the same question. Amounts, IDs and dates are what is asked. */
-const withoutTimes = (text: string) => text.replace(TIME_OF_DAY, '<time>');
+const withoutTimes = (text: string) => text.replace(TIME_OF_DAY, '$1<time>$2');
 
 /** The questions of one run, as one attempt asks them. */
 export class Questions {
@@ -203,7 +245,7 @@ export class Questions {
   insideStep<T>(label: string, run: () => T): T {
     const outer = works.getStore();
     return works.run({
-      names: [...(outer?.names ?? []), `step ${label}`], args: outer?.args ?? [],
+      names: [...(outer?.names ?? []), `step ${label}`], args: outer?.args ?? [], unclear: outer?.unclear,
       steps: [...(outer?.steps ?? []), this],
     }, run);
   }
@@ -297,7 +339,7 @@ export class Questions {
       found = place;
       this.asked.set(place, { ...identity, place, beside: own.beside });
     } else {
-      const same = [...this.answers.keys()].sort((a, b) => a - b)
+      const same = identity.unclear ? [] : [...this.answers.keys()].sort((a, b) => a - b)
         .filter(number => !this.used.has(number) && this.asked.get(number)?.digest === identity.digest);
       found = same.find(number => this.asked.get(number)!.place === place) ?? same[0];
     }
@@ -332,15 +374,18 @@ export class Questions {
     const latest = left.at(-1)!;
     const alone = !own.beside && [...this.answers.keys()].every(number => this.asked.get(number)?.beside === false);
     // An approval is only ever for the words the person saw.
-    if (alone && question.inputType !== 'approval' && this.asked.get(latest)!.shape === identity.shape) {
+    if (alone && question.inputType !== 'approval' && !identity.unclear && this.asked.get(latest)!.shape === identity.shape) {
       this.used.add(latest);
       return { answered: true, answer: this.answers.get(latest)! };
     }
     throw new ActivationError(
       ActivationErrorCode.NonDeterministicReplay,
       `the question at place ${place} of this run isn't one of those already answered at place ${place} ` +
-      `(pause_index ${left.join(' and ')}), so the run can't tell whose answers they are. Give the question a text ` +
-      'that doesn\'t change when the run resumes: compute a changing value in a step, so it stays the same after a pause.',
+      `(pause_index ${left.join(' and ')}), so the run can't tell whose answers they are. ` + (identity.unclear
+        ? 'It is asked by a tool whose arguments can\'t be compared. Call the tool with plain data, ' +
+          'without functions or objects that hide what they hold.'
+        : 'Give the question a text that doesn\'t change when the run resumes: compute a changing value in a step, ' +
+          'so it stays the same after a pause.'),
     );
   }
 
@@ -371,6 +416,7 @@ async function identify(question: Question, work: Work | undefined): Promise<Ide
     digest: await digestOf([question.text, ...rest, args]),
     shape: await digestOf([withoutTimes(question.text), ...rest, args.map(withoutTimes)]),
     tool: await digestOf(work?.names ?? []),
+    ...(work?.unclear ? { unclear: true } : {}),
     ...(work?.forModel ? { call: await digestOf([work.names, work.agent!.input]) } : {}),
   };
 }

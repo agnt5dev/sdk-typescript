@@ -203,6 +203,8 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     ['the amount', AMOUNTS, undefined],
     ['a date', ['Close 2027-01-01?', 'Close 2027-01-02?', 'Close 2027-01-03?'], undefined],
     ['a date before a time', ['Close 2027-01-01 14:05?', 'Close 2027-01-02 14:05?', 'Close 2027-01-03 14:05?'], undefined],
+    ['the date of a timestamp', ['Close 2027-01-01T14:05:03Z?', 'Close 2027-01-02T14:05:03Z?', 'Close 2035-12-31T14:05:03Z?'], undefined],
+    ['the zone of a timestamp', ['Close 2027-01-01T14:05Z?', 'Close 2027-01-01T14:05+01:00?', 'Close 2027-01-01T14:05-08:00?'], undefined],
     ['an ID', ['Delete user 17?', 'Delete user 18?', 'Delete user 19?'], undefined],
     ['an ID that looks like a time', ['Delete A14:05?', 'Delete A14:06?', 'Delete A14:07?'], undefined],
     ['the amount beside a time', ['Pay $10 at 14:05?', 'Pay $20 at 14:06?', 'Pay $30 at 14:07?'], undefined],
@@ -220,7 +222,10 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     ['14:05:03', '14:05:09', '14:06:00'],
     ['3:05', '3:59', '4:00'],
     ['3:05 PM', '3:06 PM', '3:07 PM'],
-    ['2027-01-01T23:59:58Z', '2027-01-01T23:59:59.120Z', '2027-01-02T00:00:03+01:00'],
+    ['2027-01-01T14:05:03Z', '2027-01-01T14:05:09.120Z', '2027-01-01T15:00:00Z'],
+    // Answered the next day, and the second time on the same day.
+    ['2027-01-01T23:59:58Z', '2027-01-02T09:00:00Z', '2027-01-02T09:04:10Z'],
+    ['2027-01-01 23:59', '2027-01-02 09:00', '2027-01-02 09:04'],
   ])('goes on when only the time of day changes: %s, %s, %s', async (...times) => {
     const run = start(async (ctx, pass) => ctx.waitForUser(`How many at ${times[pass - 1]}?`));
 
@@ -268,6 +273,77 @@ describe.each(MODES)('whose answer it is, %s', mode => {
 
     for (const [name, answer] of await run.output()) expect(askers.get(answer)).toBe(name);
     expect(run.asked).toHaveLength(2);
+  });
+
+  /** Two calls of one tool side by side. The second asks first, and after a pause the first does. */
+  const twoCalls = (argumentsOf: (order: number) => any) => {
+    const askers = new Map<string, number>();
+    const approve = tool('approve', { description: 'Approve', durable: false }, async (ctx: any, args: any) => {
+      try {
+        return [args.order, await ctx.waitForUser('Approve?')];
+      } catch (error: any) {
+        if (error.pauseIndex !== undefined) askers.set(`answer ${error.pauseIndex}`, args.order);
+        throw error;
+      }
+    }) as any;
+    // The tool knows the order from a field that isn't compared, so only `value` can tell the calls apart.
+    const call = (ctx: any, order: number) => approve(ctx, Object.defineProperty({ value: argumentsOf(order) }, 'order', { value: order, enumerable: false }));
+    const run = start((ctx, pass) => Promise.all((pass === 1 ? [2, 1] : [1, 2]).map(order => call(ctx, order))));
+    run.answer = asked => `answer ${asked.number}`;
+    return { run, askers };
+  };
+
+  const loop = (order: number) => {
+    const value: any = { order };
+    value.self = value;
+    return value;
+  };
+  class Order {
+    constructor(readonly id: number) {}
+  }
+  it.each<[string, (order: number) => unknown]>([
+    ['an unset option', order => ({ order, region: undefined })],
+    ['an unset item', order => [order, undefined]],
+    ['a value that holds itself', loop],
+    ['a BigInt', order => BigInt(order)],
+    ['a Map', order => new Map([['order', order]])],
+    ['a Set', order => new Set([order])],
+    ['NaN', order => (order === 1 ? NaN : Infinity)],
+    ['NaN in place of nothing', order => (order === 1 ? NaN : null)],
+    ['a date', order => new Date(Date.UTC(2027, 0, order))],
+    ['a date that is none', order => (order === 1 ? new Date(NaN) : null)],
+    ['an object of a class', order => new Order(order)],
+    ['bytes', order => new Uint8Array([order])],
+    ['a buffer', order => new Uint8Array([order]).buffer],
+    ['an error', order => new Error(`order ${order}`)],
+    ['a pattern', order => new RegExp(`order ${order}`)],
+    ['a URL', order => new URL(`https://example.com/${order}`)],
+  ])('tells two calls of a tool apart by %s', async (_name, argumentsOf) => {
+    const { run, askers } = twoCalls(argumentsOf);
+
+    for (const [order, answer] of await run.output()) expect(askers.get(answer)).toBe(order);
+    expect(run.asked).toHaveLength(2);
+  });
+
+  it.each<[string, (order: number) => unknown]>([
+    ['a function', order => () => order],
+    ['a symbol', () => Symbol('order')],
+    ['a promise', order => Promise.resolve(order)],
+    ['private fields', order => new (class { #order = order; get() { return this.#order; } })()],
+    ['a getter that throws', order => ({ get order() { throw new Error(`${order}`); } })],
+  ])('never gives a call the answer to another when it cannot compare %s', async (_name, argumentsOf) => {
+    const { run } = twoCalls(argumentsOf);
+
+    await expect(run.output()).rejects.toThrow("Call the tool with plain data");
+  });
+
+  it('knows a call again when a step gives its argument as JSON after the pause', async () => {
+    const approve = tool('approve', { description: 'Approve', durable: false },
+      async (ctx: any, _args: any) => ctx.waitForUser('Approve?')) as any;
+    const run = start(async ctx => approve(ctx, { order: await ctx.step('load', () => ({ at: new Date(0), region: undefined })) }));
+
+    expect(await run.output()).toBe(to('Approve?'));
+    expect(run.asked).toHaveLength(1);
   });
 
   it('asks for each call of one tool, by what it was called with', async () => {
