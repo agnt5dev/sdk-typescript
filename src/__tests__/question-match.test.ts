@@ -293,6 +293,13 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     expect(run.asked).toHaveLength(3);
   });
 
+  it('asks a question with a printed date that is none', async () => {
+    const run = start(ctx => ctx.waitForUser('Close Fri Jan 01 2027 99:00:00 GMT+0000?'));
+
+    await run.output();
+    expect(run.asked).toHaveLength(1);
+  });
+
   it('knows a printed date again from another time zone', async () => {
     const run = start(async (ctx, pass) => ctx.waitForUser(pass === 1
       ? 'Close Fri Jan 01 2027 11:00:00 GMT+0100 (Central European Standard Time)?' : 'Close 2027-01-01T10:00:00.000Z?', APPROVAL as any));
@@ -302,20 +309,8 @@ describe.each(MODES)('whose answer it is, %s', mode => {
   });
 
   it.each([
-    ['Close id=0?', "Close {'id': 0}?"],
-    ['Close (1, 2)?', 'Close [1, 2]?'],
-    ['Close [1,2]!', 'Close 1, 2!'],
-    ['Close 2027-01-01 10:00:00?', 'Close 2027-01-01T10:00:00?'],
-  ])('knows an approval again when only its notation changes: %s, %s', async (first, later) => {
-    const run = start(async (ctx, pass) => [
-      await ctx.waitForUser(pass === 1 ? first : later, APPROVAL as any), await ctx.waitForUser('Ready?'), await ctx.waitForUser('Sure?'),
-    ]);
-
-    expect(await run.output()).toEqual([to(first), to('Ready?'), to('Sure?')]);
-    expect(run.asked).toHaveLength(3);
-  });
-
-  it.each([
+    ['the punctuation', 'Close {"id":"a:b"}?', 'Close {"id":"a,b"}?'],
+    ['the spacing', 'Close 1 2?', 'Close 1,2?'],
     ['the sign', 'Pay -5?', 'Pay 5?'],
     ['the decimal point', 'Pay 1.5?', 'Pay 15?'],
     ['the order', 'Move 1, 2?', 'Move 2, 1?'],
@@ -327,6 +322,40 @@ describe.each(MODES)('whose answer it is, %s', mode => {
 
     expect(await run.output()).toBe(to(later));
     expect(run.questions).toEqual([first, later]);
+  });
+
+  it.each([['a:b', 'a,b'], ['1,2', '1 2'], ['(a)', '[a]']])('never runs a changed call on the approval of another: %s, %s', async (first, later) => {
+    const ran: string[] = [];
+    const run = start(async (ctx, pass) => {
+      const close = tool('close', { description: 'Close', confirmation: true }, async (_ctx: any, { id }: any) => { ran.push(id); return 'closed'; }) as any;
+      const id = pass === 1 ? first : later;
+      return JSON.parse((await agent('closer', [close], results => (results.length === 0 ? [['close', { id }]] : results[0])).run('Close', ctx as any)).output);
+    });
+    run.answer = () => 'approve';
+
+    expect(await run.output()).toContain('This call is a different one, so it did not run.');
+    expect(ran).toEqual([]);
+  });
+
+  it.each([['a:b', 'a,b'], ['1,2', '1 2']])('tells a model which question was answered: %s, not %s', async (first, later) => {
+    const run = start(async (ctx, pass) => JSON.parse((await agent('closer', [new RequestApprovalTool(ctx)], results => (
+      results.length === 0 ? [['request_approval', { action: `close ${pass === 1 ? first : later}` }]] : results[0]
+    )).run('Close', ctx as any)).output));
+    run.answer = () => 'approve';
+
+    const told = await run.output();
+    expect(told).toContain(`Action: close ${first}`);
+    expect(told).toContain('and answered "approve".');
+    expect(run.asked).toHaveLength(1);
+  });
+
+  it('never uses an answer with changed options for another text', async () => {
+    const run = start(async (ctx, pass) => ctx.waitForUser(pass === 1 ? 'Close "a:b"?' : 'Close "a,b"?', {
+      inputType: 'select', options: choices('a', `c${pass}`) }));
+    run.answer = asked => (asked.number === 0 ? 'a' : 'c2');
+
+    await expect(run.output()).rejects.toThrow('the question at place 0');
+    expect(run.questions).toEqual(['Close "a:b"?', 'Close "a,b"?']);
   });
 
   const choices = (...ids: string[]) => ids.map(id => ({ id, label: id.toUpperCase() }));

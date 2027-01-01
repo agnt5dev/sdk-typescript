@@ -131,9 +131,9 @@ export async function askForTool<T>(ask: () => Promise<T>, says?: string): Promi
 interface Identity {
   /** Everything that makes it this question, but for the agent's run it comes from. */
   digest: string;
-  /** The same without the options, and with the text in {@link plainText}. */
-  plain: string;
-  /** `plain` as it would be if a date in the text had been printed from a `Date`. */
+  /** The same without the options. */
+  asked: string;
+  /** `asked` as it would be if a date in the text had been printed from a `Date`. */
   printed?: string;
   /** One for each option, in an order of their own. */
   offered: string[];
@@ -194,23 +194,14 @@ const TIME_OF_DAY = new RegExp(
 /** Only a time of day may change and leave it the same question. Amounts, IDs and dates are what is asked. */
 const withoutTimes = (text: string) => text.replace(TIME_OF_DAY, '$1<time>$2');
 
-/**
- * The text without what only belongs to a notation. A step's result is printed
- * as it is at first, and as the JSON it was saved as after a pause. Signs,
- * decimal points, letters and digits stay, in their order.
- */
-const plainText = (text: string) => text
-  .replace(/(?<=\d)T(?=\d)/g, ' ')
-  .replace(/["'`\u2018\u2019\u201c\u201d[\]{}()=:,\s]+/g, ' ')
-  .replace(/ (?=[.?!;]+(?: |$))/g, '')
-  .trim();
-
 const PRINTED_DATE = /\b(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d\d \d{4} \d\d:\d\d:\d\d GMT[+-]\d{4}(?: \([^()]*\))?/g;
 const JSON_DATE = /\b(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.\d{3}Z/g;
 /** A `Date` prints without its milliseconds. The mark keeps it apart from a text that had them, or never had any. */
-const printedDate = (text: string) => text.replace(PRINTED_DATE, date =>
-  `${new Date(date.replace(/ \(.*/, '')).toISOString().slice(0, 19)}~`);
-const asPrinted = (text: string) => text.replace(JSON_DATE, '$1~');
+const printedDate = (text: string) => text.replace(PRINTED_DATE, printed => {
+  const date = new Date(printed.replace(/ \(.*/, ''));
+  return Number.isNaN(date.getTime()) ? printed : `${date.toISOString().slice(0, 19)}\0`;
+});
+const asPrinted = (text: string) => text.replace(JSON_DATE, '$1\0');
 
 /** The ids in an answer that chose from the options, or none when it can't be read as such. */
 function chosenIn(answer: string | null, inputType?: string): string[] {
@@ -242,8 +233,8 @@ export class Questions {
   private places = 0;
   /** How many questions each run of an agent asked through the built-in tools, in this attempt. */
   private readonly askedByCall = new Map<string, number>();
-  /** How many questions of this attempt have this plain text. */
-  private readonly askedPlain = new Map<string, number>();
+  /** How many questions of this attempt have this text. */
+  private readonly askedTexts = new Map<string, number>();
   private openCalls = 0;
   private readonly stepsAtWork = new Set<StepNote>();
   private changedAt = 0;
@@ -275,7 +266,7 @@ export class Questions {
       const { d, s, w, p, b, t, c, n, x, o } = JSON.parse(String(value)) as Record<string, any>;
       if (typeof d !== 'string' || !Number.isSafeInteger(p)) return;
       this.asked.set(number, {
-        digest: d, shape: s, tool: w, place: p, beside: b !== 0, plain: x, offered: Array.isArray(o) ? o : [], call: c, nth: n,
+        digest: d, shape: s, tool: w, place: p, beside: b !== 0, asked: x, offered: Array.isArray(o) ? o : [], call: c, nth: n,
         ...(typeof t === 'string' ? { text: t } : {}),
       });
     } catch {
@@ -293,7 +284,7 @@ export class Questions {
     for (const [number, answer] of this.answers) entries[String(number)] = answer;
     for (const [number, asked] of this.asked) {
       if (!this.answers.has(number) && !this.given.has(number)) continue;
-      const { digest: d, shape: s, tool: w, place: p, beside, text: t, call: c, nth: n, plain: x, offered } = asked;
+      const { digest: d, shape: s, tool: w, place: p, beside, text: t, call: c, nth: n, asked: x, offered } = asked;
       entries[`q${number}`] = JSON.stringify({ d, s, w, p, b: beside ? 1 : 0, t, c, n, x, ...(offered.length ? { o: offered } : {}) });
       if (this.ownUsed.has(number)) entries[`u${number}`] = '1';
     }
@@ -394,7 +385,7 @@ export class Questions {
           identity.nth = this.askedByCall.get(identity.call!) ?? 0;
           this.askedByCall.set(identity.call!, identity.nth + 1);
         }
-        this.askedPlain.set(identity.plain, (this.askedPlain.get(identity.plain) ?? 0) + 1);
+        this.askedTexts.set(identity.asked, (this.askedTexts.get(identity.asked) ?? 0) + 1);
         const found = this.claim(question, identity, place, own);
         if (found !== undefined) {
           this.used.add(found);
@@ -483,7 +474,7 @@ export class Questions {
       ?? (alone ? first(same) : undefined);
     if (exact !== undefined) return exact;
     return this.unused().find(([number, asked]) => asked.place === place && asked.call === identity.call
-      && samePlainText(asked, identity)
+      && sameText(asked, identity)
       && (sameOptions(asked, identity) || (alone && this.stillOffered(number, asked, question))))?.[0];
   }
 
@@ -501,8 +492,8 @@ export class Questions {
    * when what was chosen is still offered and this is the one call that asks so.
    */
   private onlyOneAlike(question: Question, identity: Identity): number | undefined {
-    if (identity.unclear || this.askedPlain.get(identity.plain) !== 1) return undefined;
-    const alike = [...this.asked].filter(([number, asked]) => this.answers.has(number) && samePlainText(asked, identity));
+    if (identity.unclear || this.askedTexts.get(identity.asked) !== 1) return undefined;
+    const alike = [...this.asked].filter(([number, asked]) => this.answers.has(number) && sameText(asked, identity));
     if (alike.length !== 1) return undefined;
     const [[number, asked]] = alike as [[number, Asked]];
     return !this.used.has(number) && asked.call === identity.call && this.stillOffered(number, asked, question) ? number : undefined;
@@ -562,22 +553,20 @@ export class Questions {
   }
 }
 
-const samePlainText = (asked: Asked, identity: Identity) =>
-  asked.plain !== undefined && (asked.plain === identity.plain || asked.plain === identity.printed);
+const sameText = (asked: Asked, identity: Identity) =>
+  asked.asked !== undefined && (asked.asked === identity.asked || asked.asked === identity.printed);
 const sameOptions = (asked: Asked, identity: Identity) => asked.offered.join() === identity.offered.join();
 
 async function identify(question: Question, work: Work | undefined): Promise<Identity> {
   const from = [question.inputType ?? null, work?.names ?? [], work?.args ?? []];
   const text = work?.says ?? question.text;
-  // What a confirmed call does is compared as it is.
-  const plain = work?.says === undefined ? plainText : (value: string) => value;
   question.optionDigests = await Promise.all((question.options ?? []).map(option => digestOf(encodeOption(option))));
   const offered = [...question.optionDigests].sort();
   const printed = asPrinted(text);
   return {
     digest: await digestOf([text, ...from, offered]),
-    plain: await digestOf([plain(printedDate(text)), ...from]),
-    ...(printed === text ? {} : { printed: await digestOf([plain(printed), ...from]) }),
+    asked: await digestOf([printedDate(text), ...from]),
+    ...(printed === text ? {} : { printed: await digestOf([printed, ...from]) }),
     offered,
     shape: await digestOf([withoutTimes(text), ...from, offered]),
     tool: await digestOf(work?.names ?? []),
