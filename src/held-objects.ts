@@ -258,19 +258,6 @@ export class HeldObjects {
     return this.unlessBroken(() => this.findKept(now), []);
   }
 
-  /** Whether one of the lists and objects is in `value`, as in a copy. */
-  hasPartOf(value: unknown): boolean {
-    return this.unlessBroken(() => {
-      const found = new Set([value]);
-      for (const item of found) {
-        if (!isContainer(item)) continue;
-        if (this.held.has(item)) return true;
-        for (const key of keysOf(item)) if (isObject(itemOf(item, key))) found.add(itemOf(item, key));
-      }
-      return false;
-    }, false);
-  }
-
   private findKept(now: object): Edited {
     const places = this.places ??= this.findPlaces();
     const found: Array<Kept | undefined> = [];

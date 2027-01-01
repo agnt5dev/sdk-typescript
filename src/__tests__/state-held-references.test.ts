@@ -352,7 +352,7 @@ describe('across a pause that saves the state', () => {
     // The workflow's own edit after the step is in the saved state too, so it counts once: without that step's.
     expect(seen).toEqual([[big, 'thanks'], [big, 'thanks']]);
     expect(recorded.changes('ask').changes).toEqual([{
-      key: 'history', at: expect.any(Number), too_large: true, edited: [[[], []]], sha256: expect.stringMatching(/^[0-9a-f]{64}$/),
+      key: 'history', at: expect.any(Number), too_large: true, edited: [[[], []]],
     }]);
   });
 

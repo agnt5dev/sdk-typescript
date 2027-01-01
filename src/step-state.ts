@@ -16,10 +16,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { StateLoadError } from './errors.js';
-import { editInPlace, HeldObjects, isEditInPlace, isObject, KEPT_AS_A_WHOLE, sameKind, toJson } from './held-objects.js';
+import { editInPlace, HeldObjects, isObject, toJson } from './held-objects.js';
 import type { Edited, Undo } from './held-objects.js';
 import {
-  digestOf, encodeChanges, MAX_STATE_CHANGES_BYTES, parseChanges, parseThrough, recordedJson, SavedState,
+  encodeChanges, MAX_STATE_CHANGES_BYTES, parseChanges, parseThrough, recordedJson, SavedState,
 } from './step-state-record.js';
 import type { Effect, KeyChanges, RecordedChange, RecordedChanges, StateThrough } from './step-state-record.js';
 
@@ -186,13 +186,14 @@ export interface StepStateRun {
  * Known limits:
  * - Workflow code adds to a list after a recorded edit of it, and a step is then
  *   reached that didn't run alone. The list keeps the recorded edit.
- * - Code edits a list after the code of the one step that uses it started, and
- *   before the step's result. Nothing tells which of the two made the edit. So
- *   it can be there twice on the next worker, or the step's change can be
- *   missing, also after a pause or when a step around it is tried again.
- * - Workflow code sets a value made of the saved one's texts and numbers, or of
- *   a deep copy. Nothing shows where it came from, so a step's record from
- *   before the pause can replace it.
+ * - Workflow code edits a list while the one step that uses it runs, or while
+ *   any step runs, when unrecorded work such as a request comes before the
+ *   edit. Nothing tells who made the edit. So it can be there twice on the
+ *   next worker, or the step's change can be missing, also after a pause or
+ *   when a step around it is tried again.
+ * - After a pause, code between two skipped steps reads the saved state. What
+ *   it adds to the state without a check is there twice. When it sets a key
+ *   again first, a skipped step's change can be missing.
  * - An edit by work that a finished step left running, of an object that it got
  *   before the step ended, isn't noticed.
  * - A step replaces a list with a copy, fails, and edits the old list when it is
@@ -217,8 +218,12 @@ export class StepStateRecovery {
   private readonly last = new Map<string, Change>();
   /** The last change to every key, such as a clear. It counts for the keys without one above. */
   private lastOfAll?: Change;
-  /** The records whose change each key's value has: nothing set, deleted or cleared the key since. */
-  private readonly has = new Map<string, Array<{ identity: string; at: number }>>();
+  /**
+   * The records whose change each key's value has: nothing set, deleted or
+   * cleared the key since. `changedAt` is the change's own time, and the record
+   * has one time for all keys when they didn't fit.
+   */
+  private readonly has = new Map<string, Array<{ identity: string; at: number; changedAt: number }>>();
 
   /** Keys that code has got or set here, so it can hold their lists and objects, and the value it got or set last. */
   private readonly handedOut = new Map<string, unknown>();
@@ -251,11 +256,10 @@ export class StepStateRecovery {
   private readonly notRecorded = new Set<string>();
 
   private saved?: SavedState;
-  private readonly savedValues = new Map<string, unknown>();
-  /** What the saved values had in them when code got them. */
-  private readonly savedLooks = new Map<string, HeldObjects>();
-  /** Keys that still hold the very value a pause saved. Code can have edited it in place. */
-  private readonly asSaved = new Set<string>();
+  /** Keys that code got or changed here. */
+  private readonly usedByCode = new Set<string>();
+  /** Of those, the ones that code set, deleted or cleared before it got them. So it didn't make the value from the saved one. */
+  private readonly setUnseen = new Set<string>();
   /** Keys that code gave a value here, and not only finished steps' records. */
   private readonly givenByCode = new Set<string>();
   /** Keys whose value lacks a finished step's change, so places in it aren't those that the next record means. */
@@ -284,9 +288,10 @@ export class StepStateRecovery {
   load(json: string, through: string | undefined): void {
     const saved = parseThrough(through);
     this.saved = new SavedState(json, saved);
-    for (const [key, value] of this.state) {
-      this.asSaved.add(key);
-      this.savedValues.set(key, value);
+    if (!saved) {
+      // It can have a step's change that the run only reaches after its next pause. That pause's mark must count it.
+      this.observe(Date.now() * 1000);
+      return;
     }
     this.observe(saved.at ?? 0);
     for (const key of saved.lost ?? []) if (!this.state.has(key)) this.lost.add(key);
@@ -305,15 +310,27 @@ export class StepStateRecovery {
     const lost = [...this.lost, ...dropped].sort();
     const undefinedKeys = [...this.state.keys()].filter(key => this.state.get(key) === undefined);
     const notLost = [...this.deletedSince, ...undefinedKeys].sort();
-    const notRecordedAt = this.unrecorded.size > 0 ? this.latest : this.saved?.through.not_recorded_at;
+    const last = Object.fromEntries(this.lastByRecord());
     return {
       ...(this.latest > 0 ? { at: this.latest } : {}),
-      ...(notRecordedAt !== undefined ? { not_recorded_at: notRecordedAt } : {}),
+      ...(Object.keys(last).length > 0 ? { last } : {}),
       ...(this.allLost
         ? { all_lost: true, ...(notLost.length > 0 ? { not_lost: notLost } : {}) }
         : {}),
       ...(lost.length > 0 ? { lost } : {}),
     };
+  }
+
+  /** The keys that a recorded step was the last to change, with the `at` of its record. */
+  private lastByRecord(): Map<string, number> {
+    const last = new Map(Object.entries(this.saved?.last ?? {}).filter(([key]) => !this.last.has(key)));
+    for (const [key, { at, by, moved }] of this.last) {
+      if (by.length === 0) continue;
+      const records = this.has.get(key) ?? [];
+      const record = records.filter(each => each.changedAt === at).at(-1) ?? records.find(each => each.changedAt === moved?.from);
+      if (record) last.set(key, record.at);
+    }
+    return last;
   }
 
   /** Throw when the key had a value that couldn't be brought back. */
@@ -355,6 +372,7 @@ export class StepStateRecovery {
 
   /** Code gets a key, and can edit the list or object it has from now on. */
   noteRead(key: string): void {
+    this.usedByCode.add(key);
     const value = this.state.get(key);
     if (!isObject(value)) return;
     const scope = this.currentScope();
@@ -369,9 +387,7 @@ export class StepStateRecovery {
 
   private handOut(key: string, value: object): HeldObjects {
     this.handedOut.set(key, value);
-    const look = this.lookOf(key, value);
-    if (value === this.savedValues.get(key) && !this.savedLooks.has(key)) this.savedLooks.set(key, look);
-    return look;
+    return this.lookOf(key, value);
   }
 
   /** What the key's value had in it when that was last looked at, or has now. */
@@ -463,7 +479,7 @@ export class StepStateRecovery {
     this.noteAround(key, scope, moment.order);
     for (const each of scope?.running ?? []) each.noteFirst(key, isObject(now) ? this.lookOf(key, now) : undefined);
     if (!inPlace) this.make(key, effect);
-    this.givenByCode.add(key);
+    this.noteGiven(key);
     if (isObject(value)) {
       this.lookAgain(key, value);
       this.handOut(key, value);
@@ -474,6 +490,12 @@ export class StepStateRecovery {
     this.noteLive(key, at, scope ? [scope] : [], moment);
     scope?.own.set(key, ++this.order);
     if (scope && !scope.isRunning) this.noteLeftover(scope, key, at);
+  }
+
+  private noteGiven(key: string): void {
+    if (!this.usedByCode.has(key)) this.setUnseen.add(key);
+    this.usedByCode.add(key);
+    this.givenByCode.add(key);
   }
 
   /** Work that a step left running changed the state. A step that is tried again can still record that. */
@@ -535,15 +557,16 @@ export class StepStateRecovery {
     this.noteAround(undefined, scope, moment.order);
     for (const key of keys) {
       this.make(key, { kind: 'deleted' });
-      this.givenByCode.add(key);
+      this.noteGiven(key);
     }
     this.allLost = false;
     this.deletedSince.clear();
-    this.last.clear();
     this.before.clear();
     this.allLostBefore = undefined;
     const at = this.atOf(scope);
-    this.lastOfAll = { at, order: moment.order, by: scope ? [scope] : [], live: true, results: moment.results };
+    const made = { at, order: moment.order, by: scope ? [scope] : [], live: true, results: moment.results };
+    this.lastOfAll = made;
+    for (const key of keys) this.last.set(key, { ...made });
     for (const each of scope?.running ?? []) {
       each.changes.clear();
       each.first.clear();
@@ -586,6 +609,7 @@ export class StepStateRecovery {
           const value = this.state.get(key);
           if (isObject(value)) scope.noteFirst(key, this.lookOf(key, value));
         }
+        this.dropRecord(scope);
         scope.isRunning = true;
         scope.results = NOTHING;
         scope.triedAt = ++this.order;
@@ -615,6 +639,7 @@ export class StepStateRecovery {
       },
       keepForRetry: () => {
         retryable = true;
+        this.dropRecord(scope);
         this.noteUnrecorded(scope);
       },
       end: () => {
@@ -630,6 +655,7 @@ export class StepStateRecovery {
         if (scope.triedAt > 0 && !scope.passedOn && scope.hasChanged && (retryable || !isSent)) {
           this.unrecorded.set(scope, ++this.order);
           this.noteUnrecorded(scope);
+          this.dropRecord(scope);
         }
         else if (recordedAt !== undefined && !retryable) {
           for (const [each, at] of this.unrecorded) if (each.isInside(scope) && at < recordedAt) this.unrecorded.delete(each);
@@ -682,7 +708,7 @@ export class StepStateRecovery {
 
   /** Change what a key holds now. */
   private make(key: string, effect: Effect): void {
-    for (const each of [this.has, this.asSaved, this.behind, this.looks]) each.delete(key);
+    for (const each of [this.has, this.behind, this.looks]) each.delete(key);
     if (effect.kind === 'value') this.state.set(key, effect.value);
     else this.state.delete(key);
     if (effect.kind === 'lost') this.lost.add(key);
@@ -709,16 +735,23 @@ export class StepStateRecovery {
       this.warnOfUnrecorded(scope);
       return encode({ not_recorded: true, at: this.nextAt() });
     }
-    // Nothing else changed these keys since, so they hold what the step left.
-    for (const [key, at] of scope.changes) this.hold(key, scope, at);
     this.recordedHere.set(scope.identity, ++this.order);
     this.gotAt.set(scope.identity, this.order);
+    // Nothing else changed these keys since, so they hold what the step left.
+    const holdAll = (recordedAt?: number) => {
+      for (const [key, { at }] of this.last) {
+        if (scope.changes.has(key) || at === scope.cleared || at === scope.allLostAt) this.hold(key, scope, recordedAt ?? at, at);
+      }
+    };
     if (scope.allLostAt !== undefined) {
-      return encode({ all_too_large_at: Math.max(scope.allLostAt, scope.cleared ?? 0, ...scope.changes.values()) });
+      const at = Math.max(scope.allLostAt, scope.cleared ?? 0, ...scope.changes.values());
+      holdAll(at);
+      return encode({ all_too_large_at: at });
     }
-    const { payload, isWhole } = encodeChanges(
+    const { payload, isWhole, allTooLargeAt } = encodeChanges(
       scope.cleared ?? null, [...scope.changes].map(([key, at]) => [key, { at, effect: this.nowIn(key) }]),
       (key, value) => scope.first.get(key)?.keptIn(value) ?? [], limit);
+    holdAll(allTooLargeAt);
     if (!isWhole) {
       this.warn('A step changed the workflow\'s state in a way that can\'t be recorded with it: its changes are over '
         + '64 KiB, or a value isn\'t JSON, such as a Set. If another worker goes on with the run, and no pause has saved '
@@ -730,13 +763,19 @@ export class StepStateRecovery {
   private warnOfUnrecorded({ name }: StepScope): void {
     if (this.hasWarnedOfUnrecorded) return;
     this.hasWarnedOfUnrecorded = true;
-    this.warn(`The step ${JSON.stringify(name)} changed the workflow's state beside another step, a wait or workflow code that `
-      + 'changed it too, or after such a step. So its change isn\'t recorded, and is missing if another worker goes on with '
-      + 'the run before a pause saves the state. Return results from steps that run side by side, and change the state after them.');
+    this.warn(`The workflow's state changed while the step ${JSON.stringify(name)} ran beside other work, such as another `
+      + 'step, a question or workflow code. This change, and the earlier ones since the last pause, are missing if the '
+      + 'worker is lost before the next pause saves the state. Return results from steps that run side by side, and change '
+      + 'the state after them.');
   }
 
-  private hold(key: string, { identity }: StepScope, at: number): void {
-    this.has.set(key, [...this.has.get(key) ?? [], { identity, at }]);
+  private hold(key: string, { identity }: StepScope, at: number, changedAt = at): void {
+    this.has.set(key, [...this.has.get(key) ?? [], { identity, at, changedAt }]);
+  }
+
+  /** The runtime doesn't have the record of a try that failed or was cancelled. */
+  private dropRecord({ identity }: StepScope): void {
+    for (const [key, records] of this.has) this.has.set(key, records.filter(each => each.identity !== identity));
   }
 
   /** What `key` holds now comes from this change, if anything changed it. */
@@ -769,15 +808,6 @@ export class StepStateRecovery {
   }
 
   /**
-   * Whether code made the key's value from the one that a pause saved, as when
-   * it fills in what is missing: `{ items: [], ...await ctx.get('doc') }`. That
-   * one had the changes made before the pause already.
-   */
-  private isMadeOfSaved(key: string): boolean {
-    return this.givenByCode.has(key) && (this.savedLooks.get(key)?.hasPartOf(this.state.get(key)) ?? false);
-  }
-
-  /**
    * Whether the key has a change that no record has, made here after it got this
    * step's. The step around both is tried again then, and this step's record
    * would undo the other change for good.
@@ -791,7 +821,6 @@ export class StepStateRecovery {
   private stays(key: string, at: number, reached: Reached, recordedAt = at): boolean {
     const { identity } = reached.step;
     return (this.has.get(key)?.some(each => each.identity === identity && each.at === recordedAt) ?? false)
-      || (at <= (this.saved?.at ?? 0) && this.isMadeOfSaved(key))
       || this.hasUnrecorded(key, reached.step)
       || this.outlasts(this.lastChangeOf(key), at, reached);
   }
@@ -802,7 +831,7 @@ export class StepStateRecovery {
     this.look(step.parent);
     if ('not_recorded' in recorded) {
       this.observe(recorded.at);
-      if (recorded.at > (this.saved?.through.not_recorded_at ?? 0)) this.takeBack(step);
+      if (!this.saved?.includes(recorded.at)) this.takeBack(step);
       return;
     }
     const ats = 'all_too_large_at' in recorded ? [recorded.all_too_large_at]
@@ -810,35 +839,68 @@ export class StepStateRecovery {
     for (const at of ats) this.observe(at);
     const recordedHereAt = this.recordedHere.get(step.identity);
     if (this.tookBackAt !== undefined && !(recordedHereAt !== undefined && recordedHereAt > this.tookBackAt)) return;
-    // The last pause saved changes that no record has, and that one of these could undo.
-    if (Math.max(...ats) <= (this.saved?.through.not_recorded_at ?? 0)) return;
+    this.putBackSaved(recorded, reached);
     if (!('all_too_large_at' in recorded)) this.applyChanges(recorded, reached);
     // What this worker recorded without its value is in the state, or something newer is.
-    else if (recordedHereAt === undefined) this.applyAllTooLarge(recorded.all_too_large_at, reached);
+    else if (recordedHereAt === undefined && !this.saved?.includes(recorded.all_too_large_at)) {
+      this.applyAllTooLarge(recorded.all_too_large_at, reached);
+    }
     if (!this.gotAt.has(step.identity)) this.gotAt.set(step.identity, ++this.order);
     this.changed();
+  }
+
+  /**
+   * A step from before the last pause. The saved state has its change, and the
+   * ones made after it. The code that made those may not run again, such as a
+   * loop that starts from a saved position, so the saved state stays.
+   *
+   * But code that did run again can have set a key as it did before the step,
+   * without a look at the saved value. When this step was the last to change
+   * the key, the saved value is what it left. So the key gets that one back.
+   */
+  private putBackSaved(recorded: KeyChanges | { all_too_large_at: number }, reached: Reached): void {
+    if (!this.saved) return;
+    const changes = new Map('changes' in recorded ? recorded.changes.map(change => [change.key, change]) : []);
+    const otherwiseAt = 'changes' in recorded ? recorded.cleared_at : recorded.all_too_large_at;
+    for (const [key, at] of Object.entries(this.saved.last)) {
+      const change = changes.get(key);
+      if ((change?.at ?? otherwiseAt) !== at || !this.setUnseen.has(key) || this.stays(key, at, reached)) continue;
+      const isUnknown = change ? 'too_large' in change : 'all_too_large_at' in recorded;
+      if (isUnknown && this.isOwnValue(key)) this.keepOwnValue(key, at, reached);
+      else this.bring(key, this.saved.read(key), at, reached, change && 'edited' in change ? change.edited : undefined);
+    }
   }
 
   private applyChanges({ cleared_at: clearedAt, changes }: KeyChanges, reached: Reached): void {
     const { step } = reached;
     const around = step.parent?.running ?? [];
-    if (typeof clearedAt === 'number') this.applyClear(clearedAt, new Map(changes.map(({ key, at }) => [key, at])), reached);
+    if (typeof clearedAt === 'number' && !this.saved?.includes(clearedAt)) {
+      this.applyClear(clearedAt, new Map(changes.map(({ key, at }) => [key, at])), reached);
+    }
     for (const change of changes) {
       const { key, at } = change;
+      if (this.saved?.includes(at)) {
+        // `putBackSaved` was here first. Without this change, what the next record says about places doesn't fit.
+        if (this.setUnseen.has(key) && !this.has.get(key)?.some(each => each.identity === step.identity)) this.behind.add(key);
+        continue;
+      }
       if (this.stays(key, at, reached)) {
         this.disturbAround(key, at, reached, around);
         continue;
       }
       if ('too_large' in change && this.recordedHere.has(step.identity)) continue;
-      const last = this.lastChangeOf(key);
       this.remember(key);
-      this.bring(change, around);
+      if ('too_large' in change && this.isOwnValue(key)) this.keepOwnValue(key, at, reached);
+      else this.bring(key, this.effectOf(change), at, reached, 'edited' in change ? change.edited : undefined);
       this.before.get(key)?.undo?.afterRecord();
-      this.hold(key, step, at);
-      const made = this.noteApplied(at, step, last);
-      this.last.set(key, made);
-      for (const each of around) each.changes.set(key, made.at);
     }
+  }
+
+  private noteBrought(key: string, at: number, { step }: Reached): void {
+    this.hold(key, step, at);
+    const made = this.noteApplied(at, step, this.lastChangeOf(key));
+    this.last.set(key, made);
+    for (const each of step.parent?.running ?? []) each.changes.set(key, made.at);
   }
 
   /** A change from a record. After a later one of the step around it, it needs a newer `at` in that step's record. */
@@ -867,14 +929,19 @@ export class StepStateRecovery {
     const last = this.lastOfAll;
     const isLast = !this.outlasts(last, at, reached);
     const around = step.parent?.running ?? [];
+    const removed = new Set<string>();
     for (const key of new Set([...this.state.keys(), ...this.lost, ...this.last.keys()])) {
       if (this.stays(key, at, reached, set.get(key))) continue;
       const made = this.noteApplied(at, step, this.last.get(key));
+      const isThere = this.state.has(key);
       this.remember(key);
       this.make(key, { kind: 'deleted' });
-      this.last.delete(key);
-      if (isLast && !made.moved) continue;
       this.last.set(key, made);
+      if (isThere) this.hold(key, step, at);
+      if (isLast && !made.moved) {
+        removed.add(key);
+        continue;
+      }
       for (const each of around) each.changes.set(key, made.at);
     }
     if (!isLast) return;
@@ -885,7 +952,7 @@ export class StepStateRecovery {
       each.cleared = made.at;
       each.first.clear();
       for (const [key, changedAt] of each.changes) {
-        if (!this.last.has(key)) each.changes.delete(key);
+        if (removed.has(key)) each.changes.delete(key);
         // It stays, so the record must have it after the clear.
         else if (changedAt <= made.at) each.changes.set(key, this.nextAt());
       }
@@ -901,23 +968,22 @@ export class StepStateRecovery {
   /** The step's changes didn't fit, and neither did their keys: any key may have changed. */
   private applyAllTooLarge(at: number, reached: Reached): void {
     const { step } = reached;
-    const saved = at <= (this.saved?.at ?? 0) ? this.saved : undefined;
     const isLast = !this.outlasts(this.lastOfAll, at, reached);
-    const keys = new Set([...this.state.keys(), ...this.lost, ...this.last.keys(), ...saved?.keys() ?? []]);
+    const keys = new Set([...this.state.keys(), ...this.lost, ...this.last.keys()]);
     const stay = [...keys].filter(key => this.stays(key, at, reached));
     for (const key of stay) keys.delete(key);
     for (const key of keys) this.remember(key);
     if (isLast) {
-      this.forgetAllLost(!saved || saved.allLost);
-      if (this.allLost) for (const key of stay) if (!this.state.has(key) && !this.lost.has(key)) this.deletedSince.add(key);
+      this.forgetAllLost(true);
+      for (const key of stay) if (!this.state.has(key) && !this.lost.has(key)) this.deletedSince.add(key);
     }
     const made = this.noteApplied(at, step, this.lastOfAll);
     for (const key of keys) {
-      this.make(key, saved ? saved.read(key) : { kind: 'lost' });
+      this.make(key, { kind: 'lost' });
       // `allLost` covers it, and nothing says that it had a value.
-      if (!saved && isLast) this.lost.delete(key);
-      if (isLast) this.last.delete(key);
-      else this.last.set(key, made);
+      if (isLast) this.lost.delete(key);
+      this.last.set(key, made);
+      this.hold(key, step, at);
     }
     if (isLast) this.lastOfAll = made;
     for (const each of step.parent?.running ?? []) each.allLostAt = Math.max(each.allLostAt ?? 0, made.at);
@@ -972,31 +1038,16 @@ export class StepStateRecovery {
    * Give a key what a skipped step's change makes of it. Whoever holds a list or
    * object that the step kept gets what the step did to it too.
    */
-  private bring(change: RecordedChange, around: StepScope[]): void {
-    const { key } = change;
+  private bring(key: string, effect: Effect, at: number, reached: Reached, edited?: Edited): void {
     const now = this.state.get(key);
-    for (const each of around) each.noteFirst(key, isObject(now) ? this.lookOf(key, now) : undefined);
-    if (this.isOwnValue(change, now)) {
-      this.warn('A finished step changed a value of the workflow\'s state that JSON can\'t hold, such as a Map, so it '
-        + 'couldn\'t be recorded. The workflow set the key again, and goes on with its value without that change.');
-      this.behind.add(key);
-      return;
-    }
-    // The saved value has the step's change already, and the workflow holds
-    // what is in it. The places that the record names are from before the step.
-    if (this.asSaved.has(key) && change.at <= this.saved!.at && 'edited' in change) return;
-    const effect = this.effectOf(change);
+    for (const each of reached.step.parent?.running ?? []) each.noteFirst(key, isObject(now) ? this.lookOf(key, now) : undefined);
     if (effect.kind === 'value') {
-      const recorded = effect.value;
-      if ('too_large' in change) effect.value = this.bringTooLarge(change, now, effect.value);
-      else if ('edited' in change && change.edited) effect.value = this.edit(change, now, effect.value, change.edited);
-      if (effect.value === recorded) effect.value = this.withDates(now, recorded);
-      if (effect.value === now && this.state.has(key)) {
-        if (isObject(now) && this.looks.has(key)) this.lookAgain(key, now);
-        return;
-      }
+      const value = edited ? this.edit(key, at, now, effect.value, edited) : effect.value;
+      effect = { kind: 'value', value: value === effect.value ? this.withDates(now, value) : value };
     }
-    this.make(key, effect);
+    if (effect.kind !== 'value' || effect.value !== now || !this.state.has(key)) this.make(key, effect);
+    else if (isObject(now) && this.looks.has(key)) this.lookAgain(key, now);
+    this.noteBrought(key, at, reached);
   }
 
   /**
@@ -1004,9 +1055,16 @@ export class StepStateRecovery {
    * gave it, and the step couldn't record its change of it either. Without the
    * recovery the workflow goes on with its value, and with it too.
    */
-  private isOwnValue(change: RecordedChange, now: unknown): boolean {
-    return 'too_large' in change && !change.sha256 && this.givenByCode.has(change.key)
-      && now !== undefined && recordedJson(now) === undefined;
+  private isOwnValue(key: string): boolean {
+    const now = this.state.get(key);
+    return this.givenByCode.has(key) && now !== undefined && recordedJson(now) === undefined;
+  }
+
+  private keepOwnValue(key: string, at: number, reached: Reached): void {
+    this.warn('A finished step changed a value of the workflow\'s state that JSON can\'t hold, such as a Map, so it '
+      + 'couldn\'t be recorded. The workflow set the key again, and goes on with its value without that change.');
+    this.behind.add(key);
+    this.noteBrought(key, at, reached);
   }
 
   /** A recorded value, with a date where the held one has a date. */
@@ -1025,48 +1083,20 @@ export class StepStateRecovery {
   }
 
   /** The value as it was after the step, from the held one, unless that is the same already. */
-  private edit(change: RecordedChange, now: unknown, value: unknown, edited: Edited): unknown {
-    if (toJson(now) !== toJson(value)) return this.editNow(change, now, value, edited);
-    this.behind.delete(change.key);
-    return now;
-  }
-
-  /** The same without that check. A change made after the step isn't in the value any more. */
-  private editNow({ key, at }: RecordedChange, now: unknown, value: unknown, edited: Edited): unknown {
-    if (!isObject(now) || !isObject(value)) return value;
-    this.asSaved.delete(key);
+  private edit(key: string, at: number, now: unknown, value: unknown, edited: Edited): unknown {
     // Of the held ones only the value itself is sure to be the one that the record means.
     if (this.behind.delete(key)) edited = [...edited.filter(each => each?.[0].length === 0), null];
+    if (toJson(now) === toJson(value)) return now;
+    if (!isObject(now) || !isObject(value)) return value;
+    // A change made after the step isn't in the value any more.
     this.has.set(key, (this.has.get(key) ?? []).filter(each => each.at <= at));
     return this.unlessBroken(() => editInPlace(now, value, edited), value);
-  }
-
-  /**
-   * A value that was too large to record. `saved` is the one that the last pause
-   * saved, and that can have later edits too.
-   *
-   * Known limit: the workflow sets the key again and changes it after the step,
-   * as it did before the pause, and no later step's record has the same value
-   * as the saved state. Then this step's change is missing.
-   */
-  private bringTooLarge(change: RecordedChange, now: unknown, saved: unknown): unknown {
-    const { edited = [], sha256 } = change as { edited?: Edited; sha256?: string };
-    if (isObject(saved) ? !sameKind(now, saved) : typeof now !== typeof saved) return saved;
-    const json = toJson(saved)!;
-    if (toJson(now) === json) return now;
-    if (sha256 === digestOf(json)) return this.edit(change, now, saved, edited);
-    // Nothing else changes it again, so the saved value is the one to go on with.
-    if (!this.givenByCode.has(change.key)) return isEditInPlace(edited) ? this.editNow(change, now, saved, KEPT_AS_A_WHOLE) : saved;
-    this.warn('A finished step changed a value of the workflow\'s state, and it was too large to record. The workflow '
-      + 'set the key again, so its value goes on without that step\'s change until a later step brings it back.');
-    this.behind.add(change.key);
-    return now;
   }
 
   /** What a recorded change makes of its key, as a value of its own. */
   private effectOf(change: RecordedChange): Effect {
     if ('deleted' in change) return { kind: 'deleted' };
     if ('value' in change) return { kind: 'value', value: change.value };
-    return change.at <= (this.saved?.at ?? 0) ? this.saved!.read(change.key) : { kind: 'lost' };
+    return { kind: 'lost' };
   }
 }

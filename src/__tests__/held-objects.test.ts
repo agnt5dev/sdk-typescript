@@ -14,7 +14,7 @@ type Path = Array<string | number>;
 interface Edit { name: string; before: unknown; after: unknown; edited: Array<[Path, Path | null]> }
 interface Act {
   do: string; step?: string; inside?: string; key: string; value?: unknown; held?: string; path?: Path; as: string;
-  in: string; at: string | number; not_recorded?: true; changes?: any[];
+  in: string; at: string | number; not_recorded?: true; changes?: any[]; last?: Record<string, string>;
 }
 interface Run {
   name: string; saved?: { state: Record<string, unknown>; through?: unknown }; records?: Record<string, unknown>; acts: Act[];
@@ -204,9 +204,7 @@ describe('the runs shared with the Python SDK', () => {
         each.step.end();
         expect(read(record)?.not_recorded).toBe(notRecorded);
         if (!changes) return;
-        const recorded = (read(record)?.changes ?? []).map(({ at: _at, ...change }: any) =>
-          'sha256' in change ? { ...change, sha256: /^[0-9a-f]{64}$/.test(change.sha256) } : change);
-        expect(recorded).toEqual(changes);
+        expect((read(record)?.changes ?? []).map(({ at: _at, ...change }: any) => change)).toEqual(changes);
       },
       reach: async ({ step, inside }) => {
         const called = steps.get(step!);
@@ -224,9 +222,13 @@ describe('the runs shared with the Python SDK', () => {
       append: ({ in: name, value }) => { held.get(name).push(structuredClone(value)); },
       insert: ({ in: name, at: key, value }) => { held.get(name).splice(key, 0, structuredClone(value)); },
       remove: ({ in: name, at: key }) => { held.get(name).splice(key, 1); },
-      pause: ({ not_recorded: notRecorded = false }) => {
+      pause: ({ last }) => {
         const through = JSON.parse(JSON.stringify(worker.recovery.through()));
-        expect('not_recorded_at' in through).toBe(notRecorded);
+        const recordedAt = (key: string, step: string) => {
+          const record = read(records.get(step));
+          return record.all_too_large_at ?? record.changes.find((each: any) => each.key === key)?.at ?? record.cleared_at;
+        };
+        expect(through.last).toEqual(last && Object.fromEntries(Object.entries(last).map(([key, step]) => [key, recordedAt(key, step)])));
         moveOn(new Worker({ state: JSON.parse(JSON.stringify(Object.fromEntries(worker.state))), through }));
       },
       lose_worker: () => moveOn(new Worker()),
@@ -356,7 +358,7 @@ describe('a step that only recorded that it changed something', () => {
     await worker.reach(marker(13), 2, worker.call('beside'));
     expect(Object.fromEntries(worker.state)).toEqual({ kept: 1 });
     expect(() => worker.get('gone')).toThrow(StateLoadError);
-    expect(worker.recovery.through()).toEqual({ at: expect.any(Number), not_recorded_at: expect.any(Number), lost: ['gone'] });
+    expect(worker.recovery.through()).toEqual({ at: expect.any(Number), lost: ['gone'] });
   });
 
   it('warns once, with its name and no key or value', async () => {
@@ -369,7 +371,7 @@ describe('a step that only recorded that it changed something', () => {
   });
 
   it('does nothing when the last pause saved what it changed', async () => {
-    const worker = new Worker({ state: { k: 'saved' }, through: { at: 20, not_recorded_at: 20 } });
+    const worker = new Worker({ state: { k: 'saved' }, through: { at: 20 } });
     await worker.reach(bytes({ cleared_at: null, changes: [{ key: 'k', at: 30, value: 'later' }] }), 2);
     await worker.reach(marker(10), 1, worker.call('beside'));
     expect(worker.get('k')).toBe('later');
@@ -406,7 +408,8 @@ describe('a step that leaves changes without a record', () => {
     await cancelled.execute(() => worker.set('a', 1));
     cancelled.end();
     expect(read(await worker.step('next', () => worker.set('b', 2)))).toEqual(isMarker);
-    expect(worker.recovery.through()).toEqual({ at: expect.any(Number), not_recorded_at: expect.any(Number) });
+    // `a` has no record, and a pause says which step's record was the last one of a key.
+    expect(Object.keys(worker.recovery.through().last ?? {})).toEqual([]);
   });
 
   it('stops them when work that it left running changes the state', async () => {

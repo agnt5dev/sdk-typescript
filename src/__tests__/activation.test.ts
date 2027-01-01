@@ -400,7 +400,7 @@ describe('durable activation V1 contract', () => {
     }
   });
 
-  it('counts a call as in flight before its request is ready, and no longer when that fails', async () => {
+  it('holds a sleep, but no question, for a call whose request is not ready', async () => {
     const client = new ActivationClient(new RecordingTransport({
       kind: 'EXECUTE',
       activationId: 'unused',
@@ -413,10 +413,13 @@ describe('durable activation V1 contract', () => {
     const running = client.run(called, () => 'done', {
       runId: 'run-1', encodeOutput: encoder.encode.bind(encoder), decodeOutput: () => '', latencyMs: () => 0,
     });
-    expect(client.inFlight('run-1')).toBe(1);
+    expect(await client.holdWhileInFlight('run-1', 0, undefined)).toBe(0);
+    expect(await client.holdWhileInFlight('run-1', 0, 20)).toBe(0);
+    const held = client.holdWhileInFlight('run-1', 0, 60_000);
     refuse(new Error('no authority'));
     await expect(running).rejects.toThrow('no authority');
-    expect(client.inFlight('run-1')).toBe(0);
+    // The call is gone, so the sleep pauses the run for what is left of it.
+    expect(await held).toBeGreaterThan(50_000);
   });
 
   it('does not journal a step the worker aborted as a failure', async () => {

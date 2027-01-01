@@ -182,7 +182,7 @@ describe.each<[string, RunOptions]>([['begin and complete', {}], ['one write', {
     // The runtime's word for "don't try this run again".
     expect(failed.metadata).toEqual({ workerless_retryable: 'false' });
     expect(run.changes('think').changes).toEqual([
-      { key: 'transcript', at: expect.any(Number), too_large: true, sha256: expect.any(String) },
+      { key: 'transcript', at: expect.any(Number), too_large: true },
       { key: 'draft', at: expect.any(Number), value: 'y'.repeat(40_000) },
       { key: 'small', at: expect.any(Number), value: 'kept' },
     ]);
@@ -321,7 +321,7 @@ describe('a pause', () => {
     expect(run.pauses[0].metadata).not.toHaveProperty('workflow_state_through');
   });
 
-  it('starts from the state a sleep saved, then makes each step\'s changes', async () => {
+  it('goes on from the state a sleep saved, which has the changes of the steps before it', async () => {
     const seen: unknown[] = [];
     const run = new RecordedRun(async (run, ctx) => {
       await ctx.step('one', async () => { await ctx.set('k', 1); return null; });
@@ -333,11 +333,13 @@ describe('a pause', () => {
       return [await ctx.get('k'), await ctx.get('after')];
     });
     expect(await run.output()).toEqual([2, 3]);
-    // The step in between sees its own value on every worker, not the saved one.
-    expect(seen).toEqual([1, 1, 1]);
+    // Code between two skipped steps reads what the pause saved.
+    expect(seen).toEqual([1, 2, 2]);
     const saved = savedBySleep(run.pauses[0]);
     expect(saved.workflow_state).toEqual({ k: 2 });
-    expect(saved.workflow_state_through).toEqual({ at: run.changes('two').changes[0].at });
+    expect(saved.workflow_state_through).toEqual({
+      at: run.changes('two').changes[0].at, last: { k: run.changes('two').changes[0].at },
+    });
   });
 
   it('writes an empty through beside a saved state no step changed', async () => {
@@ -374,7 +376,6 @@ describe('a pause', () => {
 
   it('uses the saved value for a change that was too large', async () => {
     const run = new RecordedRun(async (_run, ctx) => {
-      await ctx.set('doc', 'started');
       await ctx.step('write', async () => { await ctx.set('doc', ['x'.repeat(70_000)]); return null; });
       const doc = (await ctx.get<string[]>('doc'))!;
       doc.push('edited outside');
@@ -384,6 +385,7 @@ describe('a pause', () => {
     // Code outside steps edits the saved value again, as today.
     expect(await run.output()).toEqual([70_000, 14, 14]);
     const { at } = run.changes('write').changes[0];
+    // The workflow was the last to change it.
     expect(savedBySleep(run.pauses[0]).workflow_state_through).toEqual({ at });
   });
 
@@ -400,7 +402,9 @@ describe('a pause', () => {
     expect(failed).toMatchObject({ errorType: 'StateLoadError', error: expect.stringContaining('"lost"') });
     const { at } = run.changes('two').changes[0];
     for (const pause of run.pauses) {
-      expect(savedBySleep(pause).workflow_state_through).toEqual({ at, lost: ['lost'] });
+      expect(savedBySleep(pause).workflow_state_through).toEqual({
+        at, last: { kept: at, lost: run.changes('one').changes[0].at }, lost: ['lost'],
+      });
       expect(Object.keys(savedBySleep(pause).workflow_state)).toEqual(['kept']);
     }
   });
@@ -419,7 +423,7 @@ describe('a pause', () => {
     expect(await run.dispatch()).toMatchObject({ eventType: 'run.failed', errorType: 'StateLoadError' });
   });
 
-  it('treats a saved state without a through as one an older version wrote', async () => {
+  it('goes on from a saved state without a through as it is, because an older version wrote it', async () => {
     const run = new RecordedRun(async (_run, ctx) => {
       const start = await ctx.get('old', 'none');
       await ctx.step('pay', async () => { await ctx.set('order', 'paid'); return null; });
@@ -433,7 +437,7 @@ describe('a pause', () => {
     run.row.continuation_b64 = Buffer.from(JSON.stringify(saved)).toString('base64');
     // A through with no `workflow_state` beside it is another pause's.
     run.row.workflow_state_through = JSON.stringify({ at: 9e15, all_lost: true });
-    expect(await run.output()).toEqual(['kept', 'paid']);
+    expect(await run.output()).toEqual(['kept', 'stale']);
   });
 
   describe('on a push worker, where a signal wait saves the state in metadata', () => {
@@ -470,7 +474,8 @@ describe('a pause', () => {
       const { run } = await seenBy(['signal']);
       const { workflow_state, workflow_state_through } = run.pauses[0].metadata;
       expect(JSON.parse(workflow_state)).toEqual({ k: 0 });
-      expect(JSON.parse(workflow_state_through)).toEqual({ at: run.changes('set0').changes[0].at });
+      const { at } = run.changes('set0').changes[0];
+      expect(JSON.parse(workflow_state_through)).toEqual({ at, last: { k: at } });
     });
   });
 });
@@ -551,8 +556,9 @@ describe('a value that can\'t be brought back', () => {
       return [await ctx.get('back'), await ctx.get('hold', 'none'), await ctx.get('key-1')];
     });
     expect(await run.finish()).toMatchObject({ errorType: 'StateLoadError', error: expect.stringContaining('"key-1"') });
+    const [back, hold] = run.changes('fix').changes;
     expect(savedBySleep(run.pauses[0]).workflow_state_through).toEqual({
-      at: run.changes('fix').changes[1].at, all_lost: true, not_lost: ['hold'],
+      at: hold.at, last: { back: back.at, hold: hold.at }, all_lost: true, not_lost: ['hold'],
     });
   });
 

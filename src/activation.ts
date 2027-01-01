@@ -646,7 +646,7 @@ export interface ActivationRunOptions<T> {
   failureEvidence?(error: unknown): ActivationEvidence[] | Promise<ActivationEvidence[]>;
   /** False when `execute` runs no code of the user's, which could change the workflow's state. */
   runsCode?: boolean;
-  /** The run, when the request is a promise. So a sleep that starts next knows that this call is open. */
+  /** The run, when the request is a promise, so that a sleep that starts next waits for this call. */
   runId?: string;
 }
 
@@ -789,6 +789,8 @@ const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
 export class ActivationClient {
   private readonly inFlightByRun = new Map<string, number>();
+  /** Calls whose request isn't ready. They aren't in flight yet, and only a sleep waits for them. */
+  private readonly calledByRun = new Map<string, number>();
   private readonly settledWaiters = new Map<string, Set<() => void>>();
   /**
    * Set once this invocation no longer knows what its run has recorded, or
@@ -826,16 +828,20 @@ export class ActivationClient {
    * Returns the function that ends the count.
    */
   track(runId: string): () => void {
-    this.inFlightByRun.set(runId, this.inFlight(runId) + 1);
+    return this.countIn(this.inFlightByRun, runId);
+  }
+
+  private countIn(byRun: Map<string, number>, runId: string): () => void {
+    byRun.set(runId, (byRun.get(runId) ?? 0) + 1);
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      const remaining = this.inFlight(runId) - 1;
+      const remaining = (byRun.get(runId) ?? 0) - 1;
       if (remaining > 0) {
-        this.inFlightByRun.set(runId, remaining);
+        byRun.set(runId, remaining);
       } else {
-        this.inFlightByRun.delete(runId);
+        byRun.delete(runId);
       }
       const waiters = this.settledWaiters.get(runId);
       this.settledWaiters.delete(runId);
@@ -879,6 +885,10 @@ export class ActivationClient {
    * Hold the run lease while activations beyond `own` are in flight. Returns the
    * milliseconds of `delayMs` left to suspend for: all of it if nothing was in
    * flight, and zero if the delay ran out here.
+   *
+   * A sleep has a delay, and also waits for a call made just before it. Without
+   * a delay this is a question or a wait for a signal. That goes out at once
+   * then, because a race may have it beside a step that never ends.
    */
   async holdWhileInFlight(
     runId: string,
@@ -888,11 +898,12 @@ export class ActivationClient {
   ): Promise<number> {
     const deadline = delayMs === undefined ? undefined : Date.now() + delayMs;
     const remaining = () => (deadline === undefined ? undefined : Math.max(0, deadline - Date.now()));
+    const isBusy = () => this.inFlight(runId) + (delayMs === undefined ? 0 : this.calledByRun.get(runId) ?? 0) > own;
     let waited = false;
     while (true) {
       signal?.throwIfAborted();
       const left = remaining();
-      if (this.inFlight(runId) > own) {
+      if (isBusy()) {
         if (left === 0) return 0;
         waited = true;
         await this.waitForSettled(runId, left, signal);
@@ -902,7 +913,7 @@ export class ActivationClient {
       if (left === 0) return 0;
       waited = false;
       await new Promise(resolve => setTimeout(resolve, Math.min(SUSPEND_QUIET_MS, left ?? SUSPEND_QUIET_MS)));
-      if (this.inFlight(runId) > own) {
+      if (isBusy()) {
         waited = true;
         continue;
       }
@@ -998,10 +1009,11 @@ export class ActivationClient {
     // Before anything is awaited, because this is open beside what the caller
     // starts next. So a caller whose request takes a while passes its promise.
     const state = this.stepState?.start({ runsCode: options.runsCode });
-    let release = options.runId === undefined ? undefined : this.track(options.runId);
+    let release = options.runId === undefined ? undefined : this.countIn(this.calledByRun, options.runId);
     try {
       const request = await called;
-      release ??= this.track(request.runId);
+      release?.();
+      release = this.track(request.runId);
       identifyState(state, request);
       if (request.child) {
         // A child needs its parent active. A written step that hasn't

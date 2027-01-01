@@ -3,8 +3,6 @@
  * state. The JSON here is shared with the Python SDK. Both must write and read
  * the same shapes.
  */
-import { createHash } from 'node:crypto';
-
 import { StateLoadError } from './errors.js';
 import { copyOf, isEditInPlace, isObject, KEPT_AS_A_WHOLE, toJson } from './held-objects.js';
 import type { Edited } from './held-objects.js';
@@ -19,11 +17,10 @@ export const MAX_STATE_CHANGES_BYTES = 64 * 1024;
 /**
  * `edited` says which lists and objects of the value before the step kept, so
  * code that holds them on another worker holds the ones in the state. The value
- * itself is one of them when the step only edited it in place. `sha256` is of
- * the value that the step left, when it was too large to record.
+ * itself is one of them when the step only edited it in place.
  */
 export type RecordedChange = { key: string; at: number } &
-  ({ value: unknown; edited?: Edited } | { deleted: true } | { too_large: true; edited?: Edited; sha256?: string });
+  ({ value: unknown; edited?: Edited } | { deleted: true } | { too_large: true; edited?: Edited });
 
 export interface KeyChanges { cleared_at: number | null; changes: RecordedChange[] }
 
@@ -36,14 +33,14 @@ export type RecordedChanges = KeyChanges | { all_too_large_at: number } | { not_
 /**
  * What a saved `workflow_state` can't say itself.
  *
- * `at` is the newest change it can include. `not_recorded_at` is the same, as
- * it was when the last pause saved changes that no record has. `lost` are the
- * keys whose values were already lost. After a step whose keys weren't recorded
+ * `at` is the newest change it can include. `last` are the keys that a recorded
+ * step was the last to change, with the `at` of its record. `lost` are the keys
+ * whose values were already lost. After a step whose keys weren't recorded
  * either, that is every key but those in `not_lost`.
  */
 export interface StateThrough {
   at?: number;
-  not_recorded_at?: number;
+  last?: Record<string, number>;
   lost?: string[];
   all_lost?: true;
   not_lost?: string[];
@@ -57,7 +54,8 @@ export class SavedState {
 
   constructor(
     private readonly json: string,
-    readonly through: StateThrough,
+    /** Undefined when an SDK without the recovery saved the state. */
+    private readonly through: StateThrough | undefined,
   ) {}
 
   /** Its own copy, because the workflow may edit the values it started from in place. */
@@ -65,13 +63,14 @@ export class SavedState {
     return this.parsed ??= JSON.parse(this.json) as Record<string, unknown>;
   }
 
-  /** The newest change it includes. An older SDK doesn't say, so every change counts as later. */
-  get at(): number {
-    return this.through.at ?? 0;
+  /** Whether it was saved after that change. Without a mark nothing says so, and then it counts as the newer one. */
+  includes(at: number): boolean {
+    return !this.through || at <= (this.through.at ?? 0);
   }
 
-  keys(): string[] {
-    return [...new Set([...Object.keys(this.values), ...this.through.lost ?? [], ...this.through.not_lost ?? []])];
+  /** The keys that a recorded step was the last to change, and when. */
+  get last(): Record<string, number> {
+    return this.through?.last ?? {};
   }
 
   /** A key as it was saved, copied for each use. */
@@ -79,12 +78,8 @@ export class SavedState {
     if (Object.prototype.hasOwnProperty.call(this.values, key)) {
       return { kind: 'value', value: copyOf(this.values[key]) };
     }
-    const lost = this.through.all_lost ? !this.through.not_lost?.includes(key) : this.through.lost?.includes(key);
-    return { kind: lost ? 'lost' : 'deleted' };
-  }
-
-  get allLost(): boolean {
-    return this.through.all_lost === true;
+    const { all_lost: allLost, not_lost: notLost, lost } = this.through ?? {};
+    return { kind: (allLost ? !notLost?.includes(key) : lost?.includes(key)) ? 'lost' : 'deleted' };
   }
 }
 
@@ -123,11 +118,6 @@ export function recordedJson(value: unknown): string | undefined {
   return lossy ? undefined : json;
 }
 
-/** Tells whether a saved value is the one a step left. Its JSON is the same after a pause has saved and read it. */
-export function digestOf(json: string): string {
-  return createHash('sha256').update(json).digest('hex');
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return isObject(value) && !Array.isArray(value);
 }
@@ -140,8 +130,8 @@ const isEdited = (value: unknown) => isListOf(value, each => each === null
   || (Array.isArray(each) && each.length === 2 && isPath(each[0]) && (each[1] === null || isPath(each[1]))));
 
 /** Going on without what this says would be the silent loss it prevents, so a broken one throws. */
-export function parseThrough(text: string | undefined): StateThrough {
-  if (!text) return {};
+export function parseThrough(text: string | undefined): StateThrough | undefined {
+  if (!text) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -149,8 +139,8 @@ export function parseThrough(text: string | undefined): StateThrough {
     // The parser's message quotes what it read, which can be a key of the state.
     throw new StateLoadError(`The dispatch's ${WORKFLOW_STATE_THROUGH} can't be read`);
   }
-  const { at = 0, not_recorded_at = 0, lost = [], all_lost = false, not_lost = [] } = isRecord(parsed) ? parsed : { at: null };
-  if (!isTime(at) || !isTime(not_recorded_at) || !isListOf(lost, isText) || typeof all_lost !== 'boolean' || !isListOf(not_lost, isText)) {
+  const { at = 0, last = {}, lost = [], all_lost = false, not_lost = [] } = isRecord(parsed) ? parsed : { at: null };
+  if (!isTime(at) || !isRecord(last) || !Object.values(last).every(isTime) || !isListOf(lost, isText) || typeof all_lost !== 'boolean' || !isListOf(not_lost, isText)) {
     throw new StateLoadError(`The dispatch's ${WORKFLOW_STATE_THROUGH} has an unexpected shape`);
   }
   return parsed as StateThrough;
@@ -186,14 +176,15 @@ export type MadeChange = { at: number; effect: Effect };
  * A step's changes as its evidence, at most `limit` bytes. The largest values
  * are left out first. When the keys alone don't fit, only the time is recorded.
  * `edited` says what the step kept of each value.
- * `isWhole` is whether every value that the state still has is there.
+ * `isWhole` is whether every value that the state still has is there, and
+ * `allTooLargeAt` the time, when that is all there is.
  */
 export function encodeChanges(
   clearedAt: number | null,
   changes: Array<[string, MadeChange]>,
   edited: (key: string, value: object) => Edited,
   limit: number,
-): { payload: string; isWhole: boolean } {
+): { payload: string; isWhole: boolean; allTooLargeAt?: number } {
   const entries = changes.map(([key, { at, effect }]) => {
     // A pause's JSON drops a key set to `undefined`, so it comes back as deleted here too.
     const gone = effect.kind === 'deleted' || (effect.kind === 'value' && effect.value === undefined);
@@ -205,9 +196,9 @@ export function encodeChanges(
     if (json !== undefined) {
       const asJson = (each: Edited) => `"edited":${JSON.stringify(each)}`;
       const short = isEditInPlace(kept) ? `,${asJson(KEPT_AS_A_WHOLE)}` : '';
-      bodies = [`"value":${json}`, `${TOO_LARGE},"sha256":"${digestOf(json)}"`]
+      bodies = [`"value":${json}`, TOO_LARGE]
         .flatMap(body => [...(kept.length > 0 ? [`${body},${asJson(kept)}`] : []), `${body}${short}`]);
-      bodies.push(TOO_LARGE);
+      if (short) bodies.push(TOO_LARGE);
     }
     return {
       at, isLost: effect.kind === 'lost',
@@ -230,7 +221,7 @@ export function encodeChanges(
   }
   if (bytes > limit) {
     const at = entries.reduce((latest, entry) => Math.max(latest, entry.at), clearedAt ?? 0);
-    return { payload: JSON.stringify({ all_too_large_at: at }), isWhole: false };
+    return { payload: JSON.stringify({ all_too_large_at: at }), isWhole: false, allTooLargeAt: at };
   }
   const payload = `${start}${entries.map(entry => `${entry.start}${entry.body}}`).join(',')}]}`;
   return { payload, isWhole: !entries.some(entry => entry.body.startsWith(TOO_LARGE) && !entry.isLost) };

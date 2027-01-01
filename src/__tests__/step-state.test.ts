@@ -220,27 +220,58 @@ describe('a step that ran here before the runtime said it was recorded', () => {
     step.end();
     await reach(recovery, 'step', record);
     expect(get(name(0))).toBe(text);
-    expect(recovery.through()).toEqual({ at: expect.any(Number) });
+    const last = Object.values(recovery.through().last!);
+    expect(last).toEqual(Array(count).fill(decoded(record).all_too_large_at ?? decoded(record).changes[0].at));
     await reach(recovery, 'earlier', setTo('other', 10, 'earlier'));
     expect(get('other')).toBe('earlier');
   });
 });
 
 describe('a saved state', () => {
-  it('gives a too large value as it was saved, though the workflow edited it since', async () => {
+  it('stays as it is for a step from before the pause, with what the workflow edited since', async () => {
     const list = ['saved'];
-    const { state, recovery, get } = started({ state: { list }, through: { at: 10 } });
+    const { recovery, get } = started({ state: { list }, through: { at: 10, last: { list: 10 } } });
     list.push('edited by code that runs again');
-    expect(state.get('list')).toHaveLength(2);
     await reach(recovery, 'step', encoded({ cleared_at: null, changes: [{ key: 'list', at: 10, too_large: true }] }));
-    expect(get('list')).toEqual(['saved']);
+    expect(get('list')).toEqual(['saved', 'edited by code that runs again']);
+  });
+
+  it.each<[string, Record<string, number> | undefined, (worker: ReturnType<typeof started>) => void, unknown]>([
+    ['comes back after the workflow set the key again', { k: 10 }, ({ set }) => set('k', 'again'), 'saved'],
+    ['not when another change came after the step', undefined, ({ set }) => set('k', 'again'), 'again'],
+    ['not when the workflow looked at it first', { k: 10 }, ({ get, set }) => { get('k'); set('k', 'again'); }, 'again'],
+    ['not when the workflow only looks at it', { k: 10 }, ({ get }) => { get('k'); }, 'saved'],
+  ])('%s', async (_name, last, before, expected) => {
+    const worker = started({ state: { k: 'saved' }, through: { at: 20, last } });
+    before(worker);
+    await reach(worker.recovery, 'step', setTo('k', 10, 'recorded'));
+    expect(worker.get('k')).toBe(expected);
+  });
+
+  it('keeps what it put back when the run then reaches a step without a record', async () => {
+    const { recovery, set, get } = started({ state: { k: 'saved' }, through: { at: 20, last: { k: 10 } } });
+    set('k', 'again');
+    await reach(recovery, 'step', setTo('k', 10, 'saved'));
+    await reach(recovery, 'beside', encoded({ not_recorded: true, at: 30 }));
+    expect(get('k')).toBe('saved');
+  });
+
+  it('is never changed by a step when an SDK without the recovery saved it, until the next pause', async () => {
+    const madeAt = Date.now() * 1000;
+    const { recovery, set, get } = started({ state: { k: 'saved' } });
+    set('k', 'again');
+    await reach(recovery, 'step', setTo('k', madeAt, 'recorded'));
+    expect(get('k')).toBe('again');
+    // So the next worker doesn't bring back a change that this one never got to.
+    expect(started().recovery.through()).toEqual({});
+    expect(started({ state: {} }).recovery.through().at).toBeGreaterThanOrEqual(madeAt);
   });
 
   it('lists a value that the outer step only knows was lost', async () => {
     const { recovery } = started();
     await ranAlone(recovery, 'outer', () => reach(recovery, 'inner',
       encoded({ cleared_at: null, changes: [{ key: 'doc', at: 10, too_large: true }] })));
-    expect(recovery.through()).toEqual({ at: 10, lost: ['doc'] });
+    expect(recovery.through()).toEqual({ at: 10, last: { doc: 10 }, lost: ['doc'] });
   });
 });
 
@@ -319,7 +350,7 @@ describe('what cannot be read', () => {
       });
     });
 
-  it.each(['{', '[]', '{"at":"1"}', '{"lost":"doc"}', '{"not_lost":[1]}', '{"not_recorded_at":"1"}'])(
+  it.each(['{', '[]', '{"at":"1"}', '{"lost":"doc"}', '{"not_lost":[1]}', '{"last":["k"]}', '{"last":{"k":"1"}}'])(
     'fails the dispatch instead of forgetting what was lost: %s', through => {
       expect(() => started().recovery.load('{}', through)).toThrow(StateLoadError);
     });
