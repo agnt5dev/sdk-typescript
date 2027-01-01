@@ -138,6 +138,7 @@ export function sandboxTools(options: SandboxToolsOptions = {}): Tool[] {
   ];
   // What these change, the calls after them may read.
   for (const tool of tools) {
+    tool.sandbox = sandbox;
     tool.runsInOrder = tool.name === 'sandbox_execute_code' || tool.name === 'sandbox_write_file';
   }
   return tools;

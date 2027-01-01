@@ -761,6 +761,7 @@ export class Agent {
       if (tool.waitsForUser || tool.confirmation) use.canOverlap = false;
       // It works in the workspace of the agent calling this one.
       if (tool.runsInOrder && !this.sandbox) use.canOverlap = false;
+      if (tool.sandbox) use.sandboxes.add(tool.sandbox);
     }
     for (const agent of nested) {
       const inner = agent.nestedUse(seen);

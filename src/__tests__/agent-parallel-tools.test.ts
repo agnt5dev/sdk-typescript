@@ -11,7 +11,7 @@ import { ContextImpl } from '../context.js';
 import { ActivationError, ActivationErrorCode } from '../errors.js';
 import { LM } from '../lm.js';
 import { sandboxTools } from '../sandbox-tools.js';
-import { Skill } from '../skills.js';
+import { makeLoadSkillTool, Skill } from '../skills.js';
 import { Tool } from '../tool.js';
 import { groupToolCalls } from '../tool-calls.js';
 import type { ToolOptions } from '../types.js';
@@ -440,6 +440,20 @@ describe('groupToolCalls', () => {
     const shared = box();
     const context = Object.assign(new ContextImpl('i', 'r', 0, 's'), { sandbox: shared });
     expect(names([plain('a'), child('b', [], { sandbox: shared })], context)).toEqual([['a'], ['b']]);
+  });
+
+  it('keeps an agent apart that uses the sandbox some tools were made with', () => {
+    const shared = box() as any;
+    const readers = sandboxTools({ sandbox: shared }).filter(tool => tool.name === 'sandbox_read_file');
+    expect(names([...readers, child('a', [], { sandbox: shared })])).toEqual([['sandbox_read_file'], ['a']]);
+    expect(names([...readers, child('a', [], { sandbox: box() })])).toEqual([['sandbox_read_file', 'a']]);
+    // Each has a sandbox of its own, and tools for the same other one.
+    const both = ['b', 'c'].map(name => child(name, sandboxTools({ sandbox: shared }), { sandbox: box() }));
+    expect(names(both)).toEqual([['b'], ['c']]);
+    // So has an agent that loads its skills' files into the shared one, or calls one that does.
+    const loader = child('d', [makeLoadSkillTool(new Map([['s', skill('s', true)]]), shared)], { sandbox: box() });
+    expect(names([...readers, loader])).toEqual([['sandbox_read_file'], ['d']]);
+    expect(names([...readers, child('e', [loader])])).toEqual([['sandbox_read_file'], ['e']]);
   });
 
   it('keeps recorded calls apart when their ids are missing or repeated', () => {

@@ -80,6 +80,7 @@ function canOverlap(
   ctx: Context,
   idCounts: Map<string, number>,
   nested: NestedAgentUse | undefined,
+  own: Set<object>,
 ): boolean {
   if (!tool) return true; // Only gives the model an error.
   if (tool.waitsForUser || tool.confirmation || tool.runsInOrder) return false;
@@ -88,9 +89,9 @@ function canOverlap(
   if (metadata['agnt5.eval.tool_faults'] || metadata.agnt5_eval_tool_faults) return false;
   const recorded = metadata.durable_activation_v1 === 'true';
   if (!recorded && replaysByPosition(ctx)) return false;
-  // The child agent has its own record. One that brings the caller's own
-  // sandbox works in the files the other calls use, then closes it.
-  if (nested) return nested.canOverlap && !nested.sandboxes.has((ctx as any).sandbox);
+  // The child agent has its own record. One that brings a sandbox the caller
+  // uses works in the files the other calls use, and may then close it.
+  if (nested) return nested.canOverlap && ![...nested.sandboxes].some(sandbox => own.has(sandbox));
   if (!tool.durable) return false;
   // The id names the record, so two calls that share one share a record.
   return !recorded || (!!call.id && idCounts.get(call.id) === 1);
@@ -110,6 +111,9 @@ export function groupToolCalls(
   const idCounts = new Map<string, number>();
   for (const { id } of calls) if (id) idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
 
+  // The sandboxes the agent's own tools work in.
+  const own = new Set<object>([(ctx as any).sandbox, ...[...tools.values()].map(tool => tool.sandbox)].filter(Boolean));
+
   const groups: Array<Array<{ index: number; call: ToolCall }>> = [];
   // The sandboxes in use in the last group, unset if nothing may join it.
   let inUse: Set<object> | undefined;
@@ -117,7 +121,7 @@ export function groupToolCalls(
     const tool = tools.get(call.name);
     const nested = tool?.wrappedAgent?.nestedUse();
     const sandboxes = nested?.sandboxes ?? new Set<object>();
-    const together = canOverlap(call, tool, ctx, idCounts, nested);
+    const together = canOverlap(call, tool, ctx, idCounts, nested, own);
     if (together && inUse && ![...sandboxes].some(sandbox => inUse!.has(sandbox))) {
       groups[groups.length - 1].push({ index, call });
       for (const sandbox of sandboxes) inUse.add(sandbox);

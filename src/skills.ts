@@ -348,5 +348,6 @@ export function makeLoadSkillTool(skills: Map<string, Skill>, sandbox?: Sandbox)
   );
   // The calls after it may read the files it puts in the sandbox.
   tool.runsInOrder = [...skills.values()].some(bringsFiles);
+  if (tool.runsInOrder) tool.sandbox = sandbox;
   return tool;
 }

@@ -119,6 +119,8 @@ export class Tool<TInput = any, TOutput = any> {
    * @internal
    */
   runsInOrder = false;
+  /** @internal The sandbox it works in, when it was made with one. */
+  sandbox?: object;
   /** @internal The agent this tool runs, when it was made from one. */
   wrappedAgent?: NestedAgent;
 
