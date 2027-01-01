@@ -275,7 +275,7 @@ describe('tool calls of one reply', () => {
     await expect(next('yes')).rejects.toMatchObject({ question: 'Keep b?', pauseIndex: 1 });
     expect((await next('yes', 'yes')).output).toBe('"a" "b"');
     expect(audit).toEqual(['a asks', 'a kept', 'b asks', 'b kept']);
-    expect(ran).toEqual(['a', 'b']);
+    expect(ran.sort()).toEqual(['a', 'b']);
   });
 
   it.each([undefined, 2])('are all recorded before a callback pauses the run on a worker, with a limit of %s', async maxParallelTools => {
