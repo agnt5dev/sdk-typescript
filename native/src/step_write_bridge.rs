@@ -329,9 +329,12 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
             message: Some("activation is cancelled".to_string()),
             ..DecisionFields::default()
         }),
+        // This worker doesn't ask for a step's evidence back, so there is none
+        // to read here.
         ActivationDecision::UnknownOutcome {
             activation_id,
             receipt,
+            ..
         } => Ok(DecisionFields {
             kind: "UNKNOWN_OUTCOME".to_string(),
             activation_id,
