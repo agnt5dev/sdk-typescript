@@ -67,11 +67,12 @@ export interface ToolCallRun {
 /**
  * Whether a replay matches this run's work by the order it happened in.
  * Without a record for each tool call, what a tool does is counted along with
- * the rest of the run, so calls that overlap could swap places. A run nobody
- * hosts has no metadata, and nothing replays it.
+ * the rest of the run, so calls that overlap could swap places. That holds for
+ * local contexts too: their steps and answers can be given to a later attempt.
+ * Only the context an agent makes for itself is done with after the run.
  */
 export function replaysByPosition(ctx: Context): boolean {
-  return ctx.metadata !== undefined || (ctx as any).replaysByPosition === true;
+  return (ctx as any).runsOnce !== true;
 }
 
 function canOverlap(

@@ -33,6 +33,8 @@ import type {
 } from './lm.js';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { getCurrentContext } from './async-context.js';
+import { currentCaller } from './run-clock.js';
 import { withSpan } from './tracing.js';
 import { isControlFlow } from './control-flow.js';
 import { abortable, combineSignals, throwIfAborted } from './cancellation.js';
@@ -1656,6 +1658,8 @@ export class Agent {
       `run-${Date.now()}`,
       0,
       this.name,
+      // Inside another run, a tool's model calls are recorded in that run.
+      { runsOnce: !getCurrentContext()?.executionContext && !currentCaller() },
     );
     // Closing the run early stops the tool calls still running.
     const closing = new AbortController();

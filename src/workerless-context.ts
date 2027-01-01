@@ -62,8 +62,6 @@ export class WorkerlessContext implements Context {
   readonly metadata?: Record<string, string>;
   readonly runtime: RuntimeContext;
   readonly signal: AbortSignal = this.abortController.signal;
-  /** @internal Resumes match unnamed work by the order it ran in. */
-  readonly replaysByPosition = true;
 
   constructor(
     public readonly invocationId: string,

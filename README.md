@@ -210,7 +210,9 @@ exceeding it raises `HandoffDepthExceededError`.
 The tool calls of one model reply run together. `maxParallelTools` limits how
 many run at once. Set it to 1 to run them one at a time, in the model's order,
 when a tool relies on an earlier call of the same reply, such as "click" then
-"type". An agent that another one calls has its own limit.
+"type". An agent that another one calls has its own limit. In a hosted run, pass
+the run's `ctx` to the agent: without it, and with a local context of your own,
+the calls run one at a time so that a resumed run finds their results.
 
 Pass an abort signal as `agent.run(input, ctx, history, { signal })` or in an
 LM generation request. The SDK combines it with the run's cancellation signal.

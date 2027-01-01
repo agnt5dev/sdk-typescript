@@ -24,6 +24,20 @@ vi.mock('#native-loader', () => ({
   tryLoadNativeBindings: () => null,
 }));
 
+// The optional SQLite package, for machines without it. Its tables stay empty.
+vi.mock('node:module', async importOriginal => {
+  const original = await importOriginal<typeof import('node:module')>();
+  class Database {
+    exec() {}
+    close() {}
+    prepare() { return { all: () => [], get: () => undefined, run: () => ({ changes: 1 }) }; }
+  }
+  return { ...original, createRequire: (from: string | URL) => {
+    const load = original.createRequire(from);
+    return Object.assign((id: string) => id === 'better-sqlite3' ? Database : load(id), load);
+  } };
+});
+
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 /** Answers activations as the runtime does: one that finished is replayed. */
@@ -474,6 +488,66 @@ describe('tool calls of one reply', () => {
   });
 });
 
+describe('tool calls of a run that can be resumed by the order of its work', () => {
+  /** Lets everything else that can run go first. */
+  const yieldToOthers = async () => { for (let n = 0; n < 50; n++) await new Promise(resolve => setImmediate(resolve)); };
+  /** Two calls of the tool, in which `slow.call` gets to `work` last if they overlap. */
+  const lookups = (slow: { call: string }, work: (ctx: any, x: string) => Promise<unknown>) => agent(
+    'assistant',
+    modelAskingFor(['1', 'look', { x: 'a' }], ['2', 'look', { x: 'b' }]),
+    [new Tool('look', 'Look', async (ctx: any, { x }) => {
+      if (x === slow.call) await yieldToOthers();
+      return `${x}: ${await work(ctx, x)}`;
+    })],
+  );
+
+  it("keep their steps' results when a local context is restored", async () => {
+    const slow = { call: 'b' };
+    let steps = 0;
+    const assistant = lookups(slow, (ctx, x) => ctx.step('fetch', async () => { steps++; return x; }));
+    const first = new ContextImpl('i', 'r', 0, 's', { storage: 'memory' });
+    expect((await run(assistant, first)).output).toBe('"a: a" "b: b"');
+
+    slow.call = 'a';
+    const resumed = new ContextImpl('i', 'r', 1, 's', { storage: 'memory', checkpoints: first.checkpointSnapshot() });
+    expect((await run(assistant, resumed)).output).toBe('"a: a" "b: b"');
+    expect(steps).toBe(2);
+  });
+
+  it('get the answers to their own questions in a local context', async () => {
+    const slow = { call: 'a' };
+    const assistant = lookups(slow, (ctx, x) => ctx.waitForUser(`What is ${x}?`));
+    const answers: Array<[number, string]> = [];
+    const next = async () => {
+      const context = new ContextImpl('i', 'r', answers.length, 's', { storage: 'memory' });
+      for (const [pause, answer] of answers) await context.setUserResponse(pause, answer);
+      return run(assistant, context);
+    };
+    for (slow.call of ['a', 'b']) {
+      const pause = await next().catch(error => error);
+      answers.push([pause.pauseIndex, `answer to ${pause.question}`]);
+    }
+    expect((await next()).output).toBe('"a: answer to What is a?" "b: answer to What is b?"');
+  });
+
+  it('keep their model calls when the agent is not given the context of the hosted run', async () => {
+    const slow = { call: 'b' };
+    const model = modelAskingFor();
+    const assistant = lookups(slow, async (_ctx, x) => {
+      await model.generate({ model: 'openai/fixture', messages: [{ role: 'user', content: x }] } as any);
+      return x;
+    });
+    const journal = new Journal();
+    const next = () => runWithContext({ runId: 'run', executionContext: attempt(journal) }, () => assistant.run('question'));
+    expect((await next()).output).toBe('"a: a" "b: b"');
+    const recorded = journal.completed.length;
+
+    slow.call = 'a';
+    expect((await next()).output).toBe('"a: a" "b: b"');
+    expect(journal.completed).toHaveLength(recorded);
+  });
+});
+
 describe('maxParallelTools', () => {
   beforeEach(() => AgentRegistry.clear());
 
@@ -603,7 +677,9 @@ describe('maxParallelTools', () => {
 });
 
 describe('groupToolCalls', () => {
-  const names = (tools: any[], context = new ContextImpl('i', 'r', 0, 's'), ids?: string[]) => {
+  /** As an agent makes for itself when it is given none. */
+  const ownContext = () => new ContextImpl('i', 'r', 0, 's', { runsOnce: true });
+  const names = (tools: any[], context = ownContext(), ids?: string[]) => {
     const caller = agent('caller', modelAskingFor(), tools);
     const map = (caller as any).tools as Map<string, Tool>;
     const calls = [...map.keys()].map((name, n) => ({ id: ids?.[n] ?? name, name, arguments: '{}' }));
@@ -644,7 +720,7 @@ describe('groupToolCalls', () => {
 
   it("keeps an agent that brings the caller's sandbox apart", () => {
     const shared = box();
-    const context = Object.assign(new ContextImpl('i', 'r', 0, 's'), { sandbox: shared });
+    const context = Object.assign(ownContext(), { sandbox: shared });
     expect(names([plain('a'), child('b', [], { sandbox: shared })], context)).toEqual([['a'], ['b']]);
   });
 
@@ -669,8 +745,13 @@ describe('groupToolCalls', () => {
     expect(names([plain('a'), plain('b')], context, ['', '1'])).toEqual([['a'], ['b']]);
   });
 
-  it('keeps calls in order in a hosted run that records none of them', () => {
-    const context = new ContextImpl('i', 'r', 0, 's', { metadata: { project_id: 'p' } });
+  it.each([
+    ['a hosted run that records none of them', { metadata: { project_id: 'p' } }],
+    ['a local context', {}],
+    ['a restored local context', { checkpoints: { 'step:fetch': 'a' } }],
+    ['a context that saves to a file', { storage: 'sqlite', dbPath: join(tmpdir(), 'state.db'), runsOnce: true }],
+  ] as const)('keeps calls in order in %s', (_name, options) => {
+    const context = new ContextImpl('i', 'r', 0, 's', options);
     expect(names([plain('a'), plain('b')], context)).toEqual([['a'], ['b']]);
   });
 });
