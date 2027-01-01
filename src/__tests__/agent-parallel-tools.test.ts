@@ -591,7 +591,8 @@ describe('maxParallelTools', () => {
     };
     const assistant = agent('assistant', modelAskingFor(...calls('look', 'a', 'b', 'c')), [look], { maxParallelTools: limit });
     await expect(run(assistant, attempt(journal))).rejects.toThrow('worker lost');
-    expect(ran).toEqual(expected);
+    // Calls that start together can get to their tool in any order.
+    expect([...ran].sort()).toEqual(expected);
     // The others of its group finished before the run ended.
     expect(journal.completed.filter(key => key.startsWith('tool:')).sort()).toEqual(expected.slice(1).map(x => `tool:look:call-${x}`));
   });
@@ -627,6 +628,41 @@ describe('maxParallelTools', () => {
       expect(journal.records.size).toBe(recorded.length + 1);
     },
   );
+
+  it('numbers child agents in the order they run one at a time, also when beforeTool runs the same agent', async () => {
+    const journal = new Journal();
+    let modelCalls = 0;
+    journal.onBegin = request => {
+      if (request.stableKey.startsWith('model:') && !request.parentActivationId && ++modelCalls === 2) {
+        throw new ActivationError(ActivationErrorCode.DurabilityUnavailable, 'worker lost');
+      }
+    };
+    const answer = new Tool('answer', 'Answer', async () => 'ok');
+    const specialistModel = modelAskingFor(['c', 'answer', {}]);
+    const specialist = agent('specialist', specialistModel, [answer]);
+    const ask = (agent('asker', specialistModel, [specialist]) as any).tools.get('specialist') as Tool;
+    const callbacks = {
+      beforeTool: async ({ args, context }: any) => {
+        await ask.invoke(context, { message: `check ${args.message}` });
+      },
+    };
+    const attemptWith = (maxParallelTools?: number) => run(
+      agent(
+        'parent',
+        modelAskingFor(['1', 'specialist', { message: 'cats' }], ['2', 'specialist', { message: 'dogs' }]),
+        [specialist],
+        { maxParallelTools, callbacks },
+      ),
+      attempt(journal),
+    );
+    await expect(attemptWith(1)).rejects.toThrow('worker lost');
+    const children = () => [...journal.records.values()].filter(({ key }) => key.startsWith('child:specialist:')).length;
+    const recorded = children();
+    expect(recorded).toBe(4);
+
+    expect((await attemptWith()).output).toBe('"\\"ok\\"" "\\"ok\\""');
+    expect(children()).toBe(recorded);
+  });
 
   // Before calls ran together, each had both its callbacks before the next.
   it('keeps the place of what both callbacks record, also in a run that began before calls ran together', async () => {
