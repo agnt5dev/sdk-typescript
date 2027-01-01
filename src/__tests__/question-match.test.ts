@@ -14,7 +14,11 @@ beforeEach(() => {
   WorkflowRegistry.clear();
   for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) vi.spyOn(console, method).mockImplementation(() => {});
 });
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 /** A branch that does a step, which takes `ms` the first time, and then asks. */
 const branch = (ctx: any, name: string, ms: number, question: string) =>
@@ -514,6 +518,31 @@ describe('a local context', () => {
 
     expect(output).toBe('answer 2');
     expect(asked).toHaveLength(2);
+  });
+
+  it('asks without a global Web Crypto, as on Node 18', async () => {
+    vi.stubGlobal('crypto', undefined);
+
+    const { output } = await resume(async ctx => [await ctx.waitForUser('A?'), await ctx.waitForUser('B?')]);
+
+    expect(output).toEqual(['answer 1', 'answer 2']);
+  });
+
+  it('stops instead of waiting for a step that waits for the answer', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] });
+    let pass = 0;
+    let ended = false;
+    const outcome = resume(ctx => {
+      const answer = ctx.waitForUser(`Let ${['Ann', 'Bob', 'Cid'][pass++]} in?`);
+      return Promise.all([answer, ctx.step('after', () => answer)]);
+    }).then(() => undefined, error => error).finally(() => { ended = true; });
+    for (let turn = 0; turn < 500 && !ended; turn++) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+
+    expect(ended).toBe(true);
+    expect((await outcome).message).toContain('the question at place 0');
   });
 
   it('asks the questions of two parallel branches', async () => {

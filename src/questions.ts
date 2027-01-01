@@ -7,7 +7,7 @@
  * number, and is only used for that question.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { canonicalActivationValue, sha256 } from './activation.js';
+import { canonicalActivationValue } from './activation.js';
 import { ActivationError, ActivationErrorCode } from './errors.js';
 import type { HITLInputType, HITLOption } from './errors.js';
 
@@ -20,6 +20,11 @@ import type { HITLInputType, HITLOption } from './errors.js';
 const FIRST_EXTRA_NUMBER = 1_000_000;
 /** How long nothing may happen before the other branches have had their turn. */
 const QUIET_MS = 200;
+/**
+ * How long to wait for that. A call beside the question may itself wait for the
+ * question's answer and would never end.
+ */
+const TURN_LIMIT_MS = 60_000;
 
 /** What a question is asked from, when that isn't the workflow's own code. */
 interface Work {
@@ -105,7 +110,9 @@ export interface AskOptions {
 export type Outcome = { answered: true; answer: string | null } | { answered: false; number: number };
 
 async function digestOf(value: unknown): Promise<string> {
-  const bytes = await sha256(new TextEncoder().encode(JSON.stringify(value)));
+  // Node 18 has no global Web Crypto. Everywhere else, edge runtimes included, it is there.
+  const { subtle } = globalThis.crypto ?? (await import('node:crypto')).webcrypto;
+  const bytes = new Uint8Array(await subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value))));
   return Array.from(bytes.subarray(0, 16), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
@@ -326,13 +333,14 @@ export class Questions {
   }
 
   private async othersHadTheirTurn(own: { beside: boolean }, open: () => number, options: AskOptions): Promise<void> {
+    const limit = Math.min(options.deadlineMs ?? Infinity, Date.now() + TURN_LIMIT_MS);
     while (true) {
       options.signal?.throwIfAborted();
       const busy = open() > 0;
       if (busy) own.beside = true;
       const now = Date.now();
       if (!busy && now - this.changedAt >= QUIET_MS) return;
-      if (options.deadlineMs !== undefined && now >= options.deadlineMs) return;
+      if (now >= limit) return;
       await new Promise(resolve => setTimeout(resolve, 20));
     }
   }
