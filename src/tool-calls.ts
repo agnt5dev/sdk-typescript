@@ -86,8 +86,6 @@ function canOverlap(
   if (!tool) return true; // Only gives the model an error.
   if (tool.waitsForUser || tool.confirmation || tool.runsInOrder) return false;
   const metadata = ctx.metadata ?? {};
-  // An eval places its faults by counting calls.
-  if (metadata['agnt5.eval.tool_faults'] || metadata.agnt5_eval_tool_faults) return false;
   const recorded = metadata.durable_activation_v1 === 'true';
   if (!recorded && replaysByPosition(ctx)) return false;
   // The child agent has its own record. One that brings a sandbox the caller
