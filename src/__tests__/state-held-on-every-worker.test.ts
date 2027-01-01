@@ -44,6 +44,8 @@ type Action =
   | { do: 'step'; name: string; actions: Action[]; leaves?: Action[] }
   | { do: 'set if missing'; key: string; text: string }
   | { do: 'sleep'; name: string }
+  /** The workflow's own code adds it with a copy, unless it is there, as in a saved state. */
+  | { do: 'add if missing'; key: string; text: string }
   | { do: 'stream'; actions: Action[]; waits: boolean }
   | { do: 'together'; branches: Action[][] }
   /** Steps side by side, whose results the code around them adds to one list. */
@@ -59,6 +61,8 @@ interface Scenario {
   outside?: boolean;
   /** The workflow edits the same keys beside steps, after each one's result. The steps read and edit them, or also give them a copy. */
   beside?: 'edits' | 'copies';
+  /** The workflow also pauses while such steps run, and replaces the value then. */
+  pausesBeside?: boolean;
   /** Steps leave work running. */
   leaves?: boolean;
   /** The run also sleeps before its last steps, so a worker can be lost after it. */
@@ -74,7 +78,7 @@ const KEYS = ['a', 'b', 'c'];
 const FIRST = 'first';
 const LARGE = 'x'.repeat(70_000);
 
-function plan(seed: number, { fails, loses, shares, outside, beside, leaves, sleeps, first: from }: Scenario): Action[] {
+function plan(seed: number, { fails, loses, shares, outside, beside, leaves, sleeps, pausesBeside, first: from }: Scenario): Action[] {
   let state = Math.imul(seed + 1, 2654435761) >>> 0;
   const pick = (count: number) => {
     state = (state + 0x6d2b79f5) >>> 0;
@@ -136,18 +140,20 @@ function plan(seed: number, { fails, loses, shares, outside, beside, leaves, sle
         // Every branch is a step, and then the workflow's own edits of what it holds.
         // A list in it, when a step gives the key a copy: what the workflow writes to the old one is then lost on one worker too.
         const outer = Array.from({ length: 2 }, () => hold(key, beside === 'copies' ? { part: pick(2) === 0 ? 'rows' : 'notes' } : partOf()));
+        const pauses: Action[][] = pausesBeside ? [[{ do: 'wait', turns: pick(6) }, { do: 'sleep', name: `s${count++}` }]] : [];
         made.push({
           do: 'together',
-          branches: Array.from({ length: 2 + pick(2) }, () => {
+          branches: [...pauses, ...Array.from({ length: 2 + pick(2) }, () => {
             const branch: Action[] = [];
             const inStep = actions([key], 2, { onlyAdds: true, isAlone: false }).filter(each => ['hold', 'edit', 'set again', 'wait'].includes(each.do));
             if (beside === 'copies' && pick(3) === 0) inStep.push({ do: 'set again', key, text: text(), copied: true });
             if (pick(2) === 0) inStep.push({ do: 'wait', turns: 1 + pick(6) });
             if (fails && pick(4) === 0) inStep.splice(pick(inStep.length + 1), 0, { do: 'fail once' });
             branch.push({ do: 'step', name: `s${count++}`, actions: inStep });
-            branch.push({ do: 'edit', name: outer[pick(outer.length)]!, how: 'add', text: text() });
+            if (pausesBeside && pick(2) === 0) branch.push({ do: 'add if missing', key, text: text() });
+            else branch.push({ do: 'edit', name: outer[pick(outer.length)]!, how: 'add', text: text() });
             return branch;
-          }),
+          })],
         });
       } else if (kind < 18) made.push({ do: 'stream', actions: actions(keys, 3, { onlyAdds, isAlone, around: isAlone || outside ? [...names] : [] }), waits: true });
       else if (shares || keys.length > 1) {
@@ -209,7 +215,11 @@ async function run(actions: Action[], { pause: kind, large }: Scenario, options:
       for (const action of list) {
         if (action.do === 'set') await each.set(action.key, value(action.text, large));
         else if (action.do === 'set if missing') { if (!await each.get(action.key)) await each.set(action.key, value(action.text, large)); }
-        else if (action.do === 'sleep') { if (kind) await ctx.sleep(60_000, action.name); }
+        else if (action.do === 'sleep') { if (kind) await (kind === 'sleep' ? ctx.sleep(60_000, action.name) : ctx.waitForUser('ok?')); }
+        else if (action.do === 'add if missing') {
+          const now = await each.get(action.key);
+          if (now && !(action.text in now)) await each.set(action.key, { ...now, [action.text]: action.text });
+        }
         else if (action.do === 'set again') {
           const now = await each.get(action.key);
           if (!now) continue;
@@ -348,6 +358,9 @@ describe.each([false, true])('step writes: %s', writes => {
     ['after a question, when the workflow edits the same keys beside steps that set copies', { pause: 'question', beside: 'copies' }],
     ['after a sleep, when the workflow edits the same keys beside steps that set copies', { pause: 'sleep', beside: 'copies' }],
     ['after a lost worker, when the workflow edits the same keys beside steps that set copies', { loses: true, beside: 'copies' }],
+    ['after a question beside steps, when the workflow changes the same keys', { pause: 'question', beside: 'edits', pausesBeside: true }],
+    ['after a sleep beside steps, when the workflow changes the same keys', { pause: 'sleep', beside: 'edits', pausesBeside: true }],
+    ['after a sleep beside steps, when the workflow changes the same keys and a step made the first values', { pause: 'sleep', beside: 'copies', pausesBeside: true, first: 'step' }],
     ['after a sleep, side by side on what code outside holds', { pause: 'sleep', fails: true, outside: true }],
     ['after a sleep, side by side on what code outside holds, when a step made the first values', { pause: 'sleep', fails: true, outside: true, first: 'step' }],
     ['after a sleep, when the workflow sets the first values only when there are none', { pause: 'sleep', fails: true, first: 'if missing' }],

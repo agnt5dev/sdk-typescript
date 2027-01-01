@@ -447,8 +447,8 @@ export class StepStateRecovery {
   private heldSince = new Map<string, HeldObjects>();
   /** Two of them have been side by side since then. */
   private overlapped = false;
-  /** The values since then that a step left out of its record. */
-  private readonly unrecorded = new Map<string, unknown>();
+  /** Keys whose last change by a step since then isn't in its record. */
+  private readonly unrecorded = new Set<string>();
   /** Keys that still hold the very value a pause saved. Code can have edited it in place. */
   private readonly asSaved = new Set<string>();
   private readonly savedValues = new Map<string, unknown>();
@@ -640,10 +640,10 @@ export class StepStateRecovery {
   private finish(scope: StepScope): void {
     this.underway.delete(scope);
     if (this.underway.size > 0 || !this.overlapped) return;
-    for (const [key, seen] of this.heldSince) {
-      if (this.state.get(key) !== seen.value) continue;
-      if (seen.hasChanged() || this.unrecorded.get(key) === seen.value) this.late.set(key, { at: this.nextAt(), unlessSet: true });
-    }
+    // The workflow can have made another value of it since. That counts too, if it isn't set again on the next worker.
+    const keys = new Set(this.unrecorded);
+    for (const [key, seen] of this.heldSince) if (this.state.get(key) === seen.value && seen.hasChanged()) keys.add(key);
+    for (const key of keys) this.late.set(key, { at: this.nextAt(), unlessSet: true });
   }
 
   private warnOfBroken(): void {
@@ -869,11 +869,8 @@ export class StepStateRecovery {
     // Beside another step, such a value can have the workflow's edits, which it makes again on the next worker.
     const recorded = [...scope.changes].filter(([key, change]) => {
       const leftOut = scope.overlapped && this.isUpdate(scope, key, change);
-      // A step beside it can have given the key another value since, and says itself whether it recorded that.
-      if (change.kind === 'value' && this.state.get(key) === change.value) {
-        if (leftOut) this.unrecorded.set(key, change.value);
-        else this.unrecorded.delete(key);
-      }
+      // A step beside it can have changed the key since, and says itself whether it recorded that.
+      if (this.lastChanges.get(key) === change) this.unrecorded[leftOut ? 'add' : 'delete'](key);
       return !leftOut;
     });
     if (recorded.length === 0 && !scope.cleared) return undefined;

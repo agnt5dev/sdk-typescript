@@ -6,6 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WorkflowRegistry } from '../workflow.js';
 import { RecordedRun } from './recorded-run.js';
+import type { RunOptions } from './recorded-run.js';
 
 beforeEach(() => {
   WorkflowRegistry.clear();
@@ -148,5 +149,53 @@ describe.each(MOVES)('after %s', move => {
       await ctx.step('sort', async () => { (await ctx.get('rows')).reverse(); return null; });
     }, 'rows');
     expect(rows).toEqual(make().reverse());
+  });
+});
+
+describe('a pause beside steps', () => {
+  /** What `rows` holds on the worker that goes on after the pause. */
+  const afterPause = async (body: (ctx: any) => Promise<unknown>, options: RunOptions = {}) => {
+    let rows: string[] | undefined;
+    const run = new RecordedRun(async (_run, ctx) => {
+      await ctx.step('make', async () => { await ctx.set('rows', ['first']); return null; });
+      await body(ctx);
+      rows = structuredClone(await ctx.get('rows'));
+      return null;
+    }, options);
+    await run.output(0);
+    // The steps can start in another order.
+    return rows && [...rows].sort((left, right) => Number(right === 'first') - Number(left === 'first') || left.localeCompare(right));
+  };
+  const append = (ctx: any, name: string, ms: number) => ctx.step(name, async () => { (await ctx.get('rows')).push(name); await pause(ms); return null; });
+
+  it.each<[string, (ctx: any) => unknown, RunOptions, string[]]>([
+    ['a sleep', ctx => ctx.sleep(60_000, 'nap'), {}, ['first', 'a', 'b']],
+    ['a signal on a push worker', ctx => ctx.waitForSignal('go'), { mode: 'push' }, ['first', 'a', 'b']],
+    // These save no state. Without the recovery even the first entry is gone.
+    ['a question', ctx => ctx.waitForUser('ok?'), {}, ['first']],
+    ['a signal on a pull worker', ctx => ctx.waitForSignal('go'), {}, ['first']],
+  ])('waits for them, so %s has what they added when it saves the state', async (_what, wait, options, expected) => {
+    const body = (ctx: any) => Promise.all([append(ctx, 'a', 10), append(ctx, 'b', 30), pause(5).then(() => wait(ctx))]);
+    expect(await afterPause(body, options)).toEqual(expected);
+    expect(await afterPause(body, { ...options, recovers: false })).toEqual(expected.length > 1 ? expected : undefined);
+  });
+
+  it.each(['sleep', 'waitForUser', 'waitForSignal'])('cannot be a %s in a step', async method => {
+    const body = (ctx: any) => Promise.all([append(ctx, 'a', 1), ctx.step('b', async () => { await ctx[method](method === 'sleep' ? 60_000 : 'ok?'); return null; })]);
+    await expect(afterPause(body)).rejects.toThrow('Managed waits must be called between workflow steps');
+  });
+
+  it.each([true, false])('has what a step added when the workflow then replaced the list while another step ran (recovery: %s)', async recovers => {
+    const body = async (ctx: any) => {
+      await Promise.all([
+        append(ctx, 'a', 1).then(async () => {
+          const rows = await ctx.get('rows');
+          if (!rows.includes('workflow')) await ctx.set('rows', [...rows, 'workflow']);
+        }),
+        ctx.step('b', async () => { await pause(20); return null; }),
+      ]);
+      await ctx.sleep(60_000, 'nap');
+    };
+    expect(await afterPause(body, { recovers })).toEqual(['first', 'a', 'workflow']);
   });
 });
