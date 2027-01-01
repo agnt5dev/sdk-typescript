@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { ActivationError, ActivationErrorCode, ExecutionError, ToolCannotPauseError } from './errors.js';
+import { abortable } from './cancellation.js';
 import { measureBusiness } from './core-metrics.js';
 import { isControlFlow } from './control-flow.js';
 import { failureRecord, recordedFailure } from './recorded-failure.js';
@@ -166,9 +167,11 @@ export interface ActivationDecision {
   errorData?: Uint8Array;
   /**
    * @internal Set when the runtime wants this attempt to fail. The attempt is
-   * admitted like any `EXECUTE`, but the call's own code must not run.
+   * admitted like any `EXECUTE`, but the call's own code must not run. The
+   * kind `timeout` fails as the call's own timeout does, and any other with
+   * `message`.
    */
-  injectedFault?: { message: string; retryable: boolean };
+  injectedFault?: { kind?: string; message: string; retryable: boolean };
 }
 
 export interface ActivationCompletionReceipt {
@@ -288,9 +291,22 @@ export function runWithActivation<T>(
  * the code would be called, so spans, timers and the failure path around it
  * are those of a real error. The error's text and stack don't say where it
  * came from, because an agent's model and the run's page can show them.
+ *
+ * `ownTimeout` is the signal that a call with a timeout of its own ends by. A
+ * call that must time out then lasts until it does, and fails with its reason.
  */
-export function runCall<T>(decision: ActivationDecision | undefined, call: () => T): T {
+export function runCall<T>(
+  decision: ActivationDecision | undefined,
+  call: () => T,
+  ownTimeout?: AbortSignal,
+): T | Promise<never> {
   const fault = decision?.injectedFault;
+  if (fault?.kind === 'timeout') {
+    if (ownTimeout) return abortable(() => new Promise<never>(() => {}), ownTimeout);
+    const error = new Error('The call timed out.');
+    error.name = 'TimeoutError';
+    throw error;
+  }
   if (fault) throw new ExecutionError(fault.message || 'The call failed.');
   return call();
 }
@@ -385,7 +401,7 @@ function nativeDecision(response: any): ActivationDecision {
     ...decision,
     kind: 'EXECUTE',
     message: undefined,
-    injectedFault: { message: response.message ?? '', retryable: response.faultRetryable ?? true },
+    injectedFault: { kind: response.faultKind ?? undefined, message: response.message ?? '', retryable: response.faultRetryable ?? true },
   };
 }
 

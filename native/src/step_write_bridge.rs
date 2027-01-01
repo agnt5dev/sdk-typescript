@@ -246,6 +246,9 @@ pub(crate) struct DecisionFields {
     /// Whether an attempt the runtime wants to fail may be tried again. Its
     /// error's text is in `message`.
     pub fault_retryable: Option<bool>,
+    /// How it is to fail: `timeout` as its own timeout does, and any other
+    /// kind with an error.
+    pub fault_kind: Option<String>,
 }
 
 /// What a begin decided, as TypeScript reads it.
@@ -357,8 +360,8 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
         }),
         // Admitted like EXECUTE, but under a kind of its own, so TypeScript
         // code that doesn't know it refuses it instead of running the call.
-        // Every kind of fault is raised as an error: one this SDK doesn't
-        // know must not run the call either.
+        // A kind this SDK doesn't know is raised as an error, since it must not
+        // run the call either.
         ActivationDecision::InjectedFault { execution, fault } => Ok(DecisionFields {
             kind: "INJECTED_FAULT".to_string(),
             activation_id: execution.activation_id,
@@ -367,6 +370,7 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
             fence_token: Some(execution.fence_token),
             message: Some(fault.message),
             fault_retryable: Some(fault.retryable),
+            fault_kind: Some(fault.kind),
             ..DecisionFields::default()
         }),
         // A decision this binding doesn't handle yet, such as the tool
@@ -816,7 +820,7 @@ mod tests {
 
     #[test]
     fn a_fault_of_any_kind_reaches_typescript_with_the_attempts_authority() {
-        for kind in ["error", "a kind from a newer runtime"] {
+        for kind in ["error", "timeout", "a kind from a newer runtime"] {
             let response = BeginActivationResponse {
                 outcome: BeginActivationOutcome::InjectedFault as i32,
                 activation_id: "actv1_a".into(),
@@ -839,6 +843,7 @@ mod tests {
                 fence_token: Some(bytes("fence")),
                 message: Some("429: rate limited".into()),
                 fault_retryable: Some(false),
+                fault_kind: Some(kind.into()),
                 ..Default::default()
             };
             let begun = decision_fields(activation_decision(response.clone()).unwrap()).unwrap();

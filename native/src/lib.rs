@@ -330,6 +330,7 @@ pub struct NativeActivationDecision {
     pub error_code: Option<String>,
     pub error_data: Option<Buffer>,
     pub fault_retryable: Option<bool>,
+    pub fault_kind: Option<String>,
 }
 
 #[cfg(feature = "durable-activation-v1")]
@@ -1054,6 +1055,7 @@ impl From<step_write_bridge::DecisionFields> for NativeActivationDecision {
             error_code: decision.error_code,
             error_data: decision.error_data.map(Into::into),
             fault_retryable: decision.fault_retryable,
+            fault_kind: decision.fault_kind,
         }
     }
 }

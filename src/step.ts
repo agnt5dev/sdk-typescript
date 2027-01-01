@@ -110,7 +110,8 @@ export async function runDeclaredStep<I, O>(
       const execute = () => runInWorkflowStep(() => runWithContext({ ...getCurrentContext(),
           runId: ctx.runId, correlationId: decision.activationId, executionContext: scoped,
           getCorrelationId: () => decision.activationId,
-        }, () => runCall(decision, () => handler(scoped, normalizeStepInput(snapshot) as I))));
+        }, () => runCall(decision, () => handler(scoped, normalizeStepInput(snapshot) as I),
+          policy.timeoutMs === undefined ? undefined : combined.signal)));
       const execution = Promise.resolve().then(() => ctx.runWithCorrelation
         ? ctx.runWithCorrelation(decision.activationId, execute) : execute());
       try {

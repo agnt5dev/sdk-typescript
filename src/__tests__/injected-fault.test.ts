@@ -27,8 +27,9 @@ vi.mock('#native-loader', () => ({
 
 const encoder = new TextEncoder();
 const LIMITED = '429: rate limited';
-type Fault = { message: string; retryable: boolean };
+type Fault = { kind?: string; message: string; retryable: boolean };
 const failing = (retryable = true, message = LIMITED): Fault => ({ message, retryable });
+const timingOut = (retryable = true): Fault => ({ kind: 'timeout', message: "The runtime's words.", retryable });
 
 /**
  * The native worker in front of a runtime that answers the begins of `name`
@@ -51,7 +52,7 @@ class Runtime {
     return {
       kind: fault ? 'INJECTED_FAULT' : 'EXECUTE', activationId: id, attempt, acceptedJournalOffset: '1',
       fenceToken: encoder.encode('fence'),
-      ...(fault && { message: fault.message, faultRetryable: fault.retryable }),
+      ...(fault && { message: fault.message, faultRetryable: fault.retryable, faultKind: fault.kind ?? 'error' }),
     };
   }
 
@@ -154,6 +155,48 @@ describe('a step the runtime makes fail', () => {
     expect(runtime.reported()).toEqual([{ ...stepFailure, retryable: false }]);
   });
 
+  // FLT-33: what follows is what follows a handler that takes too long.
+  it('takes its own timeout on each attempt when it must time out', async () => {
+    const run = async (faults: Fault[], handler: (scope: Context) => Promise<unknown>) => {
+      const runtime = new Runtime('lookup', faults);
+      const lookup = step('lookup', handler, { retries: { maxAttempts: 2, initialIntervalMs: 1 }, timeoutMs: 120 });
+      const started = Date.now();
+      const error = await caught(context(runtime).step(lookup));
+      return { error, runtime, took: Date.now() - started };
+    };
+    const hangs = (scope: Context) => new Promise((_, reject) => {
+      scope.signal.addEventListener('abort', () => reject(scope.signal.reason), { once: true });
+    });
+    const real = await run([], hangs);
+    const handler = vi.fn();
+    const injected = await run([timingOut(), timingOut()], handler);
+    expect(handler).not.toHaveBeenCalled();
+    expect(injected.error).toMatchObject({ name: 'TimeoutError', message: real.error.message });
+    expect(injected.runtime.reported()).toEqual(real.runtime.reported());
+    expect(injected.runtime.reported()).toHaveLength(2);
+    expect(injected.took).toBeGreaterThanOrEqual(230);
+    expect(injected.took).toBeLessThan(2_000);
+  });
+
+  it('times out at once when it has no timeout', async () => {
+    const runtime = new Runtime('lookup', [timingOut(), timingOut()]);
+    const handler = vi.fn();
+    const lookup = step('lookup', handler, { retries: { maxAttempts: 2, initialIntervalMs: 1 } });
+    const error = await caught(context(runtime).step(lookup));
+    expect(error).toMatchObject({ name: 'TimeoutError', message: 'The call timed out.' });
+    expect(handler).not.toHaveBeenCalled();
+    expect(runtime.reported().map(({ name, retryable }) => ({ name, retryable }))).toEqual([
+      { name: 'TimeoutError', retryable: true }, { name: 'TimeoutError', retryable: false },
+    ]);
+  });
+
+  it('has one attempt when the timeout is not retryable', async () => {
+    const runtime = new Runtime('lookup', [timingOut(false)]);
+    const lookup = step('lookup', vi.fn(), { retries: { maxAttempts: 3, initialIntervalMs: 1 }, timeoutMs: 20 });
+    expect(await caught(context(runtime).step(lookup))).toMatchObject({ name: 'TimeoutError' });
+    expect(runtime.reported()).toHaveLength(1);
+  });
+
   it('has a message when none was given', async () => {
     const runtime = new Runtime('lookup', [failing(true, '')]);
     const body = vi.fn();
@@ -226,6 +269,17 @@ describe('a tool the runtime makes fail', () => {
     expect(handler).not.toHaveBeenCalled();
     expect(runtime.begins).toHaveLength(1);
     expect(runtime.reported()).toEqual([{ ...toolFailure, retryable: recorded }]);
+  });
+
+  it('times out at once in the handler that called it', async () => {
+    const runtime = new Runtime('lookup_order', [timingOut()]);
+    const handler = vi.fn();
+    const error = await caught(tool(handler, { recoveryPolicy: 'idempotent_retry' }).invoke(context(runtime), { id: 1 }));
+    expect(error).toMatchObject({ name: 'TimeoutError', message: 'The call timed out.' });
+    expect(handler).not.toHaveBeenCalled();
+    expect(runtime.reported()).toEqual([
+      { ...toolFailure, name: 'TimeoutError', type: 'Error', message: 'The call timed out.', retryable: true },
+    ]);
   });
 
   it('asks for approval first when it needs one', async () => {
@@ -303,8 +357,8 @@ describe('other begins answered with a failure', () => {
     const runtime = new Runtime('lookup', [failing(), failing()]);
     const execute = vi.fn();
     const client = runtime.client();
-    for (const begun of [client.run(request(kind), execute, options), client.begin(request(kind))]) {
-      const error = await caught(begun);
+    for (const begin of [() => client.run(request(kind), execute, options), () => client.begin(request(kind))]) {
+      const error = await caught(begin());
       expect(error).toBeInstanceOf(ActivationError);
       expect(error).toMatchObject({ code: ActivationErrorCode.UnknownOutcome });
       expect(error.message).toContain('neither a step nor a tool');
