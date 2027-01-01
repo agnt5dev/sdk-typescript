@@ -1,6 +1,6 @@
 import { runDeclaredStep } from './step.js';
 import type { DeclaredStep } from './step.js';
-import { Questions, runInWork } from './questions.js';
+import { Questions } from './questions.js';
 import { assertWorkflowWaitBoundary, runInWorkflowStep } from './step-scope.js';
 import type { Context, Logger, StepOptions } from './types.js';
 import type { EventEmitter } from './event-emitter.js';
@@ -396,7 +396,7 @@ export class ContextImpl implements Context {
     try {
       result = await runInsideStep(this._stepCalls, call, () =>
         runNestedCountingReads(`step:${callLabel(call)}`,
-          () => runInWork(`step ${callLabel(call)}`, null, () => runInWorkflowStep(body)), `step:${call.name}`));
+          () => this._questions.insideStep(callLabel(call), () => runInWorkflowStep(body)), `step:${call.name}`));
     } catch (error) {
       if (!isControlFlow(error)) await steps.fail(call, error);
       throw error;

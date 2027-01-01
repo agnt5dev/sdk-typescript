@@ -190,6 +190,50 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     expect(error?.message).not.toMatch(/answer to|Ann|Bob|Cid|12:0/);
   });
 
+  const APPROVAL = { inputType: 'approval', options: [{ id: 'approve', label: 'Approve' }] };
+  const AMOUNTS = ['Pay $10?', 'Pay $20?', 'Pay $999999?'];
+  it.each([
+    ['the amount of an approval', AMOUNTS, APPROVAL],
+    ['the amount of a text question', AMOUNTS, { inputType: 'text' }],
+    ['the amount of a select question', AMOUNTS, { inputType: 'select', options: [{ id: 'yes', label: 'Yes' }] }],
+    ['the amount', AMOUNTS, undefined],
+    ['a date', ['Close 2027-01-01?', 'Close 2027-01-02?', 'Close 2027-01-03?'], undefined],
+    ['a date before a time', ['Close 2027-01-01 14:05?', 'Close 2027-01-02 14:05?', 'Close 2027-01-03 14:05?'], undefined],
+    ['an ID', ['Delete user 17?', 'Delete user 18?', 'Delete user 19?'], undefined],
+    ['an ID that looks like a time', ['Delete A14:05?', 'Delete A14:06?', 'Delete A14:07?'], undefined],
+    ['the amount beside a time', ['Pay $10 at 14:05?', 'Pay $20 at 14:06?', 'Pay $30 at 14:07?'], undefined],
+    ['the time of an approval', ['Pay $10 at 14:05?', 'Pay $10 at 14:06?', 'Pay $10 at 14:07?'], APPROVAL],
+  ])('stops when a question changes %s', async (_name, texts, options) => {
+    const run = start(async (ctx, pass) => ctx.waitForUser(texts[pass - 1], options as any));
+    run.answer = () => 'approve';
+
+    await expect(run.output()).rejects.toThrow('compute a changing value in a step');
+    expect(run.questions).toEqual(texts.slice(0, 2));
+  });
+
+  it.each([
+    ['14:05', '14:06', '14:07'],
+    ['14:05:03', '14:05:09', '14:06:00'],
+    ['3:05', '3:59', '4:00'],
+    ['3:05 PM', '3:06 PM', '3:07 PM'],
+    ['2027-01-01T23:59:58Z', '2027-01-01T23:59:59.120Z', '2027-01-02T00:00:03+01:00'],
+  ])('goes on when only the time of day changes: %s, %s, %s', async (...times) => {
+    const run = start(async (ctx, pass) => ctx.waitForUser(`How many at ${times[pass - 1]}?`));
+
+    expect(await run.output()).toBe(to(`How many at ${times[1]}?`));
+    expect(run.asked).toHaveLength(2);
+  });
+
+  it('asks once when the changing value comes from a step', async () => {
+    const run = start(async (ctx, pass) => {
+      const amount = await ctx.step('amount', () => pass * 10);
+      return ctx.waitForUser(`Pay ${amount} EUR?`, APPROVAL as any);
+    });
+
+    expect(await run.output()).toBe(to('Pay 10 EUR?'));
+    expect(run.asked).toHaveLength(1);
+  });
+
   it('never uses an old approval for a question with other words', async () => {
     let skip = false;
     const run = start(async (ctx, pass) => {
@@ -459,6 +503,17 @@ describe('a local context', () => {
 
     expect(output).toEqual(['answer 1', 'answer 2', 'answer 3']);
     expect(asked).toHaveLength(3);
+  });
+
+  it('goes on with a changing question inside a step, which doesn\'t run beside it', async () => {
+    let pass = 0;
+    const { output, asked } = await resume(ctx => {
+      pass += 1;
+      return ctx.step('outer', () => ctx.step('ask', () => ctx.waitForUser(`How many at 12:0${pass}?`)));
+    });
+
+    expect(output).toBe('answer 2');
+    expect(asked).toHaveLength(2);
   });
 
   it('asks the questions of two parallel branches', async () => {

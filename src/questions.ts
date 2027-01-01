@@ -10,7 +10,6 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalActivationValue, sha256 } from './activation.js';
 import { ActivationError, ActivationErrorCode } from './errors.js';
 import type { HITLInputType, HITLOption } from './errors.js';
-import { inWorkflowStep } from './step-scope.js';
 
 /**
  * The first number of a question that can't have its place as its number.
@@ -28,6 +27,8 @@ interface Work {
   names: string[];
   /** What each of them was called with. */
   args: string[];
+  /** Whose steps the question is inside of, once per step. They end after it, so they don't run beside it. */
+  steps: Questions[];
   /** The innermost is a tool that an agent's model called. */
   byAgent: boolean;
   /** Only the model reads the answer. Gets `told` when the answer is a sentence about another question. */
@@ -36,7 +37,7 @@ interface Work {
 
 const works = new AsyncLocalStorage<Work>();
 
-/** Run a tool call or a step that may ask, so its questions are known as its own. */
+/** Run a tool call that may ask, so its questions are known as its own. */
 export function runInWork<T>(name: string, args: unknown, run: () => T, agent?: string): T {
   const outer = works.getStore();
   let encoded: string;
@@ -48,6 +49,7 @@ export function runInWork<T>(name: string, args: unknown, run: () => T, agent?: 
   return works.run({
     names: [...(outer?.names ?? []), ...(agent === undefined ? [] : [`agent ${agent}`]), name],
     args: [...(outer?.args ?? []), encoded],
+    steps: outer?.steps ?? [],
     byAgent: agent !== undefined,
   }, run);
 }
@@ -67,7 +69,7 @@ export async function askForTool<T>(ask: () => Promise<T>): Promise<{ answer: T;
 interface Identity {
   /** Everything that makes it this question. */
   digest: string;
-  /** The same with its numbers left out, for a text that holds a time or a count. */
+  /** The same with the times of day left out. */
   shape: string;
   /** The tool that asks, without what it was called with. */
   tool: string;
@@ -107,8 +109,17 @@ async function digestOf(value: unknown): Promise<string> {
   return Array.from(bytes.subarray(0, 16), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-const withoutNumbers = (text: string) =>
-  text.split(/(\s+)/).map(word => (/\d/.test(word) ? '#' : word)).join('');
+const CLOCK = String.raw`(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?`;
+const TIME_OF_DAY = new RegExp(
+  // Not part of a longer word, number or range, which could be an ID or an amount.
+  String.raw`(?<![\p{L}\p{N}\p{Sc}_:.,/#+-])`
+  + String.raw`(?:\d{4}-\d\d-\d\dT${CLOCK}(?:Z|[+-]\d\d:?\d\d)?|${CLOCK}(?: ?[ap]m)?)`
+  + String.raw`(?![\p{L}\p{N}\p{Sc}_:/%+-]|[.,]\d)`,
+  'giu',
+);
+
+/** Only a time of day may change and leave it the same question. Amounts, IDs and dates are what is asked. */
+const withoutTimes = (text: string) => text.replace(TIME_OF_DAY, '<time>');
 
 /** The questions of one run, as one attempt asks them. */
 export class Questions {
@@ -176,6 +187,20 @@ export class Questions {
     return entries;
   }
 
+  /** Run the body of a step that may ask. {@link during} counts the step. */
+  insideStep<T>(label: string, run: () => T): T {
+    const outer = works.getStore();
+    return works.run({
+      names: [...(outer?.names ?? []), `step ${label}`], args: outer?.args ?? [],
+      steps: [...(outer?.steps ?? []), this], byAgent: false,
+    }, run);
+  }
+
+  /** How many calls are open, apart from the steps around the question. */
+  private openBeside(work: Work | undefined): number {
+    return this.openCalls - (work?.steps.filter(questions => questions === this).length ?? 0);
+  }
+
   /** Count a step, a pause or a model call as at work until it ends. */
   async during<T>(run: () => Promise<T>): Promise<T> {
     const end = this.openCall();
@@ -204,7 +229,7 @@ export class Questions {
     const place = this.places++;
     const running = options.running ?? (() => 0);
     const work = works.getStore();
-    const own = { beside: this.openCalls > 0 || running() > 0 || this.waiting.size > 0 };
+    const own = { beside: this.openBeside(work) > 0 || running() > 0 || this.waiting.size > 0 };
     for (const other of this.waiting) other.beside = true;
     this.waiting.add(own);
     this.changedAt = Date.now();
@@ -224,7 +249,7 @@ export class Questions {
       // Another branch may still have to ask for the answers left at this place.
       const toTell = () => (work?.forModel ? this.left(place).filter(number => this.asked.get(number)!.text !== undefined
         && this.asked.get(number)!.tool === identity.tool) : []);
-      if (this.left(place).length > 1 || toTell().length > 0) await this.othersHadTheirTurn(own, running, options);
+      if (this.left(place).length > 1 || toTell().length > 0) await this.othersHadTheirTurn(own, () => running() + this.openBeside(work), options);
 
       const told = toTell().at(-1);
       if (told !== undefined) {
@@ -242,7 +267,7 @@ export class Questions {
       for (let order; order !== this.order;) await (order = this.order);
 
       const left = this.left(place);
-      if (left.length > 1) return this.changing(identity, place, own, left);
+      if (left.length > 1) return this.changing(question, identity, place, own, left);
 
       const number = this.newNumber(place);
       this.given.add(number);
@@ -277,11 +302,12 @@ export class Questions {
       !this.used.has(number) && !this.ownUsed.has(number) && this.asked.get(number)?.place === place);
   }
 
-  /** The place was asked at least twice, and each time under other words. */
-  private changing(identity: Identity, place: number, own: { beside: boolean }, left: number[]): Outcome {
+  /** The place was asked at least twice, and each time under another text. */
+  private changing(question: Question, identity: Identity, place: number, own: { beside: boolean }, left: number[]): Outcome {
     const latest = left.at(-1)!;
     const alone = !own.beside && [...this.answers.keys()].every(number => this.asked.get(number)?.beside === false);
-    if (alone && this.asked.get(latest)!.shape === identity.shape) {
+    // An approval is only ever for the words the person saw.
+    if (alone && question.inputType !== 'approval' && this.asked.get(latest)!.shape === identity.shape) {
       this.used.add(latest);
       return { answered: true, answer: this.answers.get(latest)! };
     }
@@ -289,7 +315,7 @@ export class Questions {
       ActivationErrorCode.NonDeterministicReplay,
       `the question at place ${place} of this run isn't one of those already answered at place ${place} ` +
       `(pause_index ${left.join(' and ')}), so the run can't tell whose answers they are. Give the question a text ` +
-      'that doesn\'t change when the run resumes, without a time, a count or words that differ.',
+      'that doesn\'t change when the run resumes: compute a changing value in a step, so it stays the same after a pause.',
     );
   }
 
@@ -299,11 +325,10 @@ export class Questions {
     return free ? place : Math.max(FIRST_EXTRA_NUMBER - 1, ...this.answers.keys(), ...this.given) + 1;
   }
 
-  private async othersHadTheirTurn(own: { beside: boolean }, running: () => number, options: AskOptions): Promise<void> {
+  private async othersHadTheirTurn(own: { beside: boolean }, open: () => number, options: AskOptions): Promise<void> {
     while (true) {
       options.signal?.throwIfAborted();
-      // A step that asks is open itself, so there is no end to wait for.
-      const busy = running() > 0 || (this.openCalls > 0 && !inWorkflowStep());
+      const busy = open() > 0;
       if (busy) own.beside = true;
       const now = Date.now();
       if (!busy && now - this.changedAt >= QUIET_MS) return;
@@ -318,7 +343,7 @@ async function identify(question: Question, work: Work | undefined): Promise<Ide
   const args = work?.args ?? [];
   return {
     digest: await digestOf([question.text, ...rest, args]),
-    shape: await digestOf([withoutNumbers(question.text), ...rest, args.map(each => each.replace(/\d+/g, '#'))]),
+    shape: await digestOf([withoutTimes(question.text), ...rest, args.map(withoutTimes)]),
     tool: await digestOf(work?.names ?? []),
   };
 }
