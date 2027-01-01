@@ -1,6 +1,6 @@
 /** Workflow-local steps backed by one activation, without function checkpoints. */
 import type { BackoffPolicy, Context, RetryPolicy, StepOptions } from './types.js';
-import { ActivationClient, runWithActivation, stepActivationRequest } from './activation.js';
+import { ActivationClient, runCall, runWithActivation, stepActivationRequest } from './activation.js';
 import type { ActivationDecision, ActivationExecution } from './activation.js';
 import { ActivationError, ActivationErrorCode } from './errors.js';
 import { decodeCheckpointOutput, encodeCheckpointOutput } from './activation-output.js';
@@ -110,7 +110,7 @@ export async function runDeclaredStep<I, O>(
       const execute = () => runInWorkflowStep(() => runWithContext({ ...getCurrentContext(),
           runId: ctx.runId, correlationId: decision.activationId, executionContext: scoped,
           getCorrelationId: () => decision.activationId,
-        }, () => handler(scoped, normalizeStepInput(snapshot) as I)));
+        }, () => runCall(decision, () => handler(scoped, normalizeStepInput(snapshot) as I))));
       const execution = Promise.resolve().then(() => ctx.runWithCorrelation
         ? ctx.runWithCorrelation(decision.activationId, execute) : execute());
       try {
@@ -133,6 +133,7 @@ export async function runDeclaredStep<I, O>(
     decodeOutput: value => decodeCheckpointOutput<O>(value),
     latencyMs: () => Date.now() - started,
     onAdmitted: decision => { checkCancellation(); admitted = decision; },
+    usesRunCall: true,
     maxAttempts: policy.retries?.maxAttempts ?? 1,
     failureRetryable: (policy.retries?.maxAttempts ?? 1) > 1,
     retryDelay: attempt => retrySleep(retryDelay(policy, attempt), ctx.signal),

@@ -329,6 +329,7 @@ pub struct NativeActivationDecision {
     pub message: Option<String>,
     pub error_code: Option<String>,
     pub error_data: Option<Buffer>,
+    pub fault_retryable: Option<bool>,
 }
 
 #[cfg(feature = "durable-activation-v1")]
@@ -1052,6 +1053,7 @@ impl From<step_write_bridge::DecisionFields> for NativeActivationDecision {
             message: decision.message,
             error_code: decision.error_code,
             error_data: decision.error_data.map(Into::into),
+            fault_retryable: decision.fault_retryable,
         }
     }
 }
@@ -1205,6 +1207,20 @@ impl Worker {
     }
 }
 
+/// Tells the runtime which optional answers this SDK handles. sdk-core sends
+/// them as supported, never required, and only with durable activations.
+fn offer_handled_capabilities(config: &mut WorkerConfig) {
+    // The worker leaves runtime-recorded step results out of a pause and
+    // replays them from the runtime on resume, so it may claim
+    // resume_state_by_reference_v1. The runtime offers it only behind its
+    // own flag, and without the offer a pause carries every result.
+    config.resume_state_by_reference_v1 = true;
+
+    // The SDK throws the error the runtime asks for in place of running a
+    // step or tool.
+    config.injected_faults_v1 = true;
+}
+
 #[napi]
 impl Worker {
     /// Create a new worker instance
@@ -1232,11 +1248,7 @@ impl Worker {
             config.max_concurrency = Some(c);
         }
 
-        // The worker leaves runtime-recorded step results out of a pause and
-        // replays them from the runtime on resume, so it may claim
-        // resume_state_by_reference_v1. The runtime offers it only behind its
-        // own flag, and without the offer a pause carries every result.
-        config.resume_state_by_reference_v1 = true;
+        offer_handled_capabilities(&mut config);
 
         // Build service metadata for checkpoint emission. `tenant_id` (the
         // metadata key) is reserved for the customer sub-tenant carried per
@@ -2275,6 +2287,20 @@ mod tests {
         assert_eq!(panic_message(&"literal"), "literal");
         assert_eq!(panic_message(&String::from("formatted 42")), "formatted 42");
         assert_eq!(panic_message(&42_u8), "panic with a non-string payload");
+    }
+
+    /// sdk-core offers each of these only when the binding asks for it, and
+    /// one that is offered but not handled here would break runs.
+    #[test]
+    fn a_worker_offers_only_what_the_typescript_sdk_handles() {
+        let mut config =
+            WorkerConfig::new("capabilities-test".into(), "1".into(), "function".into());
+        offer_handled_capabilities(&mut config);
+        assert!(config.injected_faults_v1);
+        assert!(config.resume_state_by_reference_v1);
+        assert!(!config.tool_policy_v1);
+        assert!(!config.step_scoped_questions_v1);
+        assert!(!config.activation_replay_evidence_v1);
     }
 
     #[cfg(feature = "durable-activation-v1")]

@@ -23,6 +23,7 @@ import {
   ActivationClient,
   currentActivation,
   nextActivationOrdinal,
+  runCall,
   runWithActivation,
   stepActivationRequest,
 } from './activation.js';
@@ -358,12 +359,14 @@ export class ContextImpl implements Context {
             'step activation executed without admitted authority',
           );
         }
-        return runWithActivation(decision, () => runInWorkflowStep(body));
+        const admitted = decision;
+        return runWithActivation(admitted, () => runInWorkflowStep(() => runCall(admitted, body)));
       }, {
         encodeOutput: encodeCheckpointOutput,
         decodeOutput: value => decodeCheckpointOutput<T>(value),
         latencyMs: () => Date.now() - startMs,
         onAdmitted: admitted => { decision = admitted; },
+        usesRunCall: true,
       });
       await this.storage.setCheckpoint(request.stableKey, result);
       this._checkpointSnapshot.set(request.stableKey, result);

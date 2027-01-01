@@ -15,6 +15,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - `CredentialBrokerError`, with a `code` and `retryable`, for a refused call: `code` is `'scope_required'` for a key without the `accounts` scope. Its subclass `ConnectLinkError` has the `reason` a link can't be made: `'provider_not_supported'`, `'no_oauth_app'` or `'return_to_not_allowed'`.
 - `await ctx.now()` returns the run's current time as a `Date` and records it, so a replay reads the same time.
 - `maxParallelTools` on `Agent` limits how many tool calls of one model reply run at once. With 1, they run one at a time in the order of the reply, for tools that depend on an earlier call, such as "click" then "type". The default is no limit. It counts the agent's own calls: an agent it calls has a limit of its own. A run under way can go on under another limit.
+- Steps and tools can be made to fail from `agnt5 faults` in a dev session, without changing your code.
 
 ### Changed
 
