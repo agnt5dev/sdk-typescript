@@ -1579,20 +1579,19 @@ export class Agent {
   }
 
   /**
-   * Have the calls among `runs` that run an agent take their record keys now,
-   * in call order, whichever of them starts first.
+   * Have `run`, if it runs an agent, take its record key now, whichever of the
+   * calls beside it starts first. That is right after its `beforeTool`, which
+   * can run the same agent, and before the next call's: the order in which the
+   * keys are taken when the calls run one at a time.
    */
-  private reserveChildren(ctx: Context, runs: ToolCallRun[]): void {
-    const metadata = ctx.metadata ?? {};
-    const recorded = metadata.durable_activation_v1 === 'true'
+  private reserveChild(ctx: Context, run: ToolCallRun): void {
+    const { start, child } = run;
+    // A child the call can't start takes no key, as when it runs alone.
+    if (!start || !child || child.args == null) return;
+    const recorded = ctx.metadata?.durable_activation_v1 === 'true'
       && !!(ctx as ContextImpl).getActivationClient?.();
-    for (const run of runs) {
-      const { start, child } = run;
-      // A child the call can't start takes no key, as when it runs alone.
-      if (!start || !child || child.args == null) continue;
-      const stableKey = recorded ? (child.agent as Agent).allocateChildKey(ctx) : undefined;
-      run.start = () => withChildReservation(child.agent, stableKey, start);
-    }
+    const stableKey = recorded ? (child.agent as Agent).allocateChildKey(ctx) : undefined;
+    run.start = () => withChildReservation(child.agent, stableKey, start);
   }
 
   /**
@@ -1882,6 +1881,7 @@ export class Agent {
                   toolCtx.providerToolCallId,
                   { toolCallId: toolCtx.toolCallId, iteration: toolCtx.iteration },
                 );
+                if (group.length > 1) this.reserveChild(ctx, run);
               } catch (error) {
                 // None of the group has started, and none may: a pause that
                 // was sent has given up the lease their records need.
@@ -1889,7 +1889,6 @@ export class Agent {
                 run.outcome = { error };
               }
             }
-            if (runs.length > 1) this.reserveChildren(ctx, runs);
             // A callback that pauses the run waits for the calls beside it.
             // They count from here: a record begins a while later.
             const client = runs.length > 1 ? (ctx as ContextImpl).getActivationClient?.() : undefined;
