@@ -328,7 +328,8 @@ export class Sandbox {
   private inner: any | null = null;
   private providerName?: string;
   private providerClient?: SandboxProvider;
-  private providerSandbox?: any;
+  /** The instance, or its start under way, which the calls that need it share. */
+  private providerStart?: Promise<any>;
   private readonly autoDestroy: boolean;
   private readonly createOptions: CreateSandboxOptions;
 
@@ -378,19 +379,31 @@ export class Sandbox {
 
   /** Destroy provider sandbox resources owned by this wrapper. */
   async close(): Promise<void> {
-    if (this.providerSandbox) {
-      const sandboxId = this.providerSandbox.sandboxId;
-      if (this.autoDestroy && this.providerClient && sandboxId) {
-        await this.providerClient.destroy(sandboxId);
-      }
-      this.providerSandbox = undefined;
+    const start = this.providerStart;
+    if (!start) return;
+    // A start under way leaves an instance too. One that fails leaves none, and
+    // the call that needed it gets the error.
+    const sandboxId = (await start.catch(() => undefined))?.sandboxId;
+    if (this.autoDestroy && this.providerClient && sandboxId) {
+      await this.providerClient.destroy(sandboxId);
     }
+    if (this.providerStart === start) this.providerStart = undefined;
   }
 
   private async ensureProviderSandbox(): Promise<any | undefined> {
     if (!this.providerName) return undefined;
-    if (this.providerSandbox) return this.providerSandbox;
+    if (!this.providerStart) {
+      const start = this.createProviderSandbox();
+      this.providerStart = start;
+      // The next call tries again.
+      start.catch(() => {
+        if (this.providerStart === start) this.providerStart = undefined;
+      });
+    }
+    return this.providerStart;
+  }
 
+  private async createProviderSandbox(): Promise<any> {
     const providers = loadProvidersFromEnv();
     let name: string | undefined = this.providerName;
     if (name === 'auto') {
@@ -405,8 +418,7 @@ export class Sandbox {
 
     this.providerName = name;
     this.providerClient = providers[name];
-    this.providerSandbox = await this.providerClient.create(this.createOptions);
-    return this.providerSandbox;
+    return this.providerClient.create(this.createOptions);
   }
 
   /** Execute code in a sandboxed environment. */
