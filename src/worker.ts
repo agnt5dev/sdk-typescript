@@ -344,6 +344,17 @@ function isNamedPauseOutput(output: Uint8Array | undefined): boolean {
 }
 
 /**
+ * The parent for events emitted in this async flow, by the run context it
+ * belongs to. All runs share this one storage: Node before 24 keeps every
+ * storage that was ever used and visits each of them for every promise, so a
+ * storage per run made the worker slower with each run.
+ *
+ * It holds a parent per context, not just the latest, because a run can start
+ * inside another run's flow, and the outer one can still emit from there.
+ */
+const correlationIds = new AsyncLocalStorage<ReadonlyMap<symbol, string>>();
+
+/**
  * Simple context implementation
  */
 class SimpleContext implements Context {
@@ -391,7 +402,9 @@ class SimpleContext implements Context {
   // auto-fill parentCorrelationId on events whose helpers default to null
   // (e.g. agent.started/completed/failed emitted by Agent.stream()).
   private _correlationStack: string[] = [];
-  private _correlationScope = new AsyncLocalStorage<string>();
+  // This context's key in correlationIds. A symbol, not the context itself, so
+  // that the shared storage can't keep a finished context in memory.
+  private readonly _correlationKey = Symbol('correlation');
   private _correlationScopes = new Map<string, { name: string; parentCorrelationId: string }>();
 
   // Per-workflow incrementing counter for generating step names like
@@ -743,7 +756,7 @@ class SimpleContext implements Context {
     // emitters pick up the active step/function/iteration cid from context.
     if (event && (event.parentCorrelationId === null || event.parentCorrelationId === undefined)) {
       const top =
-        this._correlationScope.getStore() ??
+        correlationIds.getStore()?.get(this._correlationKey) ??
         this._correlationStack[this._correlationStack.length - 1];
       if (top) {
         event.parentCorrelationId = top;
@@ -793,13 +806,14 @@ class SimpleContext implements Context {
 
   /** Run one async branch with an isolated nested-event parent. */
   runWithCorrelation<T>(cid: string, fn: () => T | Promise<T>): T | Promise<T> {
-    return this._correlationScope.run(cid, fn);
+    const ids = new Map(correlationIds.getStore()).set(this._correlationKey, cid);
+    return correlationIds.run(ids, fn);
   }
 
   /** Top of the correlation stack — current parent for any newly emitted event. */
   getCurrentCorrelationId(): string | undefined {
     return (
-      this._correlationScope.getStore() ??
+      correlationIds.getStore()?.get(this._correlationKey) ??
       this._correlationStack[this._correlationStack.length - 1] ??
       this._workflowCid
     );
