@@ -197,6 +197,8 @@ export interface StepStateRun {
  *   before the step ended, isn't noticed.
  * - A step replaces a list with a copy, fails, and edits the old list when it is
  *   tried again. That edit can be missing.
+ * - A step only moves items that look the same, such as two equal rows. Nothing
+ *   tells whether the value has that change already, so they stay where they are.
  * - An object that can't be edited without running its code, or at all, is
  *   replaced. Code that holds it doesn't see what a skipped step did.
  * - Two workers whose clocks differ by more than the time between two changes
