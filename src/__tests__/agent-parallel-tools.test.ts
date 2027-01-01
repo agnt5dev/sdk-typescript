@@ -1,6 +1,7 @@
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { inspect } from 'node:util';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -15,6 +16,8 @@ import { makeLoadSkillTool, Skill } from '../skills.js';
 import { Tool } from '../tool.js';
 import { groupToolCalls } from '../tool-calls.js';
 import type { ToolOptions } from '../types.js';
+import { Worker } from '../worker.js';
+import { workflow, WorkflowRegistry } from '../workflow.js';
 
 vi.mock('#native-loader', () => ({
   getLoadedNativeBindings: () => null,
@@ -275,6 +278,60 @@ describe('tool calls of one reply', () => {
     expect(ran).toEqual(['a', 'b']);
   });
 
+  it.each([undefined, 2])('are all recorded before a callback pauses the run on a worker, with a limit of %s', async maxParallelTools => {
+    const journal = new Journal();
+    const log: string[] = [];
+    let pausing!: () => void;
+    const asked = new Promise<void>(resolve => { pausing = resolve; });
+    // Naming the second call's record takes until the first one's callback pauses.
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    vi.spyOn(crypto.subtle, 'digest').mockImplementation(async (algorithm, data) => {
+      const text = Buffer.from(data as Uint8Array).toString('latin1');
+      if (text.includes('"look"') && text.includes('"b"')) {
+        await asked;
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      return digest(algorithm, data);
+    });
+    const assistant = agent('assistant', modelAskingFor(
+      ['1', 'look', { x: 'a' }], ['2', 'look', { x: 'b' }], ['3', 'look', { x: 'c' }],
+    ), [plain('look')], {
+      maxParallelTools,
+      callbacks: { afterTool: ({ context }: any) => { pausing(); return context.waitForUser('Keep it?'); } },
+    });
+    workflow('ask', async ctx => (await assistant.run('question', ctx)).output);
+    const worker = new Worker('assistants', { containProcessErrors: false });
+    (worker as any).nativeWorker = {
+      queueEvent: () => {},
+      emitCheckpoint: async (_run: string, eventType: string) => { log.push(eventType); },
+      beginActivation: (request: any) => journal.begin(request),
+      completeActivation: async (request: any) => {
+        const done = await journal.complete(request);
+        log.push(journal.completed.at(-1)!);
+        return done;
+      },
+      failActivation: (request: any) => journal.fail(request),
+    };
+    try {
+      const paused = JSON.parse(await (worker as any).processMessage({
+        invocationId: 'run', componentName: 'ask', componentType: 'workflow', inputJson: '{}',
+        metadata: {
+          run_id: 'run', project_id: 'project', dispatch_mode: 'push', worker_id: 'worker', worker_session_id: 'session',
+          lease_id: 'lease', lease_attempt: '1', durable_activation_v1: 'true',
+          activation_artifact_sha256: Buffer.alloc(32, 1).toString('base64'), activation_definition_version: 'v1',
+        },
+      }));
+      expect(paused.eventType).toBe('workflow.paused');
+      // The pause gives up the lease, so no record may begin or end after it.
+      expect(log.slice(0, log.indexOf('workflow.paused')).filter(entry => entry.startsWith('tool:')).sort()).toEqual([
+        'tool:look:1', 'tool:look:2', 'tool:look:3',
+      ]);
+    } finally {
+      vi.restoreAllMocks();
+      WorkflowRegistry.clear();
+    }
+  });
+
   it('leave the callbacks after a call that stops the run to its next attempt', async () => {
     const journal = new Journal();
     let lost = true;
@@ -306,6 +363,27 @@ describe('tool calls of one reply', () => {
     const resumed = attempt(journal);
     await resumed.setUserResponse(0, 'yes');
     expect((await run(assistant, resumed)).output).toBe('"a" "b"');
+  });
+
+  it("keep the model's private reasoning out of their events", async () => {
+    const model = modelAskingFor(['1', 'look', { x: 'a' }], ['2', 'look', { x: 'b' }], ['3', 'missing', {}]);
+    const provider = (model as any).model;
+    const { generate } = provider;
+    const requests: any[] = [];
+    provider.stream = async (request: any, callback: (chunk: unknown) => void) => {
+      requests.push(request);
+      const response = await generate(request);
+      for (const call of response.toolCalls) call.providerData = { note: 'private reasoning' };
+      callback({ chunkType: 'completed', response });
+    };
+    const events: any[] = [];
+    for await (const event of agent('assistant', model, [plain('look')]).stream('question')) {
+      events.push('eventType' in event ? event : event.toolCalls);
+    }
+    expect(events.filter(event => event.eventType?.includes('tool_call'))).toHaveLength(6);
+    expect(inspect(events, { depth: null })).not.toContain('private reasoning');
+    // The model gets it back.
+    expect(JSON.stringify(requests[1])).toContain('private reasoning');
   });
 
   it('wait for a handoff to be reached, and stop at it', async () => {
@@ -393,6 +471,113 @@ describe('tool calls of one reply', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('maxParallelTools', () => {
+  beforeEach(() => AgentRegistry.clear());
+
+  const calls = (name: string, ...xs: string[]) => xs.map((x): Call => [`call-${x}`, name, { x, message: x }]);
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+
+  it.each([[1, 1], [2, 2], [undefined, 4]])('of %s runs %s of four calls at once, in call order', async (limit, expected) => {
+    const rounds = [0, 1, 2, 3].map(() => meeting(expected));
+    const starts: string[] = [];
+    let active = 0;
+    let most = 0;
+    const look = new Tool('look', 'Look', async (_ctx, { x }) => {
+      const round = Math.floor(starts.length / expected);
+      starts.push(x);
+      most = Math.max(most, ++active);
+      await rounds[round]();
+      await turn(); // One call too many would have started by now.
+      active--;
+      return x;
+    });
+    const assistant = agent('assistant', modelAskingFor(...calls('look', 'a', 'b', 'c', 'd')), [look], { maxParallelTools: limit });
+    expect((await assistant.run('question')).output).toBe('"a" "b" "c" "d"');
+    expect(starts).toEqual(['a', 'b', 'c', 'd']);
+    expect(most).toBe(expected);
+  });
+
+  it.each([[1, ['a']], [2, ['a', 'b', 'c']]])('of %s runs %s when the first call stops the run', async (limit, expected) => {
+    const journal = new Journal();
+    const ran: string[] = [];
+    let lose!: () => void;
+    const lost = new Promise<void>(resolve => { lose = resolve; });
+    const look = new Tool('look', 'Look', async (_ctx, { x }) => {
+      ran.push(x);
+      if (x === 'b') await lost.then(turn);
+      return x;
+    });
+    journal.onComplete = key => {
+      if (key !== 'tool:look:call-a') return;
+      lose();
+      throw new ActivationError(ActivationErrorCode.DurabilityUnavailable, 'worker lost');
+    };
+    const assistant = agent('assistant', modelAskingFor(...calls('look', 'a', 'b', 'c')), [look], { maxParallelTools: limit });
+    await expect(run(assistant, attempt(journal))).rejects.toThrow('worker lost');
+    expect(ran).toEqual(expected);
+    // The others of its group finished before the run ended.
+    expect(journal.completed.filter(key => key.startsWith('tool:')).sort()).toEqual(expected.slice(1).map(x => `tool:look:call-${x}`));
+  });
+
+  it.each([[1, undefined], [undefined, 1], [2, 1], [1, 2], [2, undefined]])(
+    'can change from %s to %s between attempts and keep every record',
+    async (first, second) => {
+      const journal = new Journal();
+      const ran: string[] = [];
+      let modelCalls = 0;
+      journal.onBegin = request => {
+        // Fails once every call of the reply is recorded.
+        if (request.stableKey.startsWith('model:') && !request.parentActivationId?.length && ++modelCalls === 2) {
+          throw new ActivationError(ActivationErrorCode.DurabilityUnavailable, 'worker lost');
+        }
+      };
+      const look = new Tool('look', 'Look', async (_ctx, { x }) => { ran.push(x); return x; });
+      const answer = new Tool('answer', 'Answer', async () => { ran.push('answer'); return 'ok'; });
+      const model = modelAskingFor(...calls('specialist', 'cats'), ...calls('look', 'a'), ...calls('specialist', 'dogs', 'birds'));
+      const attemptWith = (maxParallelTools?: number) => {
+        AgentRegistry.clear();
+        const specialist = agent('specialist', modelAskingFor(['c', 'answer', {}]), [answer]);
+        return run(agent('assistant', model, [look, specialist], { maxParallelTools }), attempt(journal));
+      };
+      await expect(attemptWith(first)).rejects.toThrow('worker lost');
+      const recorded = [...journal.records.keys()];
+      const once = ['a', 'answer', 'answer', 'answer'];
+      expect([...ran].sort()).toEqual(once);
+
+      expect((await attemptWith(second)).output).toBe('"\\"ok\\"" "a" "\\"ok\\"" "\\"ok\\""');
+      expect([...ran].sort()).toEqual(once);
+      // Only the model call that failed is new.
+      expect(journal.records.size).toBe(recorded.length + 1);
+    },
+  );
+
+  it('of 1 finishes each call, with its callbacks, before the next', async () => {
+    const log: string[] = [];
+    const look = new Tool('look', 'Look', async (_ctx, { x }) => { log.push(`run ${x}`); return x; });
+    const assistant = agent('assistant', modelAskingFor(...calls('look', 'a', 'b')), [look], {
+      maxParallelTools: 1,
+      callbacks: {
+        beforeTool: ({ args }: any) => { log.push(`before ${args.x}`); },
+        afterTool: ({ args }: any) => { log.push(`after ${args.x}`); },
+      },
+    });
+    await run(assistant, attempt(new Journal()));
+    expect(log).toEqual(['before a', 'run a', 'after a', 'before b', 'run b', 'after b']);
+  });
+
+  it("leaves the calls of an agent it calls to that agent's own limit", async () => {
+    const together = meeting(2);
+    const look = new Tool('look', 'Look', async () => { await together(); return 'ok'; });
+    const child = agent('child', modelAskingFor(...calls('look', 'a', 'b')), [look]);
+    const parent = agent('parent', modelAskingFor(...calls('child', 'go')), [child], { maxParallelTools: 1 });
+    expect((await run(parent, attempt(new Journal()))).output).toContain('ok');
+  });
+
+  it.each([0, -1, 1.5, NaN, '2', true, null])('refuses %s', maxParallelTools => {
+    expect(() => agent('assistant', modelAskingFor(), [], { maxParallelTools })).toThrow(RangeError);
   });
 });
 

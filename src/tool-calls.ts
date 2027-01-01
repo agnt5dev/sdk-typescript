@@ -101,12 +101,13 @@ function canOverlap(
  * Split a reply's calls into groups that run one after another. The calls of a
  * group run together. A call that must keep its place, such as one that asks a
  * person or hands off, is a group of its own, so the calls before it have
- * finished and those after it haven't started.
+ * finished and those after it haven't started. With a `limit` of 1 every call is.
  */
 export function groupToolCalls(
   calls: ToolCall[],
   tools: Map<string, Tool>,
   ctx: Context,
+  limit?: number,
 ): Array<Array<{ index: number; call: ToolCall }>> {
   const idCounts = new Map<string, number>();
   for (const { id } of calls) if (id) idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
@@ -121,7 +122,7 @@ export function groupToolCalls(
     const tool = tools.get(call.name);
     const nested = tool?.wrappedAgent?.nestedUse();
     const sandboxes = nested?.sandboxes ?? new Set<object>();
-    const together = canOverlap(call, tool, ctx, idCounts, nested, own);
+    const together = limit !== 1 && canOverlap(call, tool, ctx, idCounts, nested, own);
     if (together && inUse && ![...sandboxes].some(sandbox => inUse!.has(sandbox))) {
       groups[groups.length - 1].push({ index, call });
       for (const sandbox of sandboxes) inUse.add(sandbox);
@@ -138,18 +139,39 @@ function handsOff(run: ToolCallRun): boolean {
   return !!(result && typeof result === 'object' && result._handoff);
 }
 
+/** Runs what it is given in that order, at most `limit` at once. */
+function atMost(limit: number): <T>(start: () => Promise<T>) => Promise<T> {
+  let free = limit;
+  const waiting: Array<() => void> = [];
+  return async start => {
+    if (free > 0) free--;
+    else await new Promise<void>(resolve => waiting.push(resolve));
+    try {
+      return await start();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else free++;
+    }
+  };
+}
+
 /**
- * Run the calls together and give each as it finishes, or, `inOrder`, once it
- * and every call before it has. One call failing doesn't stop the others: a
- * call cut short may have done its work, and a retry of the run couldn't tell.
+ * Run the calls together, at most `limit` at once, and give each as it
+ * finishes, or, `inOrder`, once it and every call before it has. One call
+ * failing doesn't stop the others: a call cut short may have done its work,
+ * and a retry of the run couldn't tell.
  */
 export async function* finishedToolCalls(
   runs: ToolCallRun[],
   inOrder: boolean,
+  limit = Infinity,
 ): AsyncGenerator<ToolCallRun, void, undefined> {
+  const inSlot = atMost(limit);
   const pending = new Map(runs.map(run => [run, (async () => {
+    const { start } = run;
     try {
-      run.outcome ??= { result: await run.start?.() };
+      run.outcome ??= { result: start && await inSlot(start) };
     } catch (error) {
       run.outcome = { error };
     }

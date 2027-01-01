@@ -461,6 +461,15 @@ export interface AgentOptions {
   /** Maximum reasoning iterations */
   maxIterations?: number;
   maxHandoffDepth?: number;
+  /**
+   * How many tool calls of one model reply run at once. Unset, there is no
+   * limit. With 1 they run one at a time, in the order the model made them,
+   * and a call starts only once the one before it is done. Use it for tools
+   * that rely on an earlier call of the same reply, such as "click" then
+   * "type". It counts this agent's own calls: an agent it calls has a limit
+   * of its own.
+   */
+  maxParallelTools?: number;
   /** Provider-hosted tools that run server-side. */
   builtInTools?: BuiltInTool[];
   /** Provider-neutral prompt cache policy. */
@@ -547,6 +556,7 @@ export class Agent {
   private readonly temperatureExplicit: boolean;
   readonly maxIterations: number;
   readonly maxHandoffDepth: number;
+  readonly maxParallelTools?: number;
   readonly builtInTools: BuiltInTool[];
   readonly cache?: PromptCache;
   /** @deprecated Use cache. */
@@ -579,6 +589,8 @@ export class Agent {
     this.maxHandoffDepth = options.maxHandoffDepth ?? 10;
     if (!Number.isSafeInteger(this.maxIterations) || this.maxIterations < 1) throw new RangeError('maxIterations must be a positive integer');
     if (!Number.isSafeInteger(this.maxHandoffDepth) || this.maxHandoffDepth < 0) throw new RangeError('maxHandoffDepth must be a non-negative integer');
+    this.maxParallelTools = options.maxParallelTools;
+    if (this.maxParallelTools !== undefined && (!Number.isSafeInteger(this.maxParallelTools) || this.maxParallelTools < 1)) throw new RangeError('maxParallelTools must be a positive integer');
     this.builtInTools = options.builtInTools ?? [];
     let cache = normalizePromptCache(options.cache);
     if (options.cacheControl !== undefined || options.cacheTtl !== undefined) {
@@ -1798,7 +1810,8 @@ export class Agent {
             error: string | null;
           }> = [];
 
-          for (const group of groupToolCalls(localToolCalls, this.tools, ctx)) {
+          const limit = this.maxParallelTools;
+          for (const group of groupToolCalls(localToolCalls, this.tools, ctx, limit)) {
             // A group's calls run together. Each is announced and prepared in
             // the order the model made them.
             const runs: ToolCallRun[] = [];
@@ -1866,11 +1879,20 @@ export class Agent {
               }
             }
             if (runs.length > 1) this.reserveChildren(ctx, runs);
+            // A callback that pauses the run waits for the calls beside it.
+            // They count from here: a record begins a while later.
+            const client = runs.length > 1 ? (ctx as ContextImpl).getActivationClient?.() : undefined;
             for (const run of runs) {
               const { start } = run;
-              if (start) run.start = () => abortable(
-                () => runWithDisplayParent(iterCorrelationId, start), ctx.signal,
-              );
+              if (!start) continue;
+              const release = client?.track(ctx.runId);
+              run.start = async () => {
+                try {
+                  return await abortable(() => runWithDisplayParent(iterCorrelationId, start), ctx.signal);
+                } finally {
+                  release?.();
+                }
+              };
             }
 
             // Calls that stop the run, by index. The others finish first:
@@ -1880,7 +1902,7 @@ export class Agent {
             try {
               // `afterTool` runs outside the call's record, so whatever it
               // records is matched by order, as for `beforeTool`.
-              for await (const run of finishedToolCalls(runs, !!this.callbacks.afterTool)) {
+              for await (const run of finishedToolCalls(runs, !!this.callbacks.afterTool, limit)) {
                 settled++;
                 const { call: tc, tool } = run;
                 const toolName = tc.name;
