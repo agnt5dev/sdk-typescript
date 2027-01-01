@@ -211,6 +211,45 @@ describe('what a new worker starts from', () => {
     expect(await run.output()).toBe('paid');
   });
 
+  it("records a step's edit beside a change the workflow made before the call and did not wait for", async () => {
+    const run = new RecordedRun(async (run, ctx) => {
+      void ctx.set('doc', { rows: [] });
+      await ctx.step('add', async () => { (await ctx.get('doc') as any).rows.push('a'); return null; });
+      await lastStep(run, ctx);
+      return ctx.get('doc');
+    });
+    expect(await run.output()).toEqual({ rows: ['a'] });
+    expect(run.changes('add').changes.map((change: any) => change.key)).toEqual(['doc']);
+  });
+
+  it("doesn't record a step's change of a key that the workflow set between the call and the step's code", async () => {
+    const run = new RecordedRun(async (run, ctx) => {
+      const paying = ctx.step('pay', async () => { await ctx.set('status', 'paid'); return null; });
+      await ctx.set('status', 'started');
+      await paying;
+      await lastStep(run, ctx);
+      return ctx.get('status');
+    });
+    // As before steps recorded anything.
+    expect(await run.output()).toBe('started');
+    expect(run.changes('pay')).toMatchObject({ not_recorded: true });
+  });
+
+  it("records a step's change when the workflow changed only another key between the call and the step's code", async () => {
+    const run = new RecordedRun(async (run, ctx) => {
+      await ctx.set('log', []);
+      const log = await ctx.get('log') as string[];
+      const paying = ctx.step('pay', async () => { await ctx.set('status', 'paid'); return null; });
+      log.push('asked');
+      await ctx.set('total', 3);
+      await paying;
+      await lastStep(run, ctx);
+      return [await ctx.get('status'), await ctx.get('log'), await ctx.get('total')];
+    });
+    expect(await run.output()).toEqual(['paid', ['asked'], 3]);
+    expect(run.changes('pay').changes.map((change: any) => change.key)).toEqual(['status']);
+  });
+
   it('keeps what code outside steps set after a step', async () => {
     const run = new RecordedRun(async (run, ctx) => {
       await ctx.step('pay', async () => { await ctx.set('status', 'paid'); return null; });

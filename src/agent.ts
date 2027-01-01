@@ -857,6 +857,7 @@ export class Agent {
         return child;
       });
     }, {
+      runId: ctx.runId,
       encodeOutput: value => new TextEncoder().encode(JSON.stringify(value)),
       // A child recorded before citations existed decodes without them.
       decodeOutput: value => JSON.parse(new TextDecoder().decode(value)) as {

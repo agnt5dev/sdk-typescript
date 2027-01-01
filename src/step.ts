@@ -129,6 +129,7 @@ export async function runDeclaredStep<I, O>(
       }
     });
   }, {
+    runId: ctx.runId,
     encodeOutput: encodeCheckpointOutput,
     decodeOutput: value => decodeCheckpointOutput<O>(value),
     latencyMs: () => Date.now() - started,

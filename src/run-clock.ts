@@ -164,6 +164,7 @@ export async function readRunTime(
     displayName: 'now',
   });
   const { result } = await client.run<string>(request, async () => String(clock.read()), {
+    runId: ctx.runId,
     encodeOutput: encodeCheckpointOutput,
     decodeOutput: value => decodeCheckpointOutput<string>(value),
     latencyMs: () => 0,

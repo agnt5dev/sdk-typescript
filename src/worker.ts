@@ -1251,6 +1251,7 @@ class SimpleContext implements Context {
         return runWithActivation(admitted, () =>
           this.runWithCorrelation(admitted.activationId, () => this.runStepSpan(stepName, body)));
       }, {
+        runId: this.runId,
         encodeOutput: encodeCheckpointOutput,
         decodeOutput: value => decodeCheckpointOutput<T>(value),
         latencyMs: () => Date.now() - startMs,

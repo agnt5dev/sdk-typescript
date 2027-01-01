@@ -1199,6 +1199,7 @@ export class LM {
       }
       return runWithActivation(decision, () => this.generateNative({ ...request, model }));
     }, {
+      runId: context.runId,
       encodeOutput: encodeDurableModelResponse,
       decodeOutput: decodeDurableModelResponse,
       latencyMs: () => Date.now() - started,

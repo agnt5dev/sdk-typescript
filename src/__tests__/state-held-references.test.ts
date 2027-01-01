@@ -77,6 +77,27 @@ describe('an object that code holds while a finished step is skipped', () => {
     expect(seen).toEqual([{ items: ['fetched'], approved: true }, { items: ['fetched'], approved: true }]);
   });
 
+  it("keeps what a step did and the workflow's edit, made before the step's code started, after a sleep", async () => {
+    for (const again of [false, true]) {
+      WorkflowRegistry.clear();
+      const run = new RecordedRun(async (_run, ctx) => {
+        await ctx.step('setup', async () => { await ctx.set('doc', { rows: [] }); return null; });
+        const doc = await ctx.get('doc');
+        const { rows } = doc;
+        const adding = ctx.step('add', async () => { (await ctx.get('doc')).step = true; return null; });
+        doc.workflow = true;
+        if (again) await ctx.set('doc', doc);
+        await adding;
+        await ctx.sleep(60_000, 'nap');
+        rows.push('later');
+        return ctx.get('doc');
+      });
+      expect(await run.output(0)).toEqual({ rows: ['later'], step: true, workflow: true });
+      expect(run.changes('add')).toMatchObject({ not_recorded: true });
+    }
+  });
+
+
   it("does so when the step sets the object it got again", async () => {
     const seen = await aroundQuestion(async ctx => {
       const report: any = { items: [] };

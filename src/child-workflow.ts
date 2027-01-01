@@ -80,6 +80,7 @@ export async function runChildWorkflow<T>(ctx: Context, name: string, input: unk
   let decision: ActivationDecision | undefined;
   const start = Date.now();
   const { result } = await activationClient.run(childRequest(), () => runWithActivation(decision!, () => join(idempotencyKey, childRunId)), {
+    runId: ctx.runId,
     encodeOutput: encodeActivationOutput,
     decodeOutput: decodeActivationOutput<T>,
     latencyMs: () => Date.now() - start,

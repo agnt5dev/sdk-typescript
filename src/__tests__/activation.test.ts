@@ -400,6 +400,25 @@ describe('durable activation V1 contract', () => {
     }
   });
 
+  it('counts a call as in flight before its request is ready, and no longer when that fails', async () => {
+    const client = new ActivationClient(new RecordingTransport({
+      kind: 'EXECUTE',
+      activationId: 'unused',
+      attempt: 1,
+      acceptedJournalOffset: 11n,
+      fenceToken: encoder.encode('fence-1'),
+    }));
+    let refuse!: (error: Error) => void;
+    const called = new Promise<BeginActivationRequest>((_resolve, reject) => { refuse = reject; });
+    const running = client.run(called, () => 'done', {
+      runId: 'run-1', encodeOutput: encoder.encode.bind(encoder), decodeOutput: () => '', latencyMs: () => 0,
+    });
+    expect(client.inFlight('run-1')).toBe(1);
+    refuse(new Error('no authority'));
+    await expect(running).rejects.toThrow('no authority');
+    expect(client.inFlight('run-1')).toBe(0);
+  });
+
   it('does not journal a step the worker aborted as a failure', async () => {
     const value = request();
     const id = await activationId(

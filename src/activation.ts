@@ -646,6 +646,8 @@ export interface ActivationRunOptions<T> {
   failureEvidence?(error: unknown): ActivationEvidence[] | Promise<ActivationEvidence[]>;
   /** False when `execute` runs no code of the user's, which could change the workflow's state. */
   runsCode?: boolean;
+  /** The run, when the request is a promise. So a sleep that starts next knows that this call is open. */
+  runId?: string;
 }
 
 /** Whether `AGNT5_ACTIVATION_WRITES=classic` turned step writes off. */
@@ -996,10 +998,10 @@ export class ActivationClient {
     // Before anything is awaited, because this is open beside what the caller
     // starts next. So a caller whose request takes a while passes its promise.
     const state = this.stepState?.start({ runsCode: options.runsCode });
-    let release: (() => void) | undefined;
+    let release = options.runId === undefined ? undefined : this.track(options.runId);
     try {
       const request = await called;
-      release = this.track(request.runId);
+      release ??= this.track(request.runId);
       identifyState(state, request);
       if (request.child) {
         // A child needs its parent active. A written step that hasn't

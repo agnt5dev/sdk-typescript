@@ -51,6 +51,7 @@ export async function executeFunction<T>(ctx: Context, name: string, input: unkn
       throwIfAborted(ctx.signal);
       return runWithActivation(decision!, () => execute(attemptContext(ctx, decision!.attempt - 1), snapshot));
     }, {
+      runId: ctx.runId,
       encodeOutput: encodeActivationOutput,
       decodeOutput: decodeActivationOutput<T>,
       latencyMs: () => Date.now() - start,

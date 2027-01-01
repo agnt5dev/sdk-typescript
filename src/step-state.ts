@@ -55,6 +55,11 @@ class StepScope {
   isRunning = false;
   /** It didn't run alone: see `disturb`. */
   isDisturbed = false;
+  /** When it was called, as `Change.order`. */
+  calledAt = 0;
+  /** Keys that the code around it changed after the call, while its own code didn't run. */
+  readonly changedAround = new Set<string>();
+  isClearedAround = false;
   /** Its code runs again on another worker, so it counts as code of the step around it, or of the workflow. */
   passedOn = false;
   /** Of the steps whose results its code got in this try, when the last one ended. */
@@ -78,6 +83,13 @@ class StepScope {
 
   get hasChanged(): boolean {
     return this.changes.size > 0 || this.cleared !== undefined || this.allLostAt !== undefined;
+  }
+
+  /** Whether the code around it changed a key that it changes too. */
+  get isChangedAround(): boolean {
+    if (this.isClearedAround) return this.hasChanged;
+    if (this.changedAround.size === 0) return false;
+    return this.cleared !== undefined || this.allLostAt !== undefined || [...this.changedAround].some(key => this.changes.has(key));
   }
 
   /** Remember what the key's value had in it when the step saw it for the first time. */
@@ -174,10 +186,10 @@ export interface StepStateRun {
  * Known limits:
  * - Workflow code adds to a list after a recorded edit of it, and a step is then
  *   reached that didn't run alone. The list keeps the recorded edit.
- * - Code edits a list while the one step that uses it runs. The step's record has
- *   that edit too, and the code makes it again. If a step set the list before,
- *   the one step's change can instead be missing, after a pause or when a step
- *   around it is tried again.
+ * - Code edits a list after the code of the one step that uses it started, and
+ *   before the step's result. Nothing tells which of the two made the edit. So
+ *   it can be there twice on the next worker, or the step's change can be
+ *   missing, also after a pause or when a step around it is tried again.
  * - Workflow code sets a value made of the saved one's texts and numbers, or of
  *   a deep copy. Nothing shows where it came from, so a step's record from
  *   before the pause can replace it.
@@ -409,6 +421,7 @@ export class StepStateRecovery {
     }
     // While a step inside another runs, the edit is in the inner one's record.
     for (const each of running) if (!running.some(inner => inner !== each && inner.isInside(each))) each.own.set(key, order);
+    this.noteAround(key, running.length > 0 ? undefined : leftover ?? scope, order);
     const by = running.length > 0 ? running : leftover ? [leftover] : scope ? [scope] : [];
     this.noteLive(key, at, by, { order, results: this.resultsOf(scope) });
   }
@@ -445,6 +458,7 @@ export class StepStateRecovery {
     const inPlace = isObject(value) && now === value;
     if (inPlace) this.lookAtKey(key, scope);
     this.disturb([key], scope);
+    this.noteAround(key, scope, moment.order);
     for (const each of scope?.running ?? []) each.noteFirst(key, isObject(now) ? this.lookOf(key, now) : undefined);
     if (!inPlace) this.make(key, effect);
     this.givenByCode.add(key);
@@ -496,11 +510,27 @@ export class StepStateRecovery {
     }
   }
 
+  /**
+   * The code around a step changed a key, or all of them, between the call and
+   * the step's own code. A worker that skips the step sees that change come after
+   * the call, and leaves the key alone. So the step's record couldn't bring back
+   * its change. What code set before the call counts as before it, even when its
+   * turn to be written comes later.
+   */
+  private noteAround(key: string | undefined, scope: StepScope | undefined, order: number): void {
+    for (const each of this.underway) {
+      if (each.isRunning || order < each.calledAt || scope?.isInside(each) || (scope && !each.isInside(scope))) continue;
+      if (key === undefined) each.isClearedAround = true;
+      else each.changedAround.add(key);
+    }
+  }
+
   /** Delete every key. `ctx` can't do this yet, but a record can, and so can a step in the shared cases. */
   clear(moment: Moment): void {
     const { scope } = moment;
     const keys = new Set([...this.state.keys(), ...this.lost, ...this.last.keys()]);
     this.disturb(keys, scope);
+    this.noteAround(undefined, scope, moment.order);
     for (const key of keys) {
       this.make(key, { kind: 'deleted' });
       this.givenByCode.add(key);
@@ -530,7 +560,7 @@ export class StepStateRecovery {
    */
   start({ limit = MAX_STATE_CHANGES_BYTES, runsCode = true } = {}): StepStateRun {
     const scope = this.open();
-    const calledAt = ++this.order;
+    const calledAt = scope.calledAt = ++this.order;
     let changes: Uint8Array | undefined;
     let endedAt: number | undefined;
     let [retryable, isSent] = [false, false];
@@ -668,6 +698,7 @@ export class StepStateRecovery {
   /** What the step has changed so far, as evidence. */
   private record(scope: StepScope, limit: number): Uint8Array | undefined {
     if (!scope.hasChanged) return undefined;
+    scope.isDisturbed ||= scope.isChangedAround;
     const encode = (record: RecordedChanges) => new TextEncoder().encode(JSON.stringify(record));
     if (scope.isDisturbed || [...this.unrecorded.keys()].some(each => !each.isInside(scope))) {
       this.unrecorded.set(scope, ++this.order);

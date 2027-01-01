@@ -204,6 +204,7 @@ export class Tool<TInput = any, TOutput = any> {
         }
         return runWithActivation(decision, () => this.invokeHandler(ctx, toolArgs, options?.span));
       }, {
+        runId: ctx.runId,
         encodeOutput: encodeCheckpointOutput,
         decodeOutput: value => decodeCheckpointOutput<TOutput>(value),
         latencyMs: () => Date.now() - startMs,
