@@ -33,9 +33,22 @@ import type {
 } from './lm.js';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { getCurrentContext } from './async-context.js';
+import { currentCaller } from './run-clock.js';
 import { withSpan } from './tracing.js';
 import { isControlFlow } from './control-flow.js';
 import { abortable, combineSignals, throwIfAborted } from './cancellation.js';
+import {
+  finishedToolCalls,
+  firstStop,
+  groupToolCalls,
+  replaysByPosition,
+  takeChildReservation,
+  withChildReservation,
+  type NestedAgent,
+  type NestedAgentUse,
+  type ToolCallRun,
+} from './tool-calls.js';
 import {
   ActivationError,
   ActivationErrorCode,
@@ -405,15 +418,31 @@ export interface AgentRunOptions {
   maxHandoffDepth?: number;
   /** @internal Runtime-owned child lifecycle. */
   managedActivationId?: string;
+  /** @internal Whether other tool calls run at the same time as this agent. */
+  besideOthers?: boolean;
 }
 interface AgentRunScope {
   depth: number;
   maxDepth: number;
   signal?: AbortSignal;
   managedActivationId?: string;
+  besideOthers?: boolean;
   messages?: Message[];
 }
 const agentRuns = new AsyncLocalStorage<AgentRunScope>();
+
+/** Whether an error ends the run, not just the tool call that raised it. */
+function stopsTheRun(error: unknown, signal?: AbortSignal): boolean {
+  // HITL: WaitingForUserInputError must propagate to pause the workflow — do
+  // NOT treat it as a tool failure or the LLM will retry the tool in the next
+  // iteration.
+  return !!signal?.aborted
+    || ['WaitingForUserInputError', 'SuspensionRequestedError', 'DurableSleepSuspensionError', 'MaxIterationsExceededError', 'HandoffDepthExceededError', 'ActivationError'].includes((error as any)?.name)
+    // The tool had to pause for a person and could not. Fail the run: handed
+    // to the model as a tool error, the model carries on as if the person had
+    // been asked.
+    || error instanceof ToolCannotPauseError;
+}
 
 export interface AgentOptions {
   /** Agent name/identifier */
@@ -435,6 +464,17 @@ export interface AgentOptions {
   /** Maximum reasoning iterations */
   maxIterations?: number;
   maxHandoffDepth?: number;
+  /**
+   * How many tool calls of one model reply run at once. Unset, there is no
+   * limit. With 1 they run one at a time, in the order the model made them,
+   * and a call starts only once the one before it is done. Use it for tools
+   * that rely on an earlier call of the same reply, such as "click" then
+   * "type", or a `beforeTool` that checks what earlier calls did, such as a
+   * spending limit: `beforeTool` runs for all calls that run together before
+   * any of them starts. It counts this agent's own calls: an agent it calls has
+   * a limit of its own.
+   */
+  maxParallelTools?: number;
   /** Provider-hosted tools that run server-side. */
   builtInTools?: BuiltInTool[];
   /** Provider-neutral prompt cache policy. */
@@ -521,6 +561,7 @@ export class Agent {
   private readonly temperatureExplicit: boolean;
   readonly maxIterations: number;
   readonly maxHandoffDepth: number;
+  readonly maxParallelTools?: number;
   readonly builtInTools: BuiltInTool[];
   readonly cache?: PromptCache;
   /** @deprecated Use cache. */
@@ -553,6 +594,8 @@ export class Agent {
     this.maxHandoffDepth = options.maxHandoffDepth ?? 10;
     if (!Number.isSafeInteger(this.maxIterations) || this.maxIterations < 1) throw new RangeError('maxIterations must be a positive integer');
     if (!Number.isSafeInteger(this.maxHandoffDepth) || this.maxHandoffDepth < 0) throw new RangeError('maxHandoffDepth must be a non-negative integer');
+    this.maxParallelTools = options.maxParallelTools;
+    if (this.maxParallelTools !== undefined && (!Number.isSafeInteger(this.maxParallelTools) || this.maxParallelTools < 1)) throw new RangeError('maxParallelTools must be a positive integer');
     this.builtInTools = options.builtInTools ?? [];
     let cache = normalizePromptCache(options.cache);
     if (options.cacheControl !== undefined || options.cacheTtl !== undefined) {
@@ -655,6 +698,7 @@ export class Agent {
           durable: false,
         },
       );
+      wrapped.wrappedAgent = subAgent;
       this.tools.set(subAgent.name, wrapped);
     } else if ('name' in t && 'getSchema' in t) {
       this.tools.set(t.name, t);
@@ -721,24 +765,31 @@ export class Agent {
     return this;
   }
 
-  private async runDelegatedChild(
-    ctx: Context,
-    message: string,
-    history: Message[] | undefined,
-    joinPolicy: ChildJoinPolicy,
-  ): Promise<{ output: string; toolCalls: AgentResult['toolCalls']; citations?: Citation[] }> {
-    const metadata = ctx.metadata || {};
-    if (metadata.durable_activation_v1 !== 'true') {
-      const result = await this.run(message, ctx, history);
-      return { output: result.output, toolCalls: result.toolCalls, citations: result.citations };
+  /** @internal */
+  nestedUse(seen: Set<object> = new Set()): NestedAgentUse {
+    const use: NestedAgentUse = { canOverlap: true, sandboxes: new Set() };
+    if (seen.has(this)) return use;
+    seen.add(this);
+    if (this.sandbox) use.sandboxes.add(this.sandbox);
+    const nested: NestedAgent[] = this.handoffs.map(handoff => handoff.agent);
+    for (const tool of this.tools.values()) {
+      if (tool.wrappedAgent) nested.push(tool.wrappedAgent);
+      // Answers are matched to pauses by position.
+      if (tool.waitsForUser || tool.confirmation) use.canOverlap = false;
+      // It works in the workspace of the agent calling this one.
+      if (tool.runsInOrder && !this.sandbox) use.canOverlap = false;
+      if (tool.sandbox) use.sandboxes.add(tool.sandbox);
     }
-    const client = (ctx as ContextImpl).getActivationClient?.();
-    if (!client) {
-      throw new ActivationError(
-        ActivationErrorCode.DurabilityUnavailable,
-        'runtime negotiated durable_activation_v1 but no activation client is available',
-      );
+    for (const agent of nested) {
+      const inner = agent.nestedUse(seen);
+      use.canOverlap &&= inner.canOverlap;
+      for (const sandbox of inner.sandboxes) use.sandboxes.add(sandbox);
     }
+    return use;
+  }
+
+  /** The key of the record this agent gets as a child of `ctx`'s run. */
+  private allocateChildKey(ctx: Context): string {
     const allocator = (ctx as Context & {
       allocateActivationKey?: (kind: string, name: string) => string;
     }).allocateActivationKey;
@@ -748,7 +799,30 @@ export class Agent {
         'durable delegated agents require a deterministic activation-key allocator',
       );
     }
-    const stableKey = allocator.call(ctx, 'child', this.name);
+    return allocator.call(ctx, 'child', this.name);
+  }
+
+  private async runDelegatedChild(
+    ctx: Context,
+    message: string,
+    history: Message[] | undefined,
+    joinPolicy: ChildJoinPolicy,
+  ): Promise<{ output: string; toolCalls: AgentResult['toolCalls']; citations?: Citation[] }> {
+    const metadata = ctx.metadata || {};
+    const reserved = takeChildReservation(this);
+    const besideOthers = reserved !== undefined;
+    if (metadata.durable_activation_v1 !== 'true') {
+      const result = await this.run(message, ctx, history, { besideOthers });
+      return { output: result.output, toolCalls: result.toolCalls, citations: result.citations };
+    }
+    const client = (ctx as ContextImpl).getActivationClient?.();
+    if (!client) {
+      throw new ActivationError(
+        ActivationErrorCode.DurabilityUnavailable,
+        'runtime negotiated durable_activation_v1 but no activation client is available',
+      );
+    }
+    const stableKey = reserved?.stableKey ?? this.allocateChildKey(ctx);
     const request = await childActivationRequestFromContext(ctx, {
       childName: this.name,
       stableKey,
@@ -771,7 +845,9 @@ export class Agent {
       }
       const admitted = decision;
       return runWithActivation(admitted, async () => {
-        const result = await this.run(message, ctx, history, { managedActivationId: admitted.activationId });
+        const result = await this.run(message, ctx, history, {
+          managedActivationId: admitted.activationId, besideOthers,
+        });
         const child: { output: string; toolCalls: AgentResult['toolCalls']; citations?: Citation[] } = {
           output: result.output,
           toolCalls: result.toolCalls,
@@ -1482,37 +1558,41 @@ export class Agent {
     return resolved.hasValue ? this.agentResultFromCallback(resolved.value, ctx) : result;
   }
 
-  private async invokeToolWithCallbacks(
-    toolCtx: ToolCallbackContext,
-  ): Promise<any> {
-    if (this.callbacks.beforeTool) {
-      const raw = await this.callbacks.beforeTool(toolCtx, toolCtx.toolCall);
-      const resolved = this.callbackValue(raw);
-      if (resolved.hasValue) {
-        return resolved.value;
-      }
+  /**
+   * Run `beforeTool` for one tool call. Calls that run together are all
+   * prepared first, one at a time in the order the model made them:
+   * `beforeTool` can make durable calls of its own, which a replay matches by
+   * their order. Returns the callback's answer, or undefined to run the tool.
+   */
+  private async prepareToolCall(toolCtx: ToolCallbackContext): Promise<{ result: any } | undefined> {
+    if (!this.callbacks.beforeTool) return undefined;
+    const raw = await this.callbacks.beforeTool(toolCtx, toolCtx.toolCall);
+    const resolved = this.callbackValue(raw);
+    return resolved.hasValue ? { result: resolved.value } : undefined;
+  }
+
+  private async finishToolCall(toolCtx: ToolCallbackContext, result: any): Promise<any> {
+    if (!this.callbacks.afterTool) return result;
+    const raw = await this.callbacks.afterTool(toolCtx, toolCtx.toolCall, result);
+    const resolved = this.callbackValue(raw);
+    return resolved.hasValue ? resolved.value : result;
+  }
+
+  /**
+   * Have the calls among `runs` that run an agent take their record keys now,
+   * in call order, whichever of them starts first.
+   */
+  private reserveChildren(ctx: Context, runs: ToolCallRun[]): void {
+    const metadata = ctx.metadata ?? {};
+    const recorded = metadata.durable_activation_v1 === 'true'
+      && !!(ctx as ContextImpl).getActivationClient?.();
+    for (const run of runs) {
+      const { start, child } = run;
+      // A child the call can't start takes no key, as when it runs alone.
+      if (!start || !child || child.args == null) continue;
+      const stableKey = recorded ? (child.agent as Agent).allocateChildKey(ctx) : undefined;
+      run.start = () => withChildReservation(child.agent, stableKey, start);
     }
-
-    if (!toolCtx.tool) {
-      throw new Error(`Tool '${toolCtx.toolName}' not found`);
-    }
-
-    let result = await toolCtx.tool.invoke(
-      toolCtx.context,
-      toolCtx.args,
-      toolCtx.providerToolCallId,
-      { toolCallId: toolCtx.toolCallId, iteration: toolCtx.iteration },
-    );
-
-    if (this.callbacks.afterTool) {
-      const raw = await this.callbacks.afterTool(toolCtx, toolCtx.toolCall, result);
-      const resolved = this.callbackValue(raw);
-      if (resolved.hasValue) {
-        result = resolved.value;
-      }
-    }
-
-    return result;
   }
 
   /**
@@ -1539,7 +1619,8 @@ export class Agent {
     const depth = parent ? parent.depth + 1 : 0;
     if (depth > maxDepth) throw new HandoffDepthExceededError(maxDepth);
     const cancellation = combineSignals(parent?.signal, context?.signal, options.signal);
-    const scope: AgentRunScope = { depth, maxDepth, signal: cancellation.signal, managedActivationId: options.managedActivationId };
+    const scope: AgentRunScope = { depth, maxDepth, signal: cancellation.signal, managedActivationId: options.managedActivationId,
+      besideOthers: options.besideOthers || parent?.besideOthers };
     const iterator = this.streamLoop(userMessage, context, history);
     const source: AsyncIterable<AgentEvent | AgentResult> = {
       [Symbol.asyncIterator]: () => ({
@@ -1579,15 +1660,29 @@ export class Agent {
       `run-${Date.now()}`,
       0,
       this.name,
+      // Inside another run, a tool's model calls are recorded in that run.
+      { runsOnce: !getCurrentContext()?.executionContext && !currentCaller() },
     );
-    const signal = agentRuns.getStore()?.signal ?? baseContext.signal;
+    // Closing the run early stops the tool calls still running.
+    const closing = new AbortController();
+    const cancellation = combineSignals(agentRuns.getStore()?.signal ?? baseContext.signal, closing.signal);
+    const signal = cancellation.signal;
+    const sandbox = this.sandbox;
     const ctx = new Proxy(baseContext, { get(target, key) {
       if (key === 'signal') return signal;
+      if (key === 'sandbox' && sandbox) return sandbox;
       const value = Reflect.get(target, key, target);
-      return typeof value === 'function' ? value.bind(target) : value;
+      if (typeof value !== 'function') return value;
+      // The base context waits on its own signal, which closing doesn't abort.
+      if (key === 'sleep') {
+        return (durationMs: number, name?: string, stop = signal) =>
+          abortable(() => value.call(target, durationMs, name, stop), stop);
+      }
+      return value.bind(target);
     } });
-    if (this.sandbox) {
-      (ctx as any).sandbox = this.sandbox;
+    // The base context is shared with the calls running beside this agent.
+    if (sandbox && !agentRuns.getStore()?.besideOthers) {
+      (ctx as any).sandbox = sandbox;
     }
 
     // Stash conversation on context for handoff history passing
@@ -1722,141 +1817,216 @@ export class Agent {
             error: string | null;
           }> = [];
 
-          for (const tc of localToolCalls) {
-            const tcId = randomUUID();
-            const toolName = tc.name;
-            const toolArgsStr = tc.arguments;
+          // Callbacks record their work by order. With both kinds, calls that
+          // run together would change it, for a run begun on a version before
+          // or under another limit.
+          const limit = this.callbacks.beforeTool && this.callbacks.afterTool && replaysByPosition(ctx)
+            ? 1 : this.maxParallelTools;
+          for (const group of groupToolCalls(localToolCalls, this.tools, ctx, limit)) {
+            // A group's calls run together. Each is announced and prepared in
+            // the order the model made them.
+            const runs: ToolCallRun[] = [];
+            const callbackContexts = new Map<ToolCallRun, ToolCallbackContext>();
+            for (const { index, call: tc } of group) {
+              const tool = this.tools.get(tc.name);
+              const run: ToolCallRun = {
+                index,
+                call: tc,
+                tool,
+                correlationId: randomUUID(),
+                // A durable tool activation is journaled by the runtime as the
+                // `tool_call.*` record; only non-durable tools get SDK lifecycle.
+                journaled: tool?.usesDurableActivation(ctx) ?? false,
+              };
+              runs.push(run);
 
-            allToolCalls.push({
-              name: toolName,
-              arguments: toolArgsStr,
-              iteration: iteration + 1,
-              id: tc.id,
-            });
+              allToolCalls.push({
+                name: tc.name,
+                arguments: tc.arguments,
+                iteration: iteration + 1,
+                id: tc.id,
+              });
 
-            // A durable tool activation is journaled by the runtime as the
-            // `tool_call.*` record; only non-durable tools get SDK lifecycle.
-            const tool = this.tools.get(toolName);
-            const journaled = tool?.usesDurableActivation(ctx) ?? false;
+              // ── ToolCallStarted ──
+              if (!run.journaled) yield toolCallStarted(run.correlationId, iterCorrelationId, {
+                toolName: tc.name,
+                toolCallId: run.correlationId,
+                inputData: { arguments: tc.arguments },
+              });
+              ctx.logger?.info(`Calling tool ${tc.name}`, { arguments: tc.arguments });
 
-            // ── ToolCallStarted ──
-            if (!journaled) yield toolCallStarted(tcId, iterCorrelationId, {
-              toolName,
-              toolCallId: tcId,
-              inputData: { arguments: toolArgsStr },
-            });
-            ctx.logger?.info(`Calling tool ${toolName}`, { arguments: toolArgsStr });
-
-            try {
-              const toolArgs = JSON.parse(toolArgsStr);
-              if (!tool) {
-                yield toolCallFailed(tcId, iterCorrelationId, {
-                  toolName,
-                  toolCallId: tcId,
-                  error: `Tool '${toolName}' not found`,
-                });
-                toolResults.push({
-                  tool: toolName,
-                  toolCallId: tc.id || tcId,
-                  result: null,
-                  error: `Tool '${toolName}' not found`,
-                });
-                continue;
-              }
-
-              const result = await abortable(() => runWithDisplayParent(iterCorrelationId, () =>
-                this.invokeToolWithCallbacks({
+              try {
+                const args = JSON.parse(tc.arguments);
+                if (!tool) continue;
+                const toolCtx: ToolCallbackContext = {
                   agent: this,
                   context: ctx,
                   iteration: iteration + 1,
-                  toolName,
-                  toolCallId: tc.id || tcId,
+                  toolName: tc.name,
+                  toolCallId: tc.id || run.correlationId,
                   providerToolCallId: tc.id || undefined,
-                  toolCall: { ...tc, id: tc.id || tcId },
-                  args: toolArgs,
+                  toolCall: { ...tc, id: tc.id || run.correlationId },
+                  args,
                   tool,
-                }),
-              ), ctx.signal);
-
-              // ── Handoff detection ──
-              if (result && typeof result === 'object' && (result as any)._handoff) {
-                if (!journaled) yield toolCallCompleted(tcId, iterCorrelationId, {
-                  toolName,
-                  toolCallId: tcId,
-                  outputData: { result: (result as any).output ?? null, handoff: true },
-                });
-
-                completedIterations = iteration + 1;
-                let handoffResult: AgentResult = {
-                  output: (result as any).output,
-                  toolCalls: [...allToolCalls, ...((result as any).tool_calls || [])],
-                  context: ctx,
-                  citations: normalizeCitations([...allCitations, ...((result as any).citations || [])]),
-                  handoffTo: (result as any).to_agent,
-                  handoffMetadata: result as Record<string, any>,
                 };
-                handoffResult = await this.runAfterAgentCallback(ctx, userMessage, history, handoffResult);
-
-                // The delegated child and transfer tool are settled, so the
-                // router iteration must terminate before the router agent.
-                yield iterationCompleted(iterCorrelationId, agentCorrelationId, {
-                  iteration: iteration + 1,
-                  hasToolCalls: true,
-                  toolCallsCount: localToolCalls.length,
-                });
-
-                // ── AgentCompleted (with handoff) ──
-                if (!managed) yield agentCompleted(this.name, agentCorrelationId, {
-                  iterations: completedIterations,
-                  toolCallsCount: allToolCalls.length,
-                  handoffTo: handoffResult.handoffTo,
-                  outputLength: handoffResult.output.length,
-                  output: handoffResult.output,
-                  toolCalls: handoffResult.toolCalls,
-                });
-
-                yield handoffResult;
-                return;
+                run.outcome = await abortable(
+                  () => runWithDisplayParent(iterCorrelationId, () => this.prepareToolCall(toolCtx)),
+                  ctx.signal,
+                );
+                if (run.outcome) continue;
+                callbackContexts.set(run, toolCtx);
+                if (tool.wrappedAgent) run.child = { agent: tool.wrappedAgent, args: toolCtx.args };
+                run.start = () => tool.invoke(
+                  ctx,
+                  toolCtx.args,
+                  toolCtx.providerToolCallId,
+                  { toolCallId: toolCtx.toolCallId, iteration: toolCtx.iteration },
+                );
+              } catch (error) {
+                // None of the group has started, and none may: a pause that
+                // was sent has given up the lease their records need.
+                if (stopsTheRun(error, signal)) throw error;
+                run.outcome = { error };
               }
-
-              const resultText = JSON.stringify(result);
-              if (!journaled) yield toolCallCompleted(tcId, iterCorrelationId, {
-                toolName,
-                toolCallId: tcId,
-                outputData: { result: resultText },
-              });
-              ctx.logger?.info(`Tool ${toolName} completed`);
-              toolResults.push({
-                tool: toolName,
-                toolCallId: tc.id || tcId,
-                result: resultText,
-                error: null,
-              });
-            } catch (error) {
-              // HITL: WaitingForUserInputError must propagate to pause the
-              // workflow — do NOT treat it as a tool failure or the LLM will
-              // retry the tool in the next iteration.
-              if (agentRuns.getStore()?.signal?.aborted || ['WaitingForUserInputError', 'SuspensionRequestedError', 'DurableSleepSuspensionError', 'MaxIterationsExceededError', 'HandoffDepthExceededError', 'ActivationError'].includes((error as any)?.name)) {
-                throw error;
-              }
-              // The tool had to pause for a person and could not. Fail the
-              // run: handed to the model as a tool error, the model carries
-              // on as if the person had been asked.
-              if (error instanceof ToolCannotPauseError) {
-                throw error;
-              }
-              if (!journaled) yield toolCallFailed(tcId, iterCorrelationId, {
-                toolName,
-                toolCallId: tcId,
-                error: String(error),
-              });
-              toolResults.push({
-                tool: toolName,
-                toolCallId: tc.id || tcId,
-                result: null,
-                error: String(error),
-              });
             }
+            if (runs.length > 1) this.reserveChildren(ctx, runs);
+            // A callback that pauses the run waits for the calls beside it.
+            // They count from here: a record begins a while later.
+            const client = runs.length > 1 ? (ctx as ContextImpl).getActivationClient?.() : undefined;
+            for (const run of runs) {
+              const { start } = run;
+              if (!start) continue;
+              const release = client?.track(ctx.runId);
+              run.start = async () => {
+                try {
+                  return await abortable(() => runWithDisplayParent(iterCorrelationId, start), ctx.signal);
+                } finally {
+                  release?.();
+                }
+              };
+            }
+
+            // Calls that stop the run, by index. The others finish first:
+            // their work is under way, and only a finished call is recorded.
+            const stops = new Map<number, unknown>();
+            let settled = 0;
+            try {
+              // `afterTool` runs outside the call's record, so whatever it
+              // records is matched by order, as for `beforeTool`.
+              for await (const run of finishedToolCalls(runs, !!this.callbacks.afterTool, limit)) {
+                settled++;
+                const { call: tc, tool } = run;
+                const toolName = tc.name;
+                const tcId = run.correlationId;
+                try {
+                  if (run.outcome && 'error' in run.outcome) throw run.outcome.error;
+                  if (!tool) {
+                    yield toolCallFailed(tcId, iterCorrelationId, {
+                      toolName,
+                      toolCallId: tcId,
+                      error: `Tool '${toolName}' not found`,
+                    });
+                    toolResults[run.index] = {
+                      tool: toolName,
+                      toolCallId: tc.id || tcId,
+                      result: null,
+                      error: `Tool '${toolName}' not found`,
+                    };
+                    continue;
+                  }
+
+                  let result = run.outcome?.result;
+                  const toolCtx = callbackContexts.get(run);
+                  if (toolCtx && this.callbacks.afterTool) {
+                    // The run's next attempt goes on in the callback that
+                    // stopped this one. What a later callback recorded now
+                    // would then stand in that callback's place.
+                    if (stops.size > 0) continue;
+                    result = await abortable(
+                      () => runWithDisplayParent(iterCorrelationId, () => this.finishToolCall(toolCtx, result)),
+                      ctx.signal,
+                    );
+                  }
+
+                  // ── Handoff detection ──
+                  if (result && typeof result === 'object' && (result as any)._handoff) {
+                    if (stops.size > 0) break;
+                    if (!run.journaled) yield toolCallCompleted(run.correlationId, iterCorrelationId, {
+                      toolName,
+                      toolCallId: run.correlationId,
+                      outputData: { result: (result as any).output ?? null, handoff: true },
+                    });
+
+                    completedIterations = iteration + 1;
+                    let handoffResult: AgentResult = {
+                      output: (result as any).output,
+                      toolCalls: [...allToolCalls, ...((result as any).tool_calls || [])],
+                      context: ctx,
+                      citations: normalizeCitations([...allCitations, ...((result as any).citations || [])]),
+                      handoffTo: (result as any).to_agent,
+                      handoffMetadata: result as Record<string, any>,
+                    };
+                    handoffResult = await this.runAfterAgentCallback(ctx, userMessage, history, handoffResult);
+
+                    // The delegated child and transfer tool are settled, so the
+                    // router iteration must terminate before the router agent.
+                    yield iterationCompleted(iterCorrelationId, agentCorrelationId, {
+                      iteration: iteration + 1,
+                      hasToolCalls: true,
+                      toolCallsCount: localToolCalls.length,
+                    });
+
+                    // ── AgentCompleted (with handoff) ──
+                    if (!managed) yield agentCompleted(this.name, agentCorrelationId, {
+                      iterations: completedIterations,
+                      toolCallsCount: allToolCalls.length,
+                      handoffTo: handoffResult.handoffTo,
+                      outputLength: handoffResult.output.length,
+                      output: handoffResult.output,
+                      toolCalls: handoffResult.toolCalls,
+                    });
+
+                    yield handoffResult;
+                    return;
+                  }
+
+                  const resultText = JSON.stringify(result);
+                  if (!run.journaled) yield toolCallCompleted(tcId, iterCorrelationId, {
+                    toolName,
+                    toolCallId: tcId,
+                    outputData: { result: resultText },
+                  });
+                  ctx.logger?.info(`Tool ${toolName} completed`);
+                  toolResults[run.index] = {
+                    tool: toolName,
+                    toolCallId: tc.id || tcId,
+                    result: resultText,
+                    error: null,
+                  };
+                } catch (error) {
+                  if (stopsTheRun(error, signal)) {
+                    stops.set(run.index, error);
+                    continue;
+                  }
+                  if (!run.journaled) yield toolCallFailed(tcId, iterCorrelationId, {
+                    toolName,
+                    toolCallId: tcId,
+                    error: String(error),
+                  });
+                  toolResults[run.index] = {
+                    tool: toolName,
+                    toolCallId: tc.id || tcId,
+                    result: null,
+                    error: String(error),
+                  };
+                }
+              }
+            } finally {
+              if (settled < runs.length) {
+                closing.abort(new DOMException('The agent run was closed', 'AbortError'));
+              }
+            }
+            if (stops.size > 0) throw firstStop(stops);
           }
 
           // Keep each result correlated to the provider tool-call ID. The native
@@ -1925,6 +2095,7 @@ export class Agent {
       });
       throw error;
     } finally {
+      cancellation.dispose();
       if (this.sandbox) {
         await this.sandbox.close();
       }

@@ -230,6 +230,8 @@ export class ContextImpl implements Context {
   private _runClock: RunClock;
   /** Caller cancellation, or a never-aborted signal for standalone contexts. */
   readonly signal: AbortSignal;
+  /** @internal Whether no later attempt gets what this context saves. */
+  readonly runsOnce: boolean;
 
   constructor(
     public readonly invocationId: string,
@@ -246,6 +248,8 @@ export class ContextImpl implements Context {
       workerlessYieldBeforeMs?: number;
       activationClient?: ActivationClient;
       signal?: AbortSignal;
+      /** @internal */
+      runsOnce?: boolean;
     }
   ) {
     this.signal = options?.signal ?? new AbortController().signal;
@@ -261,7 +265,10 @@ export class ContextImpl implements Context {
     if (storageType === 'sqlite') {
       const dbPath = options?.dbPath || process.env.AGNT5_DB_PATH || join(process.cwd(), '.agnt5', 'state.db');
       this.storage = new SQLiteStorage(dbPath);
+      // The file outlives the run, and the next one finds its steps by name.
+      this.runsOnce = false;
     } else {
+      this.runsOnce = options?.runsOnce ?? false;
       this.storage = new MemoryStorage(options?.checkpoints);
     }
   }
@@ -421,16 +428,17 @@ export class ContextImpl implements Context {
     return readRunTime(this, this._runClock, this._activationClient);
   }
 
-  async sleep(durationMs: number, _name?: string): Promise<void> {
+  /** `signal` is for an agent, whose run can end before this context's does. */
+  async sleep(durationMs: number, _name?: string, signal: AbortSignal = this.signal): Promise<void> {
     if (this._activationClient || currentActivation()) assertWorkflowWaitBoundary(this);
     validateSleepDuration(durationMs);
-    throwIfAborted(this.signal);
+    throwIfAborted(signal);
     if (durationMs === 0) {
       return;
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await abortable(() => new Promise<void>(resolve => { timer = setTimeout(resolve, durationMs); }), this.signal);
+      await abortable(() => new Promise<void>(resolve => { timer = setTimeout(resolve, durationMs); }), signal);
     } finally { clearTimeout(timer); }
   }
 

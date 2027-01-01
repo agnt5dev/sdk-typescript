@@ -51,6 +51,7 @@ export class StateManager {
   private _scopeId: string;
   private _cache: Record<string, any> | null = null;
   private _loaded = false;
+  private _saves: Promise<void> = Promise.resolve();
 
   constructor(adapter: StateAdapter, scope: string, scopeId: string) {
     this._adapter = adapter;
@@ -62,15 +63,20 @@ export class StateManager {
   private async ensureLoaded(): Promise<void> {
     if (this._loaded) return;
     const data = await this._adapter.load(this._scope, this._scopeId);
+    // Another call made meanwhile, as by a tool of the same model reply, may
+    // have loaded it first and changed it.
+    if (this._loaded) return;
     this._cache = data ?? {};
     this._loaded = true;
   }
 
-  /** Save current state to adapter */
-  private async save(): Promise<void> {
-    if (this._cache) {
-      await this._adapter.save(this._scope, this._scopeId, this._cache);
-    }
+  /** Save current state to adapter, one save at a time so the last one wins. */
+  private save(): Promise<void> {
+    const saved = this._saves.then(async () => {
+      if (this._cache) await this._adapter.save(this._scope, this._scopeId, this._cache);
+    });
+    this._saves = saved.catch(() => {});
+    return saved;
   }
 
   async get<T = any>(key: string, defaultValue?: T): Promise<T | undefined> {
