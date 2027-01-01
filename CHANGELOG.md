@@ -7,6 +7,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.14.1] - 2027-01-01
+
 ### Added
 
 - `client.principal(userId)` (preview) names one of your own users. `connectLink('github', { returnTo })` makes a one-time link where that person connects their account at a provider, and `accounts.list()` lists the accounts they connected, with each one's state and scopes and never a token. Both need an API key with the new `accounts` scope. The link's `url` is a secret for that person, so `console.log` hides it; `JSON.stringify` doesn't.
@@ -29,7 +31,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   - When one call fails, the others finish. An error that stops the run is raised once they have, and the `afterTool` callbacks after it wait for the run's next attempt.
 - **Breaking for misconfigured workers:** a worker whose own settings keep it from recording steps in the runtime refuses `ctx.step`, `ctx.sleep` and `ctx.now` with an `ActivationError` (`DURABILITY_UNAVAILABLE`), which names the setting and the fix. That is a worker with `AGNT5_DURABLE_ACTIVATION_MODE=disabled`, or with an `AGNT5_ACTIVATION_ARTIFACT_SHA256` that isn't a SHA-256 or doesn't match its deployment. Before, it logged a warning and kept steps in memory, so a restart ran finished steps again and started pauses over. Runtimes that offer no durable steps, serverless workflows and local contexts work as before.
 - A run started with `Client` from inside a run names that run as its parent: `run`, `submit`, `stream`, `events` and `batch`, in a worker and in a serverless handler, as the Python SDK does. The Runs page shows it under the run that started it, and a runtime that keeps a dev session's saved data apart gives it the same data. A per-user agent that calls and waits for its own instance is refused at once instead of waiting forever. `parentRunId` and `rootRunId` you pass still win, and so does a `parent_run_id` in a batch's or an item's `metadata`.
-- Update the native worker to SDK Core 0.8.0. A workflow's saved state is read under its run and lease, as it was already written. A finished run's result is kept and sent again while the runtime can't take it, instead of being dropped after about 9 seconds and the run executed again. A run carries on when the worker's session expires, which happens once an hour.
+- Update the native worker to SDK Core 0.8.1. A workflow's saved state is read under its run and lease, as it was already written. A finished run's result is kept and sent again while the runtime can't take it, instead of being dropped after about 9 seconds and the run executed again. A run carries on when the worker's session expires, which happens once an hour.
   - **A model call's trace span no longer carries the system prompt, messages, answer or tool definitions unless you opt in** with `AGNT5_LLM_CAPTURE_CONTENT=true`. It used to, unless that variable was `false` or `0`. The model, token counts, cost and duration are still recorded, and the prompts and answers on a run's page are unchanged.
   - On a worker, Claude models get `reasoningEffort`, and a model keeps its reasoning between the steps of an agent's tool loop, as on edge runtimes. The earlier reasoning counts as input tokens.
   - On a worker, a streamed Claude tool call has its arguments. They were always `{}`.
