@@ -26,6 +26,7 @@ import {
 } from './activation.js';
 import type { ActivationDecision } from './activation.js';
 import { normalizeStepInput } from './step-input.js';
+import { runInWork } from './questions.js';
 import { inWorkflowStep } from './step-scope.js';
 import type { NestedAgent } from './tool-calls.js';
 
@@ -52,6 +53,8 @@ export interface ToolInvokeOptions {
    * turns it off for a top-level tool dispatch, whose run span already is one.
    */
   span?: boolean;
+  /** @internal The agent whose model made the call and reads the result. */
+  agent?: string;
 }
 
 /** Run a tool body inside a `tool.<name>` span. */
@@ -146,6 +149,18 @@ export class Tool<TInput = any, TOutput = any> {
    * Invoke the tool with given arguments
    */
   async invoke(
+    ctx: Context,
+    args: Record<string, any>,
+    stableKey?: string,
+    options?: ToolInvokeOptions,
+  ): Promise<TOutput> {
+    return runInWork(
+      `tool ${this.name}`, args, () => this.invokeAsked(ctx, args, stableKey, options),
+      { agent: options?.agent, forModel: options?.agent !== undefined && this.waitsForUser },
+    );
+  }
+
+  private async invokeAsked(
     ctx: Context,
     args: Record<string, any>,
     stableKey?: string,
@@ -261,8 +276,9 @@ export class Tool<TInput = any, TOutput = any> {
     if (args && Object.keys(args).length > 0) {
       question += `\n\nArguments:\n${JSON.stringify(args, null, 2)}`;
     }
-    // Answers are matched to pauses by position only. Without durable model
-    // replay, an agent resumed after the pause asks the model again and may
+    // The question shows what is approved, but the arguments may hold more
+    // than JSON shows, and a run that paused on an earlier version matches its
+    // answer by position only. Without durable model replay, an agent resumed after the pause asks the model again and may
     // propose another tool or other arguments, so record what the person is
     // asked to approve. The step is keyed by the confirmation's position, not
     // the tool, so on resume it returns the recorded proposal whichever tool
@@ -443,7 +459,8 @@ export function tool<TInput = any, TOutput = any>(
 
     // Otherwise, direct call (positional or no arguments), traced like invoke().
     // It still asks first when the tool needs confirmation.
-    const run = () => traceTool(name, ctx, () => (toolInstance.handler as any)(ctx, ...args));
+    const run = () => runInWork(`tool ${name}`, args, () =>
+      traceTool(name, ctx, () => (toolInstance.handler as any)(ctx, ...args)));
     if (toolInstance.confirmation) {
       // A positional call runs the handler directly, never through a tool
       // activation, so its result is always checkpointed.

@@ -393,6 +393,7 @@ describe('Tool confirmation', () => {
     // Replays what an activation recorded, the way the runtime does on resume.
     const recorded = new Map<string, unknown>();
     const client = {
+      inFlight: () => 0,
       async run(request: BeginActivationRequest, execute: () => Promise<unknown>, options: any) {
         if (recorded.has(request.stableKey)) return { result: recorded.get(request.stableKey), receipt: {} };
         await options.onAdmitted({

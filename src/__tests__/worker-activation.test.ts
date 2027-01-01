@@ -691,7 +691,7 @@ describe('managed worker durable activations', () => {
       pause_index: '0',
     });
     expect(waiting.metadata.pause_reason).toBe('signal');
-    expect(JSON.parse(waiting.metadata.step_events)).toEqual({ 0: 'approve' });
+    expect(JSON.parse(waiting.metadata.step_events)).toMatchObject({ 0: 'approve' });
   });
 
   it('propagates execution authority to lifecycle records without leaking secrets', async () => {

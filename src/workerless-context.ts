@@ -3,6 +3,7 @@ import type { DeclaredStep } from './step.js';
 import { ActivationError, ActivationErrorCode } from './errors.js';
 import { SuspensionRequestedError, WaitingForUserInputError } from './errors.js';
 import { approvalRequested, generateCid } from './events.js';
+import { Questions } from './questions.js';
 import { runInWorkflowStep, assertWorkflowWaitBoundary, assertWorkflowStreamsClosed } from './step-scope.js';
 import type { HITLInputType, HITLOption } from './errors.js';
 import { emptyRuntimeContext } from './runtime-context.js';
@@ -52,8 +53,7 @@ export class WorkerlessContext implements Context {
   private readonly emittedEvents: WorkerlessEmittedEvent[] = [];
   private readonly workerlessDeadlineMs?: number;
   private readonly workerlessYieldBeforeMs: number;
-  private pauseIndex = 0;
-  private readonly userResponses = new Map<number, string | null>();
+  private readonly questions = new Questions();
   private readonly signalResponses = new Map<string, unknown>();
   private stepCounter = 0;
   private readonly activationSequences = new Map<string, number>();
@@ -125,7 +125,20 @@ export class WorkerlessContext implements Context {
     options: StepOptions<I> & { input: I },
   ): Promise<T>;
   step<T>(stepName: string, fn: () => T | Promise<T>, options?: StepOptions): Promise<T>;
-  async step<T, I = undefined>(
+  step<T, I = undefined>(
+    stepName: string | DeclaredStep<I, T>,
+    fn?: ((input: I) => T | Promise<T>) | StepOptions<I>,
+    options?: StepOptions<I>,
+  ): Promise<T> {
+    return this.questions.during(() => this.callStep(stepName, fn, options));
+  }
+
+  /** @internal A model call of an agent, which a question beside it must know of. */
+  openCall(): () => void {
+    return this.questions.openCall();
+  }
+
+  private async callStep<T, I>(
     stepName: string | DeclaredStep<I, T>,
     fn?: ((input: I) => T | Promise<T>) | StepOptions<I>,
     options?: StepOptions<I>,
@@ -205,7 +218,11 @@ export class WorkerlessContext implements Context {
     return name;
   }
 
-  async sleep(durationMs: number, name?: string): Promise<void> {
+  sleep(durationMs: number, name?: string): Promise<void> {
+    return this.questions.during(() => this.callSleep(durationMs, name));
+  }
+
+  private async callSleep(durationMs: number, name?: string): Promise<void> {
     assertWorkflowWaitBoundary(this);
     validateSleepDuration(durationMs);
     if (durationMs === 0) {
@@ -235,7 +252,7 @@ export class WorkerlessContext implements Context {
 
   /** @internal The position the next waitForUser call pauses at. */
   nextPauseIndex(): number {
-    return this.pauseIndex;
+    return this.questions.nextPlace;
   }
 
   async waitForUser(
@@ -250,10 +267,12 @@ export class WorkerlessContext implements Context {
   ): Promise<string | null> {
     assertWorkflowWaitBoundary(this);
     if (options?.timeoutMs !== undefined) validateWaitTimeout(options.timeoutMs);
-    const pauseIndex = this.pauseIndex++;
-    if (this.userResponses.has(pauseIndex)) {
-      return this.userResponses.get(pauseIndex)!;
-    }
+    const outcome = await this.questions.ask({ text: question, inputType: options?.inputType, options: options?.options }, {
+      signal: this.signal,
+      deadlineMs: this.workerlessDeadlineMs && this.workerlessDeadlineMs - this.workerlessYieldBeforeMs,
+    });
+    if (outcome.answered) return outcome.answer;
+    const pauseIndex = outcome.number;
 
     const stepName = `wait_for_user_${pauseIndex}`;
     // Returned with the suspension and journaled by the runtime, so the
@@ -277,11 +296,15 @@ export class WorkerlessContext implements Context {
       skippable: options?.skippable,
       checkpointState: this.checkpointSnapshot(),
       stepName,
-      stepEvents: this.stepEventsSnapshot(),
+      stepEvents: this.questions.saved(),
     });
   }
 
-  async waitForSignal<T = unknown>(signalName: string, name?: string, options?: { timeoutMs?: number }): Promise<T> {
+  waitForSignal<T = unknown>(signalName: string, name?: string, options?: { timeoutMs?: number }): Promise<T> {
+    return this.questions.during(() => this.awaitSignal<T>(signalName, name, options));
+  }
+
+  private async awaitSignal<T>(signalName: string, name?: string, options?: { timeoutMs?: number }): Promise<T> {
     assertWorkflowWaitBoundary(this);
     if (options?.timeoutMs !== undefined) validateWaitTimeout(options.timeoutMs);
     const waitingStep = name || signalName;
@@ -327,13 +350,7 @@ export class WorkerlessContext implements Context {
     const stepEventsStr = metadata.step_events;
     if (stepEventsStr) {
       try {
-        const parsed = JSON.parse(stepEventsStr) as Record<string, string | null>;
-        for (const [idxStr, value] of Object.entries(parsed)) {
-          const idx = Number.parseInt(idxStr, 10);
-          if (!Number.isNaN(idx)) {
-            this.userResponses.set(idx, value);
-          }
-        }
+        this.questions.load(JSON.parse(stepEventsStr) as Record<string, unknown>);
       } catch {
         // Ignore corrupt replay metadata; the current response below may still apply.
       }
@@ -343,7 +360,7 @@ export class WorkerlessContext implements Context {
     if (userResponse !== undefined) {
       const pauseIndex = Number.parseInt(metadata.pause_index ?? '0', 10);
       if (!Number.isNaN(pauseIndex)) {
-        this.userResponses.set(pauseIndex, decodeUserResponse(userResponse, metadata.input_type));
+        this.questions.answers.set(pauseIndex, decodeUserResponse(userResponse, metadata.input_type));
       }
     }
 
@@ -358,14 +375,7 @@ export class WorkerlessContext implements Context {
   }
 
   private stepEventsSnapshot(): Record<string, string | null> | undefined {
-    if (this.userResponses.size === 0) {
-      return undefined;
-    }
-    const stepEvents: Record<string, string | null> = {};
-    for (const [idx, value] of this.userResponses.entries()) {
-      stepEvents[String(idx)] = value;
-    }
-    return stepEvents;
+    return this.questions.answers.size > 0 ? this.questions.saved() : undefined;
   }
 
   get logger(): Logger {

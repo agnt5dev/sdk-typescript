@@ -1,0 +1,391 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Agent } from '../agent.js';
+import { ContextImpl } from '../context.js';
+import { AskUserTool, RequestApprovalTool, tool, ToolRegistry } from '../tool.js';
+import { WorkflowRegistry } from '../workflow.js';
+import { QuestionRun, wait } from './question-run.js';
+import type { Body, Mode } from './question-run.js';
+
+const MODES: Mode[] = ['pull', 'push', 'serverless'];
+const to = (question: string) => `answer to ${question}`;
+
+beforeEach(() => {
+  ToolRegistry.clear();
+  WorkflowRegistry.clear();
+  for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) vi.spyOn(console, method).mockImplementation(() => {});
+});
+afterEach(() => { vi.restoreAllMocks(); });
+
+/** A branch that does a step, which takes `ms` the first time, and then asks. */
+const branch = (ctx: any, name: string, ms: number, question: string) =>
+  ctx.step(name, () => wait(ms)).then(() => ctx.waitForUser(question));
+
+/** An agent's own model, which is called again after each pause. `reply` gets what its tools returned. */
+function agent(name: string, tools: any[], reply: (results: string[]) => any): Agent {
+  return new Agent({
+    name, instructions: 'Ask.', tools,
+    model: {
+      generate: async (request: any) => {
+        const answer = reply(request.messages.filter((message: any) => message.toolCallId).map((message: any) => message.content));
+        return typeof answer === 'string'
+          ? { text: answer, finishReason: 'stop' }
+          : { text: '', finishReason: 'tool_calls', toolCalls: answer.map((call: any, index: number) => ({
+            id: `call-${index}-${Math.random()}`, name: call[0], arguments: JSON.stringify(call[1]),
+          })) };
+      },
+    } as any,
+  });
+}
+
+/** What a version that kept no questions leaves on the run row: only the answers by number. */
+function keepOnlyAnswers(run: QuestionRun): void {
+  const saved = JSON.parse(run.row.step_events ?? '{}');
+  run.row.step_events = JSON.stringify(Object.fromEntries(Object.entries(saved).filter(([key]) => /^\d/.test(key))));
+}
+
+describe.each(MODES)('whose answer it is, %s', mode => {
+  const start = (body: Body) => new QuestionRun(body, mode);
+
+  it('gives each of two parallel branches the answer to its own question', async () => {
+    const run = start(ctx => Promise.all([
+      branch(ctx, 'refund', 80, 'Refund order 1?'),
+      branch(ctx, 'delete', 5, 'Delete account 2?'),
+    ]));
+
+    expect(await run.output()).toEqual([to('Refund order 1?'), to('Delete account 2?')]);
+    expect([...run.questions].sort()).toEqual(['Delete account 2?', 'Refund order 1?']);
+  });
+
+  it('asks a question that took the place of a skipped one', async () => {
+    let skip = false;
+    const run = start(async ctx => {
+      const page = skip ? 'skipped' : await ctx.waitForUser('Page 0 ok?');
+      skip = true;
+      await ctx.sleep(10);
+      return [page, await ctx.waitForUser('Refund 500?')];
+    });
+
+    expect(await run.output()).toEqual(['skipped', to('Refund 500?')]);
+    expect(run.questions).toEqual(['Page 0 ok?', 'Refund 500?']);
+  });
+
+  it('asks every question of a loop that goes on where it was', async () => {
+    let next = 0;
+    const answers: unknown[] = [];
+    const run = start(async ctx => {
+      while (next < 4) {
+        answers[next] = await ctx.waitForUser(`Page ${next} ok?`);
+        next += 1;
+        await ctx.sleep(5, `after page ${next}`);
+      }
+      return answers;
+    });
+
+    const pages = [0, 1, 2, 3].map(page => `Page ${page} ok?`);
+    expect(await run.output()).toEqual(pages.map(to));
+    expect(run.questions).toEqual(pages);
+  });
+
+  it.each([[5, 50, 100], [100, 50, 5], [50, 100, 5], [5, 100, 50]])(
+    'keeps three parallel branches apart when their steps take %i, %i and %i ms', async (a, b, c) => {
+      const run = start(ctx => Promise.all([
+        branch(ctx, 'a', a, 'Approve A?'), branch(ctx, 'b', b, 'Approve B?'), branch(ctx, 'c', c, 'Approve C?'),
+      ]));
+
+      expect(await run.output()).toEqual(['Approve A?', 'Approve B?', 'Approve C?'].map(to));
+      expect([...run.questions].sort()).toEqual(['Approve A?', 'Approve B?', 'Approve C?']);
+    });
+
+  it('keeps branches apart that ask in another order in every pass', async () => {
+    const run = start(async (ctx, pass) => {
+      const names = ['A', 'B', 'C'];
+      const turned = names.map((_, index) => names[(index + pass) % 3]);
+      const answers = Object.fromEntries(await Promise.all(
+        turned.map(async name => [name, await ctx.waitForUser(`Approve ${name}?`)]),
+      ));
+      return names.map(name => answers[name]);
+    });
+
+    expect(await run.output()).toEqual(['Approve A?', 'Approve B?', 'Approve C?'].map(to));
+    expect(run.questions).toHaveLength(3);
+  });
+
+  it('goes on with two loops side by side that keep where they were', async () => {
+    const next: Record<string, number> = { left: 0, right: 0 };
+    const answers: Record<string, unknown> = {};
+    const loop = async (ctx: any, name: string) => {
+      while (next[name] < 3) {
+        const question = `${name} ${next[name]}?`;
+        answers[question] = await ctx.waitForUser(question);
+        next[name] += 1;
+      }
+    };
+    const run = start(async ctx => {
+      await ctx.waitForUser('Start?');
+      await Promise.all([loop(ctx, 'left'), loop(ctx, 'right')]);
+      return answers;
+    });
+
+    const output = await run.output();
+
+    expect(Object.keys(output)).toHaveLength(6);
+    for (const [question, answer] of Object.entries(output)) expect(answer).toBe(to(question));
+    expect(new Set(run.questions).size).toBe(7);
+  });
+
+  it('asks the questions of a plain workflow as before, with the same numbers', async () => {
+    const run = start(async ctx => {
+      const plan = await ctx.waitForUser('Plan ok?', { inputType: 'approval' });
+      await ctx.step('draft', () => 'draft');
+      const text = await ctx.waitForUser('Text ok?');
+      await ctx.sleep(5);
+      return [plan, text, await ctx.waitForUser('Send it?')];
+    });
+
+    expect(await run.output()).toEqual(['Plan ok?', 'Text ok?', 'Send it?'].map(to));
+    expect(run.asked.map(asked => [asked.question, asked.number, asked.stepName])).toEqual([
+      ['Plan ok?', 0, 'wait_for_user_0'], ['Text ok?', 1, 'wait_for_user_1'], ['Send it?', 2, 'wait_for_user_2'],
+    ]);
+  });
+
+  it('asks the same text again where the workflow asks it again', async () => {
+    let count = 0;
+    const run = start(async ctx => [await ctx.waitForUser('Continue?'), await ctx.waitForUser('Continue?')]);
+    run.answer = () => `answer ${++count}`;
+
+    expect(await run.output()).toEqual(['answer 1', 'answer 2']);
+  });
+
+  it('asks a question with a time in it once more, and then goes on', async () => {
+    const run = start(async (ctx, pass) => {
+      const first = await ctx.waitForUser(`Pay 20 EUR at 12:0${pass}?`);
+      return [first, await ctx.waitForUser('Send the receipt?')];
+    });
+
+    expect(await run.output()).toEqual([to('Pay 20 EUR at 12:02?'), to('Send the receipt?')]);
+    expect(run.questions).toEqual(['Pay 20 EUR at 12:01?', 'Pay 20 EUR at 12:02?', 'Send the receipt?']);
+    expect(run.numbers).toEqual([0, 1_000_000, 1]);
+  });
+
+  it.each([
+    ['whose words change', async (ctx: any, pass: number) => ctx.waitForUser(`Ask ${['Ann', 'Bob', 'Cid'][pass - 1]} to pay?`)],
+    ['with a time in it beside a step', async (ctx: any, pass: number) => Promise.all([
+      ctx.step('other', () => wait(20)), ctx.waitForUser(`Pay at 12:0${pass}?`),
+    ])],
+  ])('stops, and shows no text, at a question %s', async (_name, body) => {
+    const run = start(body as Body);
+
+    const error = await run.output().then(() => undefined, caught => caught as Error);
+
+    expect(error?.message).toContain('the question at place 0');
+    expect(error?.message).toContain("a text that doesn't change");
+    expect(run.asked).toHaveLength(2);
+    for (const { question } of run.asked) expect(error?.message).not.toContain(question);
+    expect(error?.message).not.toMatch(/answer to|Ann|Bob|Cid|12:0/);
+  });
+
+  it('never uses an old approval for a question with other words', async () => {
+    let skip = false;
+    const run = start(async (ctx, pass) => {
+      if (!skip) await ctx.waitForUser(`Pay at 12:0${pass}?`);
+      skip ||= pass > 2;
+      await ctx.sleep(5);
+      return ctx.waitForUser('Delete everything?');
+    });
+
+    await expect(run.output()).rejects.toThrow('the question at place 0');
+  });
+
+  it('keeps the questions of two tools apart, side by side', async () => {
+    const asks = (name: string, ms: number) => tool(name, { description: name, durable: false }, async (ctx: any) => {
+      await ctx.step(name, () => wait(ms));
+      try {
+        return [name, await ctx.waitForUser('Approve?')];
+      } catch (error: any) {
+        if (error.pauseIndex !== undefined) askers.set(`answer ${error.pauseIndex}`, name);
+        throw error;
+      }
+    });
+    const askers = new Map<string, string>();
+    const first = asks('first', 60) as any;
+    const second = asks('second', 5) as any;
+    const run = start(ctx => Promise.all([first(ctx, {}), second(ctx, {})]));
+    run.answer = asked => `answer ${asked.number}`;
+
+    for (const [name, answer] of await run.output()) expect(askers.get(answer)).toBe(name);
+    expect(run.asked).toHaveLength(2);
+  });
+
+  it('asks for each call of one tool, by what it was called with', async () => {
+    let next = 0;
+    const approve = tool('approve', { description: 'Approve', durable: false },
+      async (ctx: any, _args: any) => ctx.waitForUser('Approve?')) as any;
+    const answers: unknown[] = [];
+    const run = start(async ctx => {
+      while (next < 3) {
+        answers[next] = await approve(ctx, { order: next });
+        next += 1;
+        await ctx.sleep(5, `after ${next}`);
+      }
+      return answers;
+    });
+    let count = 0;
+    run.answer = () => `answer ${++count}`;
+
+    expect(await run.output()).toEqual(['answer 1', 'answer 2', 'answer 3']);
+  });
+
+  it('asks for each of two tool calls of an agent', async () => {
+    for (const name of ['first', 'second']) {
+      tool(name, { description: name, durable: false }, async (ctx: any) => `${name}: ${await ctx.waitForUser('Approve?')}`);
+    }
+    let count = 0;
+    const run = start(async ctx => (await agent('helper', [ToolRegistry.get('first')!, ToolRegistry.get('second')!],
+      results => (results.length === 0 ? [['first', {}], ['second', {}]] : results.join(', '))).run('Go', ctx as any)).output);
+    run.answer = () => `answer ${++count}`;
+
+    expect(await run.output()).toBe('"first: answer 1", "second: answer 2"');
+    expect(run.asked).toHaveLength(2);
+  });
+
+  it('tells an agent what the person was asked when its model words the question anew', async () => {
+    let calls = 0;
+    const run = start(async ctx => (await agent('helper', [new AskUserTool(ctx)], results => (
+      results.length === 0 ? [['ask_user', { question: `Which region, ${['please', 'then', 'now'][calls++ % 3]}?` }]] : results[0]
+    )).run('Go', ctx as any)).output);
+
+    const output = await run.output();
+
+    expect(run.questions).toEqual(['Which region, please?']);
+    expect(JSON.parse(output)).toBe('The user was asked "Which region, please?" and answered "answer to Which region, please?".');
+  });
+
+  it('gives an agent the plain answer when its model asks the same question again', async () => {
+    const run = start(async ctx => (await agent('helper', [new AskUserTool(ctx)], results => (
+      results.length === 0 ? [['ask_user', { question: 'Which region?' }]] : results[0]
+    )).run('Go', ctx as any)).output);
+
+    expect(JSON.parse(await run.output())).toBe(to('Which region?'));
+    expect(run.asked).toHaveLength(1);
+  });
+
+  it('never gives code another approval than the one it asked for', async () => {
+    const actions = ['archive Ann', 'delete Bob', 'delete Cid'];
+    const run = start(async (ctx, pass) =>
+      new RequestApprovalTool(ctx).invoke(ctx as any, { action: actions[pass - 1] }));
+    run.answer = () => 'approve';
+
+    await expect(run.output()).rejects.toThrow('the question at place 0');
+    expect(run.asked).toHaveLength(2);
+  });
+
+  it('runs approved calls of parallel branches at most once, each on its own approval', async () => {
+    const paid: string[] = [];
+    const pay = tool('pay', { description: 'Pay', confirmation: true }, async (_ctx: any, args: any) => {
+      paid.push(args.order);
+      return `paid ${args.order}`;
+    }) as any;
+    const run = start(ctx => Promise.all([['refund', 60], ['bonus', 5]].map(async ([order, ms]) => {
+      await ctx.step(order as string, () => wait(ms as number));
+      return pay(ctx, { order });
+    })));
+    run.answer = asked => (asked.question.includes('refund') ? 'reject' : 'approve');
+
+    const [refund] = await run.output();
+
+    expect(refund).toContain('did not run');
+    expect(paid.filter(order => order === 'refund')).toEqual([]);
+    expect(paid.length).toBeLessThanOrEqual(1);
+  });
+
+  it('goes on with a run that paused on a version that saved no questions', async () => {
+    const run = start(async ctx => [await ctx.waitForUser('Plan ok?'), await ctx.waitForUser('Text ok?'), await ctx.waitForUser('Send it?')]);
+    run.afterPause = pause => { if (pause <= 2) keepOnlyAnswers(run); };
+
+    expect(await run.output()).toEqual(['Plan ok?', 'Text ok?', 'Send it?'].map(to));
+    expect(run.numbers).toEqual([0, 1, 2]);
+  });
+
+  it('leaves answers that an earlier version can read', async () => {
+    let next = 0;
+    const run = start(async ctx => {
+      while (next < 2) {
+        await ctx.waitForUser(`Page ${next} ok?`);
+        next += 1;
+        await ctx.sleep(5, `after ${next}`);
+      }
+      return ctx.waitForUser('Done?');
+    });
+    await run.output();
+
+    const saved = JSON.parse(run.row.step_events);
+    // 0.14.0 reads each key with parseInt and skips what isn't a number.
+    const read = Object.entries(saved).filter(([key]) => !Number.isNaN(Number.parseInt(key, 10)));
+    expect(Object.fromEntries(read)).toEqual({ 0: to('Page 0 ok?'), 1_000_000: to('Page 1 ok?') });
+    for (const value of Object.values(saved)) expect(typeof value).toBe('string');
+  });
+
+  it('saves no question beside the answers, only what it takes to know it again', async () => {
+    const run = start(async ctx => [await ctx.waitForUser('Salary of Ann?'), await ctx.waitForUser('Ok?')]);
+    await run.output();
+
+    expect(run.row.step_events.replace(to('Salary of Ann?'), '')).not.toContain('Salary');
+  });
+});
+
+describe.each(['pull', 'push'] as Mode[])('a worker lost on the way, %s', mode => {
+  it('never mixes up answers, whichever call it is lost at', async () => {
+    const body: Body = ctx => Promise.all([
+      branch(ctx, 'refund', 12, 'Refund order 1?'),
+      branch(ctx, 'delete', 2, 'Delete account 2?'),
+    ]);
+    const whole = new QuestionRun(body, mode);
+    await whole.output();
+    expect(whole.calls).toBeGreaterThan(8);
+
+    for (let loseAt = 0; loseAt < whole.calls; loseAt++) {
+      const run = new QuestionRun(body, mode);
+      run.loseAt = loseAt;
+      expect(await run.output(), `lost at call ${loseAt}`).toEqual([to('Refund order 1?'), to('Delete account 2?')]);
+    }
+  }, 30_000);
+});
+
+describe('a local context', () => {
+  const resume = async (body: (ctx: ContextImpl) => Promise<unknown>) => {
+    const storage = new ContextImpl('invocation', 'run-local', 0, 'test', { storage: 'memory' });
+    const asked: string[] = [];
+    for (let pass = 0; pass < 10; pass++) {
+      const ctx = new ContextImpl('invocation', 'run-local', 0, 'test', { storage: 'memory' });
+      (ctx as any).storage = (storage as any).storage;
+      try {
+        return { output: await body(ctx), asked };
+      } catch (error: any) {
+        if (error.name !== 'WaitingForUserInputError') throw error;
+        asked.push(error.question);
+        await ctx.setUserResponse(error.pauseIndex, `answer ${asked.length}`);
+      }
+    }
+    throw new Error('never ended');
+  };
+
+  it('asks the workflow\'s own question after the same one in a finished step', async () => {
+    const { output, asked } = await resume(async ctx => [
+      await ctx.step('ask', () => ctx.waitForUser('Continue?')), await ctx.waitForUser('Continue?'), await ctx.waitForUser('Continue?'),
+    ]);
+
+    expect(output).toEqual(['answer 1', 'answer 2', 'answer 3']);
+    expect(asked).toHaveLength(3);
+  });
+
+  it('asks the questions of two parallel branches', async () => {
+    let pass = 0;
+    const { output } = await resume(async ctx => {
+      const names = pass++ % 2 ? ['B', 'A'] : ['A', 'B'];
+      const answers = Object.fromEntries(await Promise.all(names.map(async name => [name, await ctx.waitForUser(`${name}?`)])));
+      return [answers.A, answers.B];
+    });
+
+    expect(output).toEqual(['answer 1', 'answer 2']);
+  });
+});

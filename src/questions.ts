@@ -1,0 +1,309 @@
+/**
+ * Which question of a run a person's answer belongs to.
+ *
+ * A resumed run starts its workflow again, and its questions are then asked in
+ * another order when parallel branches finish differently, or when a question
+ * is skipped. So an answer is kept with what was asked, not only with its
+ * number, and is only used for that question.
+ */
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { canonicalActivationValue, sha256 } from './activation.js';
+import { ActivationError, ActivationErrorCode } from './errors.js';
+import type { HITLInputType, HITLOption } from './errors.js';
+import { inWorkflowStep } from './step-scope.js';
+
+/**
+ * The first number of a question that can't have its place as its number.
+ * Versions before this rule give a question the answer with the number of its
+ * place. They never count this far, so after a rollback they can't take the
+ * answer to such a question for another one's.
+ */
+const FIRST_EXTRA_NUMBER = 1_000_000;
+/** How long nothing may happen before the other branches have had their turn. */
+const QUIET_MS = 200;
+
+/** What a question is asked from, when that isn't the workflow's own code. */
+interface Work {
+  /** The steps, agents and tools around the question, outermost first. */
+  names: string[];
+  /** What each of them was called with. */
+  args: string[];
+  /** Only the model of an agent reads the answer. */
+  forModel: boolean;
+}
+
+const works = new AsyncLocalStorage<Work>();
+
+/** Run a tool call or a step that may ask, so its questions are known as its own. */
+export function runInWork<T>(name: string, args: unknown, run: () => T, options: { agent?: string; forModel?: boolean } = {}): T {
+  const outer = works.getStore();
+  let encoded: string;
+  try {
+    encoded = new TextDecoder().decode(canonicalActivationValue(args ?? null));
+  } catch {
+    encoded = 'not JSON';
+  }
+  return works.run({
+    names: [...(outer?.names ?? []), ...(options.agent === undefined ? [] : [`agent ${options.agent}`]), name],
+    args: [...(outer?.args ?? []), encoded],
+    forModel: options.forModel ?? false,
+  }, run);
+}
+
+interface Identity {
+  /** Everything that makes it this question. */
+  digest: string;
+  /** The same with its numbers left out, for a text that holds a time or a count. */
+  shape: string;
+  /** The tool that asks, without what it was called with. */
+  tool: string;
+}
+
+interface Asked extends Identity {
+  place: number;
+  /** Whether another branch was, or may have been, at work while it was asked. */
+  beside: boolean;
+  /** The text, only for a tool whose answer an agent's model reads. */
+  text?: string;
+}
+
+export interface Question {
+  text: string;
+  inputType?: HITLInputType;
+  options?: HITLOption[];
+}
+
+export interface AskOptions {
+  /** The steps and calls that the runtime counts as running. */
+  running?: () => number;
+  /** Runs before the pause: lets the steps beside it finish. */
+  settle?: () => Promise<unknown>;
+  /** Reads the saved answers, where they don't come with the run. */
+  refresh?: (place: number) => Promise<void>;
+  signal?: AbortSignal;
+  /** When the invocation must end, in milliseconds since the epoch. */
+  deadlineMs?: number;
+}
+
+/** The answer, or the number to ask it under. */
+export type Outcome = { answered: true; answer: string | null } | { answered: false; number: number };
+
+async function digestOf(value: unknown): Promise<string> {
+  const bytes = await sha256(new TextEncoder().encode(JSON.stringify(value)));
+  return Array.from(bytes.subarray(0, 16), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+const withoutNumbers = (text: string) =>
+  text.split(/(\s+)/).map(word => (/\d/.test(word) ? '#' : word)).join('');
+
+/** The questions of one run, as one attempt asks them. */
+export class Questions {
+  /** The answers the run has, by number. */
+  readonly answers = new Map<number, string | null>();
+  private readonly asked = new Map<number, Asked>();
+  /** Answers that were used for the very question they were given to, in any attempt. */
+  private readonly ownUsed = new Set<number>();
+  /** Answers used in this attempt. */
+  private readonly used = new Set<number>();
+  /** Numbers given out in this attempt. */
+  private readonly given = new Set<number>();
+  private readonly waiting = new Set<{ beside: boolean }>();
+  private order: Promise<unknown> = Promise.resolve();
+  private places = 0;
+  private openCalls = 0;
+  private changedAt = 0;
+
+  /** The place of the next question: how many this attempt asked before it. */
+  get nextPlace(): number {
+    return this.places;
+  }
+
+  /** The numbers questions were asked under. */
+  numbers(): number[] {
+    return [...this.asked.keys()];
+  }
+
+  /** Read back what {@link saved} gave. */
+  load(saved: Record<string, unknown>): void {
+    for (const [key, value] of Object.entries(saved)) {
+      if (/^q\d+$/.test(key)) this.loadAsked(Number(key.slice(1)), value);
+      else if (/^u\d+$/.test(key)) this.ownUsed.add(Number(key.slice(1)));
+      else {
+        const number = Number.parseInt(key, 10);
+        if (!Number.isNaN(number)) this.answers.set(number, value as string | null);
+      }
+    }
+  }
+
+  private loadAsked(number: number, value: unknown): void {
+    try {
+      const { d, s, w, p, b, t } = JSON.parse(String(value)) as Record<string, any>;
+      if (typeof d !== 'string' || !Number.isSafeInteger(p)) return;
+      this.asked.set(number, { digest: d, shape: s, tool: w, place: p, beside: b !== 0, ...(typeof t === 'string' ? { text: t } : {}) });
+    } catch {
+      // Then the answer counts as one from a version that saved no question.
+    }
+  }
+
+  /**
+   * The answers by number, and beside them what was asked: `q<number>`, and
+   * `u<number>` once the answer was used for that question. Earlier versions
+   * read only the keys that start with a digit.
+   */
+  saved(): Record<string, string | null> {
+    const entries: Record<string, string | null> = {};
+    for (const [number, answer] of this.answers) entries[String(number)] = answer;
+    for (const [number, asked] of this.asked) {
+      if (!this.answers.has(number) && !this.given.has(number)) continue;
+      const { digest: d, shape: s, tool: w, place: p, beside, text: t } = asked;
+      entries[`q${number}`] = JSON.stringify({ d, s, w, p, b: beside ? 1 : 0, ...(t === undefined ? {} : { t }) });
+      if (this.ownUsed.has(number)) entries[`u${number}`] = '1';
+    }
+    return entries;
+  }
+
+  /** Count a step, a pause or a model call as at work until it ends. */
+  async during<T>(run: () => Promise<T>): Promise<T> {
+    const end = this.openCall();
+    try {
+      return await run();
+    } finally {
+      end();
+    }
+  }
+
+  openCall(): () => void {
+    this.openCalls += 1;
+    this.changedAt = Date.now();
+    for (const question of this.waiting) question.beside = true;
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      this.openCalls -= 1;
+      this.changedAt = Date.now();
+    };
+  }
+
+  /** Find the answer to a question, or the number to ask it under. */
+  async ask(question: Question, options: AskOptions = {}): Promise<Outcome> {
+    const place = this.places++;
+    const running = options.running ?? (() => 0);
+    const work = works.getStore();
+    const own = { beside: this.openCalls > 0 || running() > 0 || this.waiting.size > 0 };
+    for (const other of this.waiting) other.beside = true;
+    this.waiting.add(own);
+    this.changedAt = Date.now();
+    try {
+      // One after another, so that questions claim their answers in the order they were asked in.
+      const turn = this.order.then(async () => {
+        await options.refresh?.(place);
+        const identity = await identify(question, work);
+        return { identity, answer: this.claim(identity, place, own) };
+      });
+      this.order = turn.catch(() => {});
+      const { identity, answer } = await turn;
+      if (answer) return answer;
+
+      own.beside ||= running() > 0;
+      await options.settle?.();
+      // Another branch may still have to ask for the answers left at this place.
+      const toTell = () => (work?.forModel ? this.left(place).filter(number => this.asked.get(number)!.text !== undefined
+        && this.asked.get(number)!.tool === identity.tool) : []);
+      if (this.left(place).length > 1 || toTell().length > 0) await this.othersHadTheirTurn(own, running, options);
+
+      const told = toTell().at(-1);
+      if (told !== undefined) {
+        // The model words its question anew when it is called again after the
+        // pause. It is told what was asked, so it can't take the answer for
+        // one to its new words, and the person isn't asked again.
+        this.used.add(told);
+        const answer = this.answers.get(told)!;
+        const reply = answer === null ? 'skipped it' : `answered ${JSON.stringify(answer)}`;
+        return { answered: true, answer: `The user was asked ${JSON.stringify(this.asked.get(told)!.text)} and ${reply}.` };
+      }
+      // The pause saves which answers were used, so let the questions asked
+      // meanwhile take theirs first.
+      for (let order; order !== this.order;) await (order = this.order);
+
+      const left = this.left(place);
+      if (left.length > 1) return this.changing(identity, place, own, left);
+
+      const number = this.newNumber(place);
+      this.given.add(number);
+      this.asked.set(number, { ...identity, place, beside: own.beside, ...(work?.forModel ? { text: question.text } : {}) });
+      return { answered: false, number };
+    } finally {
+      this.waiting.delete(own);
+      this.changedAt = Date.now();
+    }
+  }
+
+  private claim(identity: Identity, place: number, own: { beside: boolean }): Outcome | undefined {
+    let found: number | undefined;
+    if (this.answers.has(place) && !this.asked.has(place) && !this.used.has(place)) {
+      // Saved by a version that kept no question: it goes by its place, as there.
+      found = place;
+      this.asked.set(place, { ...identity, place, beside: own.beside });
+    } else {
+      const same = [...this.answers.keys()].sort((a, b) => a - b)
+        .filter(number => !this.used.has(number) && this.asked.get(number)?.digest === identity.digest);
+      found = same.find(number => this.asked.get(number)!.place === place) ?? same[0];
+    }
+    if (found === undefined) return undefined;
+    this.used.add(found);
+    this.ownUsed.add(found);
+    return { answered: true, answer: this.answers.get(found)! };
+  }
+
+  /** The answers given at a place that no question, in any attempt, was found for. */
+  private left(place: number): number[] {
+    return [...this.answers.keys()].sort((a, b) => a - b).filter(number =>
+      !this.used.has(number) && !this.ownUsed.has(number) && this.asked.get(number)?.place === place);
+  }
+
+  /** The place was asked at least twice, and each time under other words. */
+  private changing(identity: Identity, place: number, own: { beside: boolean }, left: number[]): Outcome {
+    const latest = left.at(-1)!;
+    const alone = !own.beside && [...this.answers.keys()].every(number => this.asked.get(number)?.beside === false);
+    if (alone && this.asked.get(latest)!.shape === identity.shape) {
+      this.used.add(latest);
+      return { answered: true, answer: this.answers.get(latest)! };
+    }
+    throw new ActivationError(
+      ActivationErrorCode.NonDeterministicReplay,
+      `the question at place ${place} of this run isn't one of those already answered at place ${place} ` +
+      `(pause_index ${left.join(' and ')}), so the run can't tell whose answers they are. Give the question a text ` +
+      'that doesn\'t change when the run resumes, without a time, a count or words that differ.',
+    );
+  }
+
+  private newNumber(place: number): number {
+    const free = !this.answers.has(place) && !this.given.has(place)
+      && ![...this.answers.keys()].some(number => this.asked.get(number)?.place === place);
+    return free ? place : Math.max(FIRST_EXTRA_NUMBER - 1, ...this.answers.keys(), ...this.given) + 1;
+  }
+
+  private async othersHadTheirTurn(own: { beside: boolean }, running: () => number, options: AskOptions): Promise<void> {
+    while (true) {
+      options.signal?.throwIfAborted();
+      // A step that asks is open itself, so there is no end to wait for.
+      const busy = running() > 0 || (this.openCalls > 0 && !inWorkflowStep());
+      if (busy) own.beside = true;
+      const now = Date.now();
+      if (!busy && now - this.changedAt >= QUIET_MS) return;
+      if (options.deadlineMs !== undefined && now >= options.deadlineMs) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
+}
+
+async function identify(question: Question, work: Work | undefined): Promise<Identity> {
+  const rest = [question.inputType ?? null, question.options ?? null, work?.names ?? []];
+  const args = work?.args ?? [];
+  return {
+    digest: await digestOf([question.text, ...rest, args]),
+    shape: await digestOf([withoutNumbers(question.text), ...rest, args.map(each => each.replace(/\d+/g, '#'))]),
+    tool: await digestOf(work?.names ?? []),
+  };
+}

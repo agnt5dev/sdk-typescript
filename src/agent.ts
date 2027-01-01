@@ -1741,27 +1741,34 @@ export class Agent {
         // Build tool definitions and call LLM
         const toolDefs = Array.from(this.tools.values()).map(t => t.getSchema());
         let response: GenerateResponse | undefined;
-        if (this.canStreamModel(toolDefs)) {
-          for await (const item of this.streamWithModel(
-            messages,
-            toolDefs,
-            ctx,
-            iterCorrelationId,
-          )) {
-            if (item.kind === 'event') {
-              yield item.event;
-            } else {
-              response = item.response;
+        // This agent may ask once its model answers, so a question that
+        // another branch asks meanwhile isn't asked alone.
+        const modelAnswered = (ctx as ContextImpl).openCall?.();
+        try {
+          if (this.canStreamModel(toolDefs)) {
+            for await (const item of this.streamWithModel(
+              messages,
+              toolDefs,
+              ctx,
+              iterCorrelationId,
+            )) {
+              if (item.kind === 'event') {
+                yield item.event;
+              } else {
+                response = item.response;
+              }
             }
+          } else {
+            response = await runWithDisplayParent(iterCorrelationId, () =>
+              this.generateWithModel(messages, toolDefs, {
+                context: ctx,
+                iteration: iteration + 1,
+                parentCorrelationId: iterCorrelationId,
+              }),
+            );
           }
-        } else {
-          response = await runWithDisplayParent(iterCorrelationId, () =>
-            this.generateWithModel(messages, toolDefs, {
-              context: ctx,
-              iteration: iteration + 1,
-              parentCorrelationId: iterCorrelationId,
-            }),
-          );
+        } finally {
+          modelAnswered?.();
         }
         if (!response) {
           throw new Error(`Model '${this.modelName}' stream completed without a response`);
@@ -1879,7 +1886,7 @@ export class Agent {
                   ctx,
                   toolCtx.args,
                   toolCtx.providerToolCallId,
-                  { toolCallId: toolCtx.toolCallId, iteration: toolCtx.iteration },
+                  { toolCallId: toolCtx.toolCallId, iteration: toolCtx.iteration, agent: this.name },
                 );
                 if (group.length > 1) this.reserveChild(ctx, run);
               } catch (error) {
