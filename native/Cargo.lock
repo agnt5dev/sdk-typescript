@@ -98,6 +98,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http 1.4.2",
+ "libc",
  "log",
  "napi",
  "napi-build",

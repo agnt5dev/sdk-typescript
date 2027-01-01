@@ -39,6 +39,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- A worker stops cleanly on SIGTERM and SIGINT. In an app that listened for neither, the signal froze the process: runs in progress made no progress, were cut off after 25 seconds and ran again elsewhere, and the process stayed until something killed it. An app that did listen kept its runs, but its process never ended by itself. Now the worker takes no new runs, gives the ones in progress up to 25 seconds to finish, and the process ends once `worker.run()` has returned and nothing else in it is running.
+  - A run that needs longer stops before its next step, and goes on in another worker. Steps of a run that the worker had given up kept starting.
+  - A second signal, a second or more after the first, ends the process at once. When the app has a listener of its own, that listener decides.
+  - The worker never ends the process itself. An app that runs more than the worker, such as an HTTP server, goes on after `worker.run()` returns, so close the rest there.
+  - With `@openai/agents` installed, the process no longer exits before its runs are done. A listener that calls `process.exit()` right away still cuts them off.
 - On Node 20 and 22, a worker no longer gets slower with each run that uses steps or calls a function in a workflow. Every such run left something behind that Node then visited for each promise, until the worker restarted.
 - Messages that `ConversationMemory.add` adds at the same time in one process are all kept, and so are keys that `StateManager.set` sets at the same time. One could replace the other, which tool calls that run together make likelier.
 - Calls that overlap on a `Sandbox` with a provider share one instance. Each call made before the first instance had started made its own, and `close()` destroyed only the last. `close()` also destroys an instance that is still starting.

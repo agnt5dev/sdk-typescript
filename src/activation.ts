@@ -997,8 +997,8 @@ export class ActivationClient {
       request.stableKey,
     );
     while (true) {
-      // A begin refuses a cancelled invocation before the body runs; a step
-      // write has no begin, so the check is here.
+      // Checked before each attempt: a step write has no begin, so nothing
+      // else refuses a cancelled invocation before the body runs.
       if (this.invocationSignal?.aborted) {
         throw new ActivationError(ActivationErrorCode.Cancelled, 'step invocation was cancelled', id);
       }
@@ -1333,6 +1333,11 @@ export class ActivationClient {
     admitted?: ActivationDecision,
   ): Promise<ActivationRunResult<T>> {
     while (true) {
+    // The runtime still admits a step of a run this worker gave up, as when it
+    // stops, until the run's lease ends. A body that already ran is settled.
+    if (!admitted && !ran && this.invocationSignal?.aborted) {
+      throw new ActivationError(ActivationErrorCode.Cancelled, 'step invocation was cancelled');
+    }
     const decision = admitted ?? await this.begin(request);
     admitted = undefined;
     if (decision.kind === 'REPLAY') return this.replay(decision, options);
