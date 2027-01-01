@@ -7,7 +7,7 @@ use agnt5_sdk_core::pb::{
     DispatchComponentRequest, DispatchComponentResponse, RuntimeMessage, ServiceMessage,
     TriggerSpec, WorkerSuspension,
 };
-use agnt5_sdk_core::worker::{Worker as CoreWorker, WorkerConfig};
+use agnt5_sdk_core::worker::{ConnectionState, Worker as CoreWorker, WorkerConfig};
 use agnt5_sdk_core::{JournalEventMessage, JournalEventQueue, RuntimeLagReporter};
 
 #[cfg(feature = "durable-activation-v1")]
@@ -224,6 +224,8 @@ mod memory;
 // Sandbox module (WasmSandbox + RemoteSandbox)
 mod sandbox;
 mod step_write_bridge;
+#[cfg(unix)]
+mod stop_signals;
 mod workflow_state;
 
 /// Worker configuration options
@@ -723,6 +725,8 @@ pub struct Worker {
     /// Fire-and-forget callback invoked with a run_id when a CancelExecution
     /// arrives, so JS can abort the matching invocation's AbortController.
     cancel_handler: Arc<StdMutex<Option<ThreadsafeFunction<String, ErrorStrategy::Fatal>>>>,
+    #[cfg(unix)]
+    stop_signals: StdMutex<Option<stop_signals::StopSignals>>,
     /// Dispatches waiting for JS to call resolveResponse()
     pending_responses: PendingResponses,
     /// Journal event queue (Arc-backed, shared with core worker's flush task)
@@ -1290,6 +1294,8 @@ impl Worker {
             core_worker: Arc::new(TokioMutex::new(core_worker)),
             message_handler: Arc::new(StdMutex::new(None)),
             cancel_handler: Arc::new(StdMutex::new(None)),
+            #[cfg(unix)]
+            stop_signals: StdMutex::new(None),
             pending_responses: PendingResponses::default(),
             journal_queue,
             lag_reporter,
@@ -1347,10 +1353,14 @@ impl Worker {
     #[napi]
     pub fn set_message_handler(
         &self,
+        env: Env,
         #[napi(ts_arg_type = "(message: RuntimeMessageData) => void")] callback: JsFunction,
     ) -> Result<()> {
-        let tsfn: ThreadsafeFunction<RuntimeMessageData, ErrorStrategy::Fatal> =
+        let mut tsfn: ThreadsafeFunction<RuntimeMessageData, ErrorStrategy::Fatal> =
             callback.create_threadsafe_function(0, |ctx| Ok(vec![ctx.value]))?;
+        // The promise of run() keeps the process alive while the worker runs.
+        // This callback outlives it, and would do so forever.
+        tsfn.unref(&env)?;
 
         let mut handler = self
             .message_handler
@@ -1366,10 +1376,13 @@ impl Worker {
     #[napi]
     pub fn set_cancel_handler(
         &self,
+        env: Env,
         #[napi(ts_arg_type = "(runId: string) => void")] callback: JsFunction,
     ) -> Result<()> {
-        let tsfn: ThreadsafeFunction<String, ErrorStrategy::Fatal> =
+        let mut tsfn: ThreadsafeFunction<String, ErrorStrategy::Fatal> =
             callback.create_threadsafe_function(0, |ctx| Ok(vec![ctx.value]))?;
+        // As for the message handler: only run() keeps the process alive.
+        tsfn.unref(&env)?;
 
         let mut handler = self
             .cancel_handler
@@ -1531,6 +1544,22 @@ impl Worker {
         Ok(())
     }
 
+    /// Listen for the signals that stop the next run. Called before run(),
+    /// because sdk-core listens only once it has set itself up.
+    #[napi]
+    pub fn hear_stop_signals(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            let signals = within_runtime_if_available(stop_signals::StopSignals::listen)
+                .map_err(|e| Error::from_reason(format!("Failed to hear stop signals: {}", e)))?;
+            *self
+                .stop_signals
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(signals);
+        }
+        Ok(())
+    }
+
     /// Run the worker and connect to platform
     #[napi]
     pub async fn run(&self) -> Result<()> {
@@ -1549,6 +1578,9 @@ impl Worker {
         let worker_id = self.config.worker_id.clone();
         let workflow_state = self.workflow_state.clone();
 
+        let had_a_run = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let got_a_run = had_a_run.clone();
+
         // Create message handler that calls TypeScript callback
         let message_handler =
             move |runtime_msg: RuntimeMessage, slot: flume::Sender<ServiceMessage>| {
@@ -1556,6 +1588,7 @@ impl Worker {
                 let pending_responses = pending_responses.clone();
                 let worker_id = worker_id.clone();
                 let workflow_state = workflow_state.clone();
+                got_a_run.store(true, std::sync::atomic::Ordering::Relaxed);
 
                 async move {
                     use agnt5_sdk_core::pb::runtime_message;
@@ -1674,12 +1707,35 @@ impl Worker {
             });
         }
 
-        worker
-            .run(message_handler)
-            .await
-            .map_err(|e| Error::from_reason(format!("Worker run failed: {}", e)))?;
+        // sdk-core can miss a signal that comes while it starts. Until the
+        // worker has connected or had a run, nothing is left to finish, so the
+        // run ends here. From then on sdk-core hears each signal and drains.
+        let stopped_early = async {
+            #[cfg(unix)]
+            {
+                let signals = self
+                    .stop_signals
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                if let Some(mut signals) = signals {
+                    signals.recv().await;
+                    if !had_a_run.load(std::sync::atomic::Ordering::Relaxed)
+                        && worker.connection_state() != ConnectionState::Connected
+                    {
+                        return;
+                    }
+                }
+            }
+            std::future::pending::<()>().await;
+        };
 
-        Ok(())
+        tokio::select! {
+            result = worker.run(message_handler) => {
+                result.map_err(|e| Error::from_reason(format!("Worker run failed: {}", e)))
+            }
+            () = stopped_early => Ok(()),
+        }
     }
 }
 

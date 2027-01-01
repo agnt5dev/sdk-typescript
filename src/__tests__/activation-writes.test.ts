@@ -858,6 +858,17 @@ describe('step writes', () => {
     expect(transport.writes).toHaveLength(0);
   });
 
+  it('does not begin a step in a cancelled invocation with the classic calls', async () => {
+    const transport = new WriteTransport();
+    const controller = new AbortController();
+    controller.abort();
+    const execute = vi.fn();
+    await expect(new ActivationClient(transport, controller.signal).run(request(), execute, runOptions()))
+      .rejects.toMatchObject({ code: ActivationErrorCode.Cancelled });
+    expect(execute).not.toHaveBeenCalled();
+    expect(transport.beginRequests).toHaveLength(0);
+  });
+
   describe('keeps the classic calls', () => {
     it('without the negotiated mark', async () => {
       const transport = new WriteTransport();

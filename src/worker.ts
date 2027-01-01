@@ -96,6 +96,7 @@ import { Questions } from './questions.js';
 import { runInWorkflowStep, assertWorkflowWaitBoundary, assertWorkflowStreamsClosed } from './step-scope.js';
 import { errorDetails } from './error-details.js';
 import { startEventLoopLagProbe } from './event-loop-lag.js';
+import { listenForStopSignals } from './stop-signals.js';
 import { readRunTime, readRunTimeByName, runCountingReads, RunClock, steadyNowMs } from './run-clock.js';
 
 // Dispatch metadata key set when the session negotiated this capability: the
@@ -2290,7 +2291,9 @@ export class Worker {
   }
 
   /**
-   * Start the worker and connect to platform
+   * Start the worker and connect to platform. Resolves once the worker has
+   * stopped. SIGTERM and SIGINT stop it: it takes no new runs, gives the ones
+   * in progress up to 25 seconds to finish, and leaves the process alone.
    */
   async run(): Promise<void> {
     try {
@@ -2493,10 +2496,15 @@ export class Worker {
       this.nativeWorker.reportRuntimeLag?.(lagMs),
     );
 
+    // In this order: the native handler passes signals on to the one it finds.
+    const stopListening = listenForStopSignals();
+
     // Run the worker (this will block until shutdown)
     try {
+      this.nativeWorker.hearStopSignals?.();
       await this.nativeWorker.run();
     } finally {
+      stopListening();
       stopLagProbe();
     }
     } finally {

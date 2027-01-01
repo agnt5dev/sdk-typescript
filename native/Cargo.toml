@@ -44,6 +44,10 @@ hex = "0.4"
 # Futures and streams
 futures-util = "0.3"
 
+# Put a signal handler back that Node replaced
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = ["wasm-sandbox", "durable-activation-v1"]
 wasm-sandbox = ["agnt5-sdk-core/wasm-sandbox"]

@@ -58,6 +58,21 @@ Imported functions, workflows, tools, and scorers register with the worker.
 Enable `autoRegister` to include agents, or call `worker.registerAgents(...)`. See [`examples/simple-worker.ts`](examples/simple-worker.ts) for a
 complete entrypoint.
 
+## Stopping a worker
+
+SIGTERM and SIGINT (Ctrl+C) stop a worker. It takes no new runs, gives the ones in progress up to 25 seconds to finish, and `worker.run()` returns. Node then ends the process if nothing else is running. A run that needs longer stops before its next step and goes on in another worker. Its own code can watch `ctx.signal` to stop sooner.
+
+- **A second signal** ends the process at once, unless your app listens for it too.
+- **More than a worker in the process:** the SDK never ends your process. Close the rest after `worker.run()`:
+
+  ```typescript
+  await worker.run();
+  server.close();
+  ```
+
+- **Listeners of your own** are called as usual. Don't call `process.exit()` in one: it cuts off the runs in progress. Some packages do that in a listener they add themselves, and the SDK can't prevent it.
+- **Give the process enough time.** The process ends after a step that is running at the 25-second mark, unless your platform kills it first. Kubernetes does that after 30 seconds by default, so raise `terminationGracePeriodSeconds` if your steps are longer than a few seconds.
+
 ## Durable workflows
 
 Use named steps for operations that should be checkpointed and replayed safely:
