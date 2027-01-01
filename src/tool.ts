@@ -22,6 +22,7 @@ import {
   activationRequestFromContext,
   canonicalActivationValue,
   currentActivation,
+  runCall,
   runWithActivation,
 } from './activation.js';
 import type { ActivationDecision } from './activation.js';
@@ -217,12 +218,14 @@ export class Tool<TInput = any, TOutput = any> {
             'tool activation executed without admitted authority',
           );
         }
-        return runWithActivation(decision, () => this.invokeHandler(ctx, toolArgs, options?.span));
+        const admitted = decision;
+        return runWithActivation(admitted, () => this.invokeHandler(ctx, toolArgs, options?.span, admitted));
       }, {
         encodeOutput: encodeCheckpointOutput,
         decodeOutput: value => decodeCheckpointOutput<TOutput>(value),
         latencyMs: () => Date.now() - startMs,
         onAdmitted: admitted => { decision = admitted; },
+        usesRunCall: true,
         failureErrorCode: 'TOOL_FAILED',
         failureRetryable: retryable,
         failureExternalOutcomeCertainty: 'UNKNOWN',
@@ -325,16 +328,20 @@ export class Tool<TInput = any, TOutput = any> {
     ctx: Context,
     args: Record<string, any>,
     span = true,
+    decision?: ActivationDecision,
   ): Promise<TOutput> {
-    if (!span) return this.runHandler(ctx, args);
-    return traceTool(this.name, ctx, () => this.runHandler(ctx, args));
+    if (!span) return this.runHandler(ctx, args, decision);
+    return traceTool(this.name, ctx, () => this.runHandler(ctx, args, decision));
   }
 
-  private async runHandler(ctx: Context, args: Record<string, any>): Promise<TOutput> {
+  private async runHandler(
+    ctx: Context,
+    args: Record<string, any>,
+    decision?: ActivationDecision,
+  ): Promise<TOutput> {
     ctx.logger.debug(`Invoking tool '${this.name}' with args: ${Object.keys(args).join(', ')}`);
 
-    // Execute handler
-    const result = await this.handler(ctx, args);
+    const result = await runCall(decision, () => this.handler(ctx, args));
 
     ctx.logger.debug(`Tool '${this.name}' completed successfully`);
     return result;

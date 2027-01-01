@@ -81,6 +81,7 @@ import {
   NativeActivationTransport,
   OrderedActivationTransport,
   refuseUnrecordedSteps,
+  runCall,
   runWithActivation,
   stableStepKey,
   stepActivationRequest,
@@ -1178,12 +1179,14 @@ class SimpleContext implements Context {
         }
         const admitted = decision;
         return runWithActivation(admitted, () =>
-          this.runWithCorrelation(admitted.activationId, () => this.runStepSpan(stepName, body)));
+          this.runWithCorrelation(admitted.activationId, () =>
+            this.runStepSpan(stepName, () => runCall(admitted, body))));
       }, {
         encodeOutput: encodeCheckpointOutput,
         decodeOutput: value => decodeCheckpointOutput<T>(value),
         latencyMs: () => Date.now() - startMs,
         onAdmitted: admitted => { decision = admitted; },
+        usesRunCall: true,
       });
       this.recordRuntimeResult(stepKey, result);
       return result;

@@ -243,6 +243,12 @@ pub(crate) struct DecisionFields {
     /// The code and inline data of the error an unknown outcome recorded.
     pub error_code: Option<String>,
     pub error_data: Option<Vec<u8>>,
+    /// Whether an attempt the runtime wants to fail may be tried again. Its
+    /// error's text is in `message`.
+    pub fault_retryable: Option<bool>,
+    /// How it is to fail: `timeout` as its own timeout does, and any other
+    /// kind with an error.
+    pub fault_kind: Option<String>,
 }
 
 /// What a begin decided, as TypeScript reads it.
@@ -329,9 +335,12 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
             message: Some("activation is cancelled".to_string()),
             ..DecisionFields::default()
         }),
+        // This worker doesn't ask for a step's evidence back, so there is none
+        // to read here.
         ActivationDecision::UnknownOutcome {
             activation_id,
             receipt,
+            ..
         } => Ok(DecisionFields {
             kind: "UNKNOWN_OUTCOME".to_string(),
             activation_id,
@@ -347,6 +356,22 @@ pub(crate) fn decision_fields(decision: ActivationDecision) -> Result<DecisionFi
                 Some(activation_payload::Value::InlineData(value)) => Some(value),
                 Some(activation_payload::Value::Reference(_)) | None => None,
             },
+            ..DecisionFields::default()
+        }),
+        // Admitted like EXECUTE, but under a kind of its own, so TypeScript
+        // code that doesn't know it refuses it instead of running the call.
+        // A kind this SDK doesn't know is raised as an error, since it must not
+        // run the call either.
+        ActivationDecision::InjectedFault { execution, fault } => Ok(DecisionFields {
+            kind: "INJECTED_FAULT".to_string(),
+            activation_id: execution.activation_id,
+            attempt: execution.attempt,
+            accepted_journal_offset: execution.accepted_journal_offset.to_string(),
+            fence_token: Some(execution.fence_token),
+            message: Some(fault.message),
+            fault_retryable: Some(fault.retryable),
+            fault_kind: Some(fault.kind),
+            ..DecisionFields::default()
         }),
         // A decision this binding doesn't handle yet, such as the tool
         // policy's APPROVAL_REQUIRED and DENIED in newer sdk-core releases.
@@ -491,7 +516,8 @@ pub(crate) fn write_result(reply: ActivationWriteReply) -> Result<WriteResultFie
 mod tests {
     use super::*;
     use agnt5_sdk_core::pb::{
-        ActivationErrorDetail, ActivationUnknownOutcomeReceipt, ActivationWriteResult,
+        ActivationErrorDetail, ActivationInjectedFaultReceipt, ActivationUnknownOutcomeReceipt,
+        ActivationWriteResult,
     };
 
     fn bytes(value: &str) -> Vec<u8> {
@@ -790,6 +816,49 @@ mod tests {
         );
 
         assert!(decided(None).error_data.is_none());
+    }
+
+    #[test]
+    fn a_fault_of_any_kind_reaches_typescript_with_the_attempts_authority() {
+        for kind in ["error", "timeout", "a kind from a newer runtime"] {
+            let response = BeginActivationResponse {
+                outcome: BeginActivationOutcome::InjectedFault as i32,
+                activation_id: "actv1_a".into(),
+                attempt: 2,
+                fence_token: bytes("fence"),
+                accepted_journal_offset: 43,
+                injected_fault: Some(ActivationInjectedFaultReceipt {
+                    fault_id: "fault-1".into(),
+                    kind: kind.into(),
+                    message: "429: rate limited".into(),
+                    retryable: false,
+                }),
+                ..Default::default()
+            };
+            let expected = DecisionFields {
+                kind: "INJECTED_FAULT".into(),
+                activation_id: "actv1_a".into(),
+                attempt: 2,
+                accepted_journal_offset: "43".into(),
+                fence_token: Some(bytes("fence")),
+                message: Some("429: rate limited".into()),
+                fault_retryable: Some(false),
+                fault_kind: Some(kind.into()),
+                ..Default::default()
+            };
+            let begun = decision_fields(activation_decision(response.clone()).unwrap()).unwrap();
+            assert_eq!(begun, expected);
+
+            let written = write_result(ActivationWriteReply::Result(Box::new(
+                ActivationWriteResult {
+                    decision: Some(response),
+                    ..result(ActivationWriteOutcome::Decided)
+                },
+            )))
+            .unwrap();
+            assert_eq!(written.outcome, "DECIDED");
+            assert_eq!(written.decision, Some(expected));
+        }
     }
 
     #[test]
