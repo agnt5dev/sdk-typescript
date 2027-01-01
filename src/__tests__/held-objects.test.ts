@@ -220,6 +220,88 @@ describe('the runs shared with the Python SDK', () => {
   });
 });
 
+describe('steps side by side', () => {
+  /** A step whose code goes on for as long as the test says. */
+  const begin = (worker: Worker, name: string) => {
+    const step = worker.recovery.start(name);
+    let finish = () => {};
+    const ran = step.execute(() => new Promise<void>(resolve => { finish = resolve; }));
+    const end = async () => { finish(); await ran; step.end(); return step.changes; };
+    return { within: <T>(act: () => T): T => { let result!: T; step.within(() => { result = act(); }); return result; }, end };
+  };
+  const marked = (worker: Worker) => Object.keys(worker.recovery.through().late_unless_set ?? {});
+  const clear = (worker: Worker) => worker.recovery.clear(worker.recovery.currentScope());
+
+  it.each<[string, (worker: Worker) => unknown]>([
+    ['the step itself', worker => clear(worker)],
+    ['a step inside it', worker => worker.step('inner', () => clear(worker))],
+    ['a finished step inside it', worker => worker.reach('inner', bytes({ cleared_at: 10, changes: [] }))],
+  ])('record a list that is set after a clear by %s', async (_who, clears) => {
+    const first = new Worker();
+    first.set('rows', ['old']);
+    const [a, b] = [begin(first, 'a'), begin(first, 'b')];
+    a.within(() => first.set('rows', ['one']));
+    await a.within(() => clears(first));
+    a.within(() => first.set('rows', ['two']));
+    const record = await a.end();
+    await b.end();
+    expect(read(record).changes).toEqual([{ key: 'rows', at: expect.any(Number), value: ['two'] }]);
+    const next = new Worker();
+    next.set('rows', ['old']);
+    await next.reach('a', record);
+    expect(next.get('rows')).toEqual(['two']);
+  });
+
+  it("don't record an edit of a list that another one set after the step's clear", async () => {
+    const worker = new Worker();
+    worker.set('rows', ['old']);
+    const [a, b] = [begin(worker, 'a'), begin(worker, 'b')];
+    a.within(() => { worker.set('rows', ['one']); clear(worker); });
+    b.within(() => worker.set('rows', ['b']));
+    a.within(() => worker.get('rows').push('a'));
+    expect(read(await a.end()).changes).toEqual([]);
+    expect(read(await b.end()).changes).toEqual([expect.objectContaining({ key: 'rows', value: ['b', 'a'] })]);
+  });
+
+  it('mark the copy that one of them set, when another that edited the list before ends later', async () => {
+    const worker = new Worker();
+    await worker.step('make', () => worker.set('rows', []));
+    const [a, b] = [begin(worker, 'a'), begin(worker, 'b')];
+    await a.within(() => worker.step('inner', () => worker.get('rows').push('a')));
+    b.within(() => worker.set('rows', [...worker.get('rows'), 'b']));
+    await b.end();
+    await a.end();
+    expect(worker.state.get('rows')).toEqual(['a', 'b']);
+    expect(marked(worker)).toEqual(['rows']);
+  });
+
+  it('mark it when another that had set a text before ends later', async () => {
+    const worker = new Worker();
+    worker.set('rows', ['old']);
+    const [a, b, c] = [begin(worker, 'a'), begin(worker, 'b'), begin(worker, 'c')];
+    a.within(() => worker.set('rows', 'busy'));
+    b.within(() => worker.set('rows', ['b']));
+    c.within(() => worker.set('rows', [...worker.get('rows'), 'c']));
+    expect(await c.end()).toBeUndefined();
+    await b.end();
+    await a.end();
+    expect(marked(worker)).toEqual(['rows']);
+  });
+
+  it("don't mark a list that one of them recorded, when another that edited the one before ends later", async () => {
+    const worker = new Worker();
+    worker.set('rows', ['old']);
+    const [a, b, c] = [begin(worker, 'a'), begin(worker, 'b'), begin(worker, 'c')];
+    await a.within(() => worker.step('inner', () => worker.get('rows').push('a')));
+    b.within(() => worker.set('rows', 'busy'));
+    c.within(() => worker.set('rows', ['c']));
+    await c.end();
+    await b.end();
+    await a.end();
+    expect(marked(worker)).toEqual([]);
+  });
+});
+
 describe('values that only JavaScript has', () => {
   /** What the workflow's own value becomes when the next worker skips a step that edited one like it. */
   const afterSkipping = async (make: () => any, edit: (value: any) => void) => {

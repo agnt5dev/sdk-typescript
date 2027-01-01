@@ -111,6 +111,12 @@ class StepScope {
     return scopes;
   }
 
+  /** The state was cleared, and the record says so. So what the step sets next isn't made of what it found before. */
+  startOver(key: string): void {
+    this.first.delete(key);
+    this.given.delete(key);
+  }
+
   /** Drop what only a running step needs, such as copies of large values. */
   forget(): void {
     for (const each of [this.changes, this.seen, this.first, this.given, this.heldBefore, this.heldSince]) each.clear();
@@ -705,6 +711,7 @@ export class StepStateRecovery {
     for (const each of scope.running()) {
       each.changes.clear();
       each.cleared = clear;
+      for (const key of [...each.first.keys(), ...each.given]) each.startOver(key);
     }
     this.lastChanges.clear();
     this.lastOfAll = clear;
@@ -862,8 +869,11 @@ export class StepStateRecovery {
     // Beside another step, such a value can have the workflow's edits, which it makes again on the next worker.
     const recorded = [...scope.changes].filter(([key, change]) => {
       const leftOut = scope.overlapped && this.isUpdate(scope, key, change);
-      if (leftOut) this.unrecorded.set(key, this.state.get(key));
-      else this.unrecorded.delete(key);
+      // A step beside it can have given the key another value since, and says itself whether it recorded that.
+      if (change.kind === 'value' && this.state.get(key) === change.value) {
+        if (leftOut) this.unrecorded.set(key, change.value);
+        else this.unrecorded.delete(key);
+      }
       return !leftOut;
     });
     if (recorded.length === 0 && !scope.cleared) return undefined;
@@ -883,9 +893,8 @@ export class StepStateRecovery {
 
   /** Whether the step edited the key's value in place, or found a list or object there and left another one. */
   private isUpdate(scope: StepScope, key: string, change: Change): boolean {
-    if (!scope.given.has(key)) return true;
-    const first = scope.first.get(key);
-    return change.kind === 'value' && isContainer(first?.value) && isContainer(change.value);
+    if (change.kind !== 'value') return false;
+    return !scope.given.has(key) || (isContainer(scope.first.get(key)?.value) && isContainer(change.value));
   }
 
   /** Whether `key` still has the value it had when a step recorded here, at `at`, that any key may have changed. */
@@ -972,7 +981,10 @@ export class StepStateRecovery {
       const isLast = this.replaces(this.lastOfAll, clearedAt, step, askedAt);
       for (const key of this.savedParts.keys()) if (this.hasFromSaved(key, clearedAt)) here.add(key);
       const { replaced } = this.replaceAll(clear, step, askedAt, outer, [], here);
-      for (const key of replaced) this.make(key, { kind: 'deleted' });
+      for (const key of replaced) {
+        this.make(key, { kind: 'deleted' });
+        for (const scope of outer) scope.startOver(key);
+      }
       this.takeLateOnes(replaced, clearedAt, step, outer);
       if (isLast) {
         this.allLost = false;
