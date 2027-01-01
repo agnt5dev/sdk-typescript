@@ -1,5 +1,6 @@
 import { runDeclaredStep } from './step.js';
 import type { DeclaredStep } from './step.js';
+import { Questions } from './questions.js';
 import { assertWorkflowWaitBoundary, runInWorkflowStep } from './step-scope.js';
 import type { Context, Logger, StepOptions } from './types.js';
 import type { EventEmitter } from './event-emitter.js';
@@ -37,6 +38,9 @@ import type { ProgressOptions } from './progress.js';
 import { abortable, throwIfAborted } from './cancellation.js';
 import { isControlFlow } from './control-flow.js';
 import { callLabel, nextStepCall, runInsideStep, SavedSteps } from './step-identity.js';
+import type { StepCall } from './step-identity.js';
+import { callsBefore, describeCalls, noteCall, sameCalls } from './branch.js';
+import type { Before, Call } from './branch.js';
 import { readRunTime, RunClock, runNestedCountingReads } from './run-clock.js';
 
 function getNativeLogFn() {
@@ -218,7 +222,10 @@ class MemoryStorage implements StorageBackend {
  */
 export class ContextImpl implements Context {
   private storage: StorageBackend;
-  private _pauseIndex = 0;
+  private readonly _questions = new Questions();
+  private readonly _agentRuns = new Map<string, number>();
+  private _paused = false;
+  private _questionsLoaded = false;
   private _emitter?: EventEmitter;
   private _checkpointSnapshot = new Map<string, any>();
   private _stepCalls = new Map<string, number>();
@@ -323,10 +330,35 @@ export class ContextImpl implements Context {
     options: StepOptions<I> & { input: I },
   ): Promise<T>;
   step<T>(stepName: string, fn: () => T | Promise<T>, options?: StepOptions): Promise<T>;
-  async step<T, I = undefined>(
+  step<T, I = undefined>(
     stepName: string | DeclaredStep<I, T>,
     fn?: ((input: I) => T | Promise<T>) | StepOptions<I>,
     options?: StepOptions<I>,
+  ): Promise<T> {
+    // Both before anything is awaited, while the branch that calls is known.
+    const before = callsBefore(this._questions);
+    const noted = noteCall(this._questions, { label: '' });
+    return this._questions.during(() => this.callStep(stepName, fn, options, before, noted));
+  }
+
+  /** @internal An agent's run, which the steps after it are known by. */
+  noteAgent(name: string): void {
+    const number = this._agentRuns.get(name) ?? 0;
+    this._agentRuns.set(name, number + 1);
+    noteCall(this._questions, { label: JSON.stringify(['agent', name, number]) });
+  }
+
+  /** @internal A model call of an agent, which a question beside it must know of. */
+  openCall(): () => void {
+    return this._questions.openCall();
+  }
+
+  private async callStep<T, I>(
+    stepName: string | DeclaredStep<I, T>,
+    fn: ((input: I) => T | Promise<T>) | StepOptions<I> | undefined,
+    options: StepOptions<I> | undefined,
+    before: Call[],
+    noted: Call,
   ): Promise<T> {
     if (typeof stepName !== 'string') {
       const ordinal = nextActivationOrdinal('step') ?? this._activationStepCounter++;
@@ -375,20 +407,27 @@ export class ContextImpl implements Context {
     // Numbered before anything is awaited, so steps started together keep the
     // order they were called in.
     const next = nextStepCall(this._stepCalls, stepName, options?.key);
+    noted.label = callLabel(next);
     const steps = await (this._savedSteps ??= this.loadSavedSteps());
     const saved = await steps.result(next);
-    if ('key' in saved) return saved.value as T;
+    if ('key' in saved) {
+      await this.checkWhoAsked(next, before);
+      return saved.value as T;
+    }
     const call = saved.runAs;
+    const note = { asked: false, beside: false };
 
     let result: T;
     try {
       result = await runInsideStep(this._stepCalls, call, () =>
-        runNestedCountingReads(`step:${callLabel(call)}`, () => runInWorkflowStep(body), `step:${call.name}`));
+        runNestedCountingReads(`step:${callLabel(call)}`,
+          () => this._questions.insideStep(callLabel(call), async () => runInWorkflowStep(body), note), `step:${call.name}`));
     } catch (error) {
       if (!isControlFlow(error)) await steps.fail(call, error);
       throw error;
     }
     try {
+      if (note.asked) await this.storage.setCheckpoint(this.askedKey(call), { beside: note.beside, ...await describeCalls(before) });
       await steps.record(call, result);
     } catch (error) {
       // JSON can't hold the result, or the storage failed. The workflow sees
@@ -397,6 +436,28 @@ export class ContextImpl implements Context {
       throw error;
     }
     return result;
+  }
+
+  private askedKey(call: StepCall): string {
+    return `asked_step:${callLabel(call)}`;
+  }
+
+  /**
+   * A finished step that asked beside another branch goes only to a call that
+   * comes after the same calls as the one that asked. One after another, steps
+   * keep their order, and an earlier one may be skipped by now.
+   */
+  private async checkWhoAsked(call: StepCall, before: Call[]): Promise<void> {
+    const saved = await this.storage.getCheckpoint(this.askedKey(call)) as Before & { beside: boolean } | undefined;
+    // None when the step asked nothing, or was saved by an earlier version.
+    if (!saved) return;
+    this._questions.askedBefore(saved.beside);
+    if (!saved.beside || sameCalls(saved, await describeCalls(before))) return;
+    throw new ActivationError(
+      ActivationErrorCode.NonDeterministicReplay,
+      `step '${call.name}' asked a question, and now comes after other steps or questions than it did then, so the run ` +
+      "can't tell whose answer its result holds. Give each such step a `key` or a name of its own.",
+    );
   }
 
   private async loadSavedSteps(): Promise<SavedSteps> {
@@ -432,7 +493,11 @@ export class ContextImpl implements Context {
   }
 
   /** `signal` is for an agent, whose run can end before this context's does. */
-  async sleep(durationMs: number, _name?: string, signal: AbortSignal = this.signal): Promise<void> {
+  sleep(durationMs: number, _name?: string, signal: AbortSignal = this.signal): Promise<void> {
+    return this._questions.during(() => this.callSleep(durationMs, signal));
+  }
+
+  private async callSleep(durationMs: number, signal: AbortSignal): Promise<void> {
     if (this._activationClient || currentActivation()) assertWorkflowWaitBoundary(this);
     validateSleepDuration(durationMs);
     throwIfAborted(signal);
@@ -447,7 +512,7 @@ export class ContextImpl implements Context {
 
   /** @internal The position the next waitForUser call pauses at. */
   nextPauseIndex(): number {
-    return this._pauseIndex;
+    return this._questions.nextPlace;
   }
 
   checkpointSnapshot(): Record<string, any> {
@@ -503,15 +568,23 @@ export class ContextImpl implements Context {
     if (options?.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 0)) {
       throw new RangeError('timeoutMs must be a non-negative safe integer');
     }
-    const pauseIndex = this._pauseIndex++;
-    const responseKey = `user_response:${this.runId}:${pauseIndex}`;
+    const call = noteCall(this._questions, {});
+    // Check for a saved response (resume path)
+    const outcome = await this._questions.ask({ text: question, inputType: options?.inputType, options: options?.options }, {
+      running: () => this._activationClient?.inFlight(this.runId) ?? 0,
+      // After a pause, an answer is for the attempt that goes on with the run.
+      refresh: place => (this._paused ? Promise.resolve() : this.loadAnswers(place)),
+      call,
+      signal: this.signal,
+    });
+    if (outcome.answered) return outcome.answer;
+    const pauseIndex = outcome.number;
     const stepName = `wait_for_user_${pauseIndex}`;
-
-    // Check for cached response (resume path)
-    const cached = await this.storage.getCheckpoint(responseKey);
-    if (cached !== undefined) {
-      return cached;
-    }
+    // A branch can still be at work after another one paused the run. Once an
+    // answer came, what it asks must not replace what the next attempt saves.
+    const goesOn = this._paused && await this.answeredSince();
+    this._paused = true;
+    if (!goesOn) await this.storage.setCheckpoint(this.questionsKey, this._questions.saved());
 
     // First call — throw to pause execution
     throw new WaitingForUserInputError({
@@ -526,6 +599,32 @@ export class ContextImpl implements Context {
       // The runtime fails the run with WAIT_TIMEOUT when nobody answers in time.
       timeoutMs: options?.timeoutMs,
     });
+  }
+
+  /** Where this run keeps what it asked. The answers have keys of their own. */
+  private get questionsKey(): string {
+    return `user_questions:${this.runId}`;
+  }
+
+  /** Whether an answer came that this attempt doesn't have. */
+  private async answeredSince(): Promise<boolean> {
+    for (const number of this._questions.numbers()) {
+      if (!this._questions.answers.has(number)
+        && await this.storage.getCheckpoint(`user_response:${this.runId}:${number}`) !== undefined) return true;
+    }
+    return false;
+  }
+
+  private async loadAnswers(place: number): Promise<void> {
+    if (!this._questionsLoaded) {
+      const saved = await this.storage.getCheckpoint(this.questionsKey);
+      if (saved) this._questions.load(saved);
+      this._questionsLoaded = true;
+    }
+    for (const number of new Set([place, ...this._questions.numbers()])) {
+      const answer = await this.storage.getCheckpoint(`user_response:${this.runId}:${number}`);
+      if (answer !== undefined) this._questions.answers.set(number, answer);
+    }
   }
 
   /**

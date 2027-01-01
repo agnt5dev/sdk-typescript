@@ -27,6 +27,8 @@ import {
 } from './activation.js';
 import type { ActivationDecision } from './activation.js';
 import { normalizeStepInput } from './step-input.js';
+import { askForTool, comparable, runInWork } from './questions.js';
+import type { AgentCall } from './questions.js';
 import { inWorkflowStep } from './step-scope.js';
 import type { NestedAgent } from './tool-calls.js';
 
@@ -53,6 +55,8 @@ export interface ToolInvokeOptions {
    * turns it off for a top-level tool dispatch, whose run span already is one.
    */
   span?: boolean;
+  /** @internal The run of the agent whose model made the call and reads the result. */
+  agent?: AgentCall;
 }
 
 /** Run a tool body inside a `tool.<name>` span. */
@@ -147,6 +151,17 @@ export class Tool<TInput = any, TOutput = any> {
    * Invoke the tool with given arguments
    */
   async invoke(
+    ctx: Context,
+    args: Record<string, any>,
+    stableKey?: string,
+    options?: ToolInvokeOptions,
+  ): Promise<TOutput> {
+    return runInWork(
+      `tool ${this.name}`, args, () => this.invokeAsked(ctx, args, stableKey, options), options?.agent,
+    );
+  }
+
+  private async invokeAsked(
     ctx: Context,
     args: Record<string, any>,
     stableKey?: string,
@@ -264,8 +279,9 @@ export class Tool<TInput = any, TOutput = any> {
     if (args && Object.keys(args).length > 0) {
       question += `\n\nArguments:\n${JSON.stringify(args, null, 2)}`;
     }
-    // Answers are matched to pauses by position only. Without durable model
-    // replay, an agent resumed after the pause asks the model again and may
+    // The question shows what is approved, but the arguments may hold more
+    // than JSON shows, and a run that paused on an earlier version matches its
+    // answer by position only. Without durable model replay, an agent resumed after the pause asks the model again and may
     // propose another tool or other arguments, so record what the person is
     // asked to approve. The step is keyed by the confirmation's position, not
     // the tool, so on resume it returns the recorded proposal whichever tool
@@ -281,13 +297,16 @@ export class Tool<TInput = any, TOutput = any> {
     confirmationCounts.set(ctx, ordinal + 1);
     const key = String(ordinal);
     const approvedProposal = await step.call(ctx, 'confirm', () => proposal, { key });
-    const decision = await waitForUser.call(ctx, question, {
+    const { answer: decision, told } = await askForTool(() => waitForUser.call(ctx, question, {
       inputType: 'approval',
       options: [
         { id: 'approve', label: 'Approve' },
         { id: 'reject', label: 'Reject' },
       ],
-    });
+    }), JSON.stringify([this.name, comparable(normalizeStepInput(args))]));
+    // The person decided on a call with other arguments, which the model made
+    // before the pause.
+    if (told) return `${decision} This call is a different one, so it did not run.`;
     // Older Studio versions answer approval pauses with "approved".
     if (typeof decision !== 'string' || !['approve', 'approved'].includes(decision.trim().toLowerCase())) {
       return `The user rejected the call to '${this.name}', so it did not run.`;
@@ -450,7 +469,8 @@ export function tool<TInput = any, TOutput = any>(
 
     // Otherwise, direct call (positional or no arguments), traced like invoke().
     // It still asks first when the tool needs confirmation.
-    const run = () => traceTool(name, ctx, () => (toolInstance.handler as any)(ctx, ...args));
+    const run = () => runInWork(`tool ${name}`, args, () =>
+      traceTool(name, ctx, () => (toolInstance.handler as any)(ctx, ...args)));
     if (toolInstance.confirmation) {
       // A positional call runs the handler directly, never through a tool
       // activation, so its result is always checkpointed.
@@ -552,7 +572,7 @@ export class AskUserTool extends Tool<{ question: string }, string | null> {
       async (_ctx: Context, args: any) => {
         const question = typeof args === 'string' ? args : args.question;
         requirePauseBoundary('ask_user', 'AskUserTool');
-        return wfContext.waitForUser(question, { inputType: 'text' });
+        return (await askForTool(() => wfContext.waitForUser(question, { inputType: 'text' }))).answer;
       },
       {
         inputSchema: {
@@ -603,13 +623,13 @@ export class RequestApprovalTool extends Tool<{ action: string; details?: string
         }
         question += '\n\nDo you approve?';
         requirePauseBoundary('request_approval', 'RequestApprovalTool');
-        return wfContext.waitForUser(question, {
+        return (await askForTool(() => wfContext.waitForUser(question, {
           inputType: 'approval',
           options: [
             { id: 'approve', label: 'Approve' },
             { id: 'reject', label: 'Reject' },
           ],
-        });
+        }))).answer;
       },
       {
         inputSchema: {

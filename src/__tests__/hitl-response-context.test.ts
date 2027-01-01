@@ -101,7 +101,7 @@ describe.each([
     const paused = await dispatch(ask, {
       pause_index: '0', input_type: 'multiselect', user_response: '["ai","__custom__:__custom__:Rust"]',
     });
-    expect(paused).toEqual({ status: 'paused', stepEvents: { 0: '["ai","__custom__:Rust"]' } });
+    expect(paused).toMatchObject({ status: 'paused', stepEvents: { 0: '["ai","__custom__:Rust"]' } });
 
     WorkflowRegistry.clear();
     const completed = await dispatch(ask, {

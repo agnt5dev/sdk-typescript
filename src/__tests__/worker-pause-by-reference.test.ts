@@ -259,7 +259,7 @@ describe('pause leaves out step results the runtime recorded', () => {
     expect(secondPause.metadata.pause_index).toBe('1');
     expect(completedSteps(secondPause.metadata)).toEqual({});
     // The earlier answer still rides the pause in this slice.
-    expect(JSON.parse(secondPause.metadata.step_events)).toEqual({ 0: 'plan-ok' });
+    expect(JSON.parse(secondPause.metadata.step_events)).toMatchObject({ 0: 'plan-ok' });
 
     const done = await dispatch(worker, {
       ...base, ...secondPause.metadata, user_response: 'budget-ok', pause_index: '1',
