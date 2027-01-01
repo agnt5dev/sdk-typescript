@@ -288,6 +288,33 @@ describe('steps side by side', () => {
     expect(marked(worker)).toEqual(['rows']);
   });
 
+  /** After every change that these tests make. */
+  const LATER = Date.now() * 1000 + 60_000_000;
+  it.each<[string, Uint8Array | undefined]>([
+    ['its value was too large to record', bytes({ cleared_at: null, changes: [{ key: 'rows', at: LATER, too_large: true }] })],
+    ["that step's changes didn't fit at all", bytes({ all_too_large_at: LATER })],
+  ])('leave a key lost when a finished step beside them lost it, as %s, also after a pause marks it', async (_why, lost) => {
+    const make = bytes({ cleared_at: null, changes: [{ key: 'rows', at: 5, value: ['first'] }] });
+    let worker = new Worker();
+    await worker.reach('make', make);
+    const [a, b] = [begin(worker, 'a'), begin(worker, 'b')];
+    a.within(() => worker.get('rows').push('a'));
+    const records = [make, await a.end(), lost, undefined];
+    await worker.reach('large', lost);
+    await b.end();
+    expect(marked(worker)).toEqual(['rows']);
+    expect(() => worker.get('rows')).toThrow(StateLoadError);
+    for (let pauses = 0; pauses < 2; pauses += 1) {
+      const through = JSON.parse(JSON.stringify(worker.recovery.through()));
+      worker = new Worker({ state: JSON.parse(JSON.stringify(Object.fromEntries(worker.state))), through });
+      expect(() => worker.get('rows')).toThrow(StateLoadError);
+      for (const [index, name] of ['make', 'a', 'large', 'b'].entries()) {
+        await worker.reach(name, records[index]);
+        expect(() => worker.get('rows')).toThrow(StateLoadError);
+      }
+    }
+  });
+
   it("don't mark a list that one of them recorded, when another that edited the one before ends later", async () => {
     const worker = new Worker();
     worker.set('rows', ['old']);

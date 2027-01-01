@@ -102,13 +102,19 @@ export class RecordedRun {
         })),
       } : {}),
     };
-    workflow('order', ctx => this.body(this, ctx as any));
+    let scope: { disable(): void } | undefined;
+    workflow('order', ctx => {
+      scope = (ctx as any)._correlationScope;
+      return this.body(this, ctx as any);
+    });
     const worker = new Worker('recorded-run', { serviceVersion: 'v1' });
     (worker as any).nativeWorker = native;
     const response = (worker as any).processMessage({
       invocationId: 'run-1', componentName: 'order', componentType: 'workflow', inputJson: '{}', metadata,
     }).then(JSON.parse);
-    return Promise.race([response, lost]);
+    // Node up to 22 keeps every storage that was used, and each one makes every
+    // later promise slower. With thousands of runs in one file that takes minutes.
+    return Promise.race([response, lost]).finally(() => scope?.disable());
   }
 
   private async decide(request: any): Promise<any> {

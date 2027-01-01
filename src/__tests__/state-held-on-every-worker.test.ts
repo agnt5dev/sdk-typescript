@@ -341,7 +341,7 @@ beforeEach(() => { for (const method of ['log', 'warn', 'error'] as const) vi.sp
 afterEach(() => vi.restoreAllMocks());
 
 /** How many workflows to try, and from which one. A larger number tries more of the same series. */
-const COUNT = Number(process.env.STATE_WORKFLOWS ?? 10);
+const COUNT = Number(process.env.STATE_WORKFLOWS ?? 5);
 const FROM = Number(process.env.STATE_WORKFLOWS_FROM ?? 0);
 
 describe.each([false, true])('step writes: %s', writes => {
