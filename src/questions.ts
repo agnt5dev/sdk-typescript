@@ -34,16 +34,19 @@ interface Work {
   args: string[];
   /** Whose steps the question is inside of, once per step. They end after it, so they don't run beside it. */
   steps: Questions[];
-  /** The innermost is a tool that an agent's model called. */
-  byAgent: boolean;
+  /** Set when the innermost is a tool that an agent's model called. */
+  agent?: AgentCall;
   /** Only the model reads the answer. Gets `told` when the answer is a sentence about another question. */
   forModel?: { told: boolean };
 }
 
+/** One run of an agent: who, and what it was asked to do. */
+export interface AgentCall { name: string; input: string }
+
 const works = new AsyncLocalStorage<Work>();
 
 /** Run a tool call that may ask, so its questions are known as its own. */
-export function runInWork<T>(name: string, args: unknown, run: () => T, agent?: string): T {
+export function runInWork<T>(name: string, args: unknown, run: () => T, agent?: AgentCall): T {
   const outer = works.getStore();
   let encoded: string;
   try {
@@ -52,10 +55,10 @@ export function runInWork<T>(name: string, args: unknown, run: () => T, agent?: 
     encoded = 'not JSON';
   }
   return works.run({
-    names: [...(outer?.names ?? []), ...(agent === undefined ? [] : [`agent ${agent}`]), name],
+    names: [...(outer?.names ?? []), ...(agent === undefined ? [] : [`agent ${agent.name}`]), name],
     args: [...(outer?.args ?? []), encoded],
     steps: outer?.steps ?? [],
-    byAgent: agent !== undefined,
+    agent,
   }, run);
 }
 
@@ -66,7 +69,7 @@ export function runInWork<T>(name: string, args: unknown, run: () => T, agent?: 
  */
 export async function askForTool<T>(ask: () => Promise<T>): Promise<{ answer: T; told: boolean }> {
   const work = works.getStore();
-  if (!work?.byAgent) return { answer: await ask(), told: false };
+  if (!work?.agent) return { answer: await ask(), told: false };
   const forModel = { told: false };
   return { answer: await works.run({ ...work, forModel }, ask), told: forModel.told };
 }
@@ -78,6 +81,8 @@ interface Identity {
   shape: string;
   /** The tool that asks, without what it was called with. */
   tool: string;
+  /** The run of the agent whose model reads the answer. */
+  call?: string;
 }
 
 interface Asked extends Identity {
@@ -169,9 +174,9 @@ export class Questions {
 
   private loadAsked(number: number, value: unknown): void {
     try {
-      const { d, s, w, p, b, t } = JSON.parse(String(value)) as Record<string, any>;
+      const { d, s, w, p, b, t, c } = JSON.parse(String(value)) as Record<string, any>;
       if (typeof d !== 'string' || !Number.isSafeInteger(p)) return;
-      this.asked.set(number, { digest: d, shape: s, tool: w, place: p, beside: b !== 0, ...(typeof t === 'string' ? { text: t } : {}) });
+      this.asked.set(number, { digest: d, shape: s, tool: w, place: p, beside: b !== 0, ...(typeof t === 'string' ? { text: t, call: c } : {}) });
     } catch {
       // Then the answer counts as one from a version that saved no question.
     }
@@ -187,8 +192,8 @@ export class Questions {
     for (const [number, answer] of this.answers) entries[String(number)] = answer;
     for (const [number, asked] of this.asked) {
       if (!this.answers.has(number) && !this.given.has(number)) continue;
-      const { digest: d, shape: s, tool: w, place: p, beside, text: t } = asked;
-      entries[`q${number}`] = JSON.stringify({ d, s, w, p, b: beside ? 1 : 0, ...(t === undefined ? {} : { t }) });
+      const { digest: d, shape: s, tool: w, place: p, beside, text: t, call: c } = asked;
+      entries[`q${number}`] = JSON.stringify({ d, s, w, p, b: beside ? 1 : 0, ...(t === undefined ? {} : { t, c }) });
       if (this.ownUsed.has(number)) entries[`u${number}`] = '1';
     }
     return entries;
@@ -199,7 +204,7 @@ export class Questions {
     const outer = works.getStore();
     return works.run({
       names: [...(outer?.names ?? []), `step ${label}`], args: outer?.args ?? [],
-      steps: [...(outer?.steps ?? []), this], byAgent: false,
+      steps: [...(outer?.steps ?? []), this],
     }, run);
   }
 
@@ -254,8 +259,7 @@ export class Questions {
       own.beside ||= running() > 0;
       await options.settle?.();
       // Another branch may still have to ask for the answers left at this place.
-      const toTell = () => (work?.forModel ? this.left(place).filter(number => this.asked.get(number)!.text !== undefined
-        && this.asked.get(number)!.tool === identity.tool) : []);
+      const toTell = () => (work?.forModel ? this.toTell(identity, place) : []);
       if (this.left(place).length > 1 || toTell().length > 0) await this.othersHadTheirTurn(own, () => running() + this.openBeside(work), options);
 
       const told = toTell().at(-1);
@@ -309,6 +313,20 @@ export class Questions {
       !this.used.has(number) && !this.ownUsed.has(number) && this.asked.get(number)?.place === place);
   }
 
+  /**
+   * The answers an agent's tool got at a place under other words. One that was
+   * used before counts only in the same run of the agent: the model may have
+   * repeated its question after one pause, and word it anew after the next. In
+   * another run of the agent it is the answer to an earlier question.
+   */
+  private toTell(identity: Identity, place: number): number[] {
+    return [...this.answers.keys()].sort((a, b) => a - b).filter(number => {
+      const asked = this.asked.get(number);
+      return !this.used.has(number) && asked?.place === place && asked.text !== undefined && asked.tool === identity.tool
+        && (!this.ownUsed.has(number) || asked.call === identity.call);
+    });
+  }
+
   /** The place was asked at least twice, and each time under another text. */
   private changing(question: Question, identity: Identity, place: number, own: { beside: boolean }, left: number[]): Outcome {
     const latest = left.at(-1)!;
@@ -353,5 +371,6 @@ async function identify(question: Question, work: Work | undefined): Promise<Ide
     digest: await digestOf([question.text, ...rest, args]),
     shape: await digestOf([withoutTimes(question.text), ...rest, args.map(withoutTimes)]),
     tool: await digestOf(work?.names ?? []),
+    ...(work?.forModel ? { call: await digestOf([work.names, work.agent!.input]) } : {}),
   };
 }

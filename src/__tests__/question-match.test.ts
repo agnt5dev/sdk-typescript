@@ -314,6 +314,64 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     expect(JSON.parse(output)).toBe('The user was asked "Which region, please?" and answered "answer to Which region, please?".');
   });
 
+  it('tells an agent again when its model repeats its question first and words it anew later', async () => {
+    const run = start(async (ctx, pass) => {
+      const question = pass < 3 ? 'Which region?' : `Which region, in pass ${'abcdef'[pass]}?`;
+      const { output } = await agent('helper', [new AskUserTool(ctx)], results => (
+        results.length === 0 ? [['ask_user', { question }]] : results[0]
+      )).run('Go', ctx as any);
+      return [output, await ctx.waitForUser('Ready?'), await ctx.waitForUser('Sure?')];
+    });
+
+    const [output] = await run.output();
+
+    expect(run.questions).toEqual(['Which region?', 'Ready?', 'Sure?']);
+    expect(JSON.parse(output)).toBe('The user was asked "Which region?" and answered "answer to Which region?".');
+  });
+
+  it('asks the second question of an agent, whatever its model called the first', async () => {
+    const run = start(async (ctx, pass) => (await agent('helper', [new AskUserTool(ctx)], results => [
+      [['ask_user', { question: `Which region, ${['please', 'then', 'now'][pass - 1]}?` }]],
+      [['ask_user', { question: 'Which size?' }]],
+      results[1],
+    ][results.length]).run('Go', ctx as any)).output);
+
+    expect(JSON.parse(await run.output())).toBe(to('Which size?'));
+    expect(run.questions).toEqual(['Which region, please?', 'Which size?']);
+  });
+
+  it('lets an agent ask another question in the place of its first one', async () => {
+    const told: string[] = [];
+    const run = start(async (ctx, pass) => (await agent('helper', [new AskUserTool(ctx)], results => {
+      const last = results.at(-1);
+      if (last?.includes('The user was asked')) told.push(last);
+      if (last && !last.includes('The user was asked')) return last;
+      return [['ask_user', { question: pass === 1 ? 'Which region?' : 'Which size?' }]];
+    }).run('Go', ctx as any)).output);
+
+    expect(JSON.parse(await run.output())).toBe(to('Which size?'));
+    expect(run.questions).toEqual(['Which region?', 'Which size?']);
+    expect(told).toHaveLength(1);
+  });
+
+  it('asks the question of each run of an agent in a loop', async () => {
+    let next = 0;
+    const answers: unknown[] = [];
+    const run = start(async ctx => {
+      while (next < 3) {
+        answers[next] = JSON.parse((await agent('helper', [new AskUserTool(ctx)], results => (
+          results.length === 0 ? [['ask_user', { question: `Page ${next} ok?` }]] : results[0]
+        )).run(`Check page ${next}`, ctx as any)).output);
+        next += 1;
+        await ctx.sleep(5, `after ${next}`);
+      }
+      return answers;
+    });
+
+    expect(await run.output()).toEqual([0, 1, 2].map(page => to(`Page ${page} ok?`)));
+    expect(run.asked).toHaveLength(3);
+  });
+
   it('gives an agent the plain answer when its model asks the same question again', async () => {
     const run = start(async ctx => (await agent('helper', [new AskUserTool(ctx)], results => (
       results.length === 0 ? [['ask_user', { question: 'Which region?' }]] : results[0]
@@ -389,6 +447,17 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     expect(result).toContain('paid one');
     expect(paid).toEqual(['one']);
     expect(run.asked.map(asked => asked.question.split('\n')[0])).toEqual(['Allow `pay` to run?', 'Ready?', 'Sure?']);
+  });
+
+  it('never runs a changed call after the approved one ran, and asks once', async () => {
+    const { run, paid } = payer([['one'], ['one'], ['two'], ['two']],
+      async (ctx, result) => [result, await ctx.waitForUser('Ready?'), await ctx.waitForUser('Sure?')]);
+
+    const [result] = await run.output();
+
+    expect(result).toContain('This call is a different one, so it did not run.');
+    expect(paid).toEqual(['one']);
+    expect(run.asked).toHaveLength(3);
   });
 
   it('asks for a later call of the same pass by itself', async () => {

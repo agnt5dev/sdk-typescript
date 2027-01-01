@@ -1886,7 +1886,7 @@ export class Agent {
                   ctx,
                   toolCtx.args,
                   toolCtx.providerToolCallId,
-                  { toolCallId: toolCtx.toolCallId, iteration: toolCtx.iteration, agent: this.name },
+                  { toolCallId: toolCtx.toolCallId, iteration: toolCtx.iteration, agent: { name: this.name, input: userMessage } },
                 );
                 if (group.length > 1) this.reserveChild(ctx, run);
               } catch (error) {

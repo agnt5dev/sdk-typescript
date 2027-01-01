@@ -27,6 +27,7 @@ import {
 import type { ActivationDecision } from './activation.js';
 import { normalizeStepInput } from './step-input.js';
 import { askForTool, runInWork } from './questions.js';
+import type { AgentCall } from './questions.js';
 import { inWorkflowStep } from './step-scope.js';
 import type { NestedAgent } from './tool-calls.js';
 
@@ -53,8 +54,8 @@ export interface ToolInvokeOptions {
    * turns it off for a top-level tool dispatch, whose run span already is one.
    */
   span?: boolean;
-  /** @internal The agent whose model made the call and reads the result. */
-  agent?: string;
+  /** @internal The run of the agent whose model made the call and reads the result. */
+  agent?: AgentCall;
 }
 
 /** Run a tool body inside a `tool.<name>` span. */
