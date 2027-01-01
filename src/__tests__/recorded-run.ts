@@ -39,6 +39,8 @@ export class RecordedRun {
   row: Record<string, string> = {};
   /** Lets a test hold back the runtime's answers to a begin. */
   beforeAnswer?: (name: string) => Promise<void> | void;
+  /** Lets a test hold back the runtime's receipt for what a step recorded. */
+  beforeReceipt?: (name: string) => Promise<void> | void;
   private lost?: () => void;
 
   constructor(
@@ -84,8 +86,8 @@ export class RecordedRun {
         await this.beforeAnswer?.(request.displayName);
         return decision;
       })),
-      completeActivation: vi.fn((request: any) => alive(() => this.settle(request.activationId, request, 'COMPLETED'))),
-      failActivation: vi.fn((request: any) => alive(() => this.settle(
+      completeActivation: vi.fn((request: any) => alive(() => this.receive(request.activationId, request, 'COMPLETED'))),
+      failActivation: vi.fn((request: any) => alive(() => this.receive(
         request.activationId, request, request.retryable ? 'RETRY_READY' : 'FAILED',
       ))),
       ...(writes ? {
@@ -95,7 +97,7 @@ export class RecordedRun {
           const outcome = write.completed ?? write.failed;
           if (!outcome) return { outcome: 'WRITTEN', activationId: decision.activationId, attempt: write.attempt, acceptedJournalOffset: '3', status: 'ACTIVE', fenceToken: new Uint8Array([1]) };
           const status = write.completed ? 'COMPLETED' : write.failed.retryable ? 'RETRY_READY' : 'FAILED';
-          this.settle(decision.activationId, { ...outcome, attempt: write.attempt }, status);
+          await this.receive(decision.activationId, { ...outcome, attempt: write.attempt }, status);
           return { outcome: 'WRITTEN', activationId: decision.activationId, attempt: write.attempt, acceptedJournalOffset: '3', status };
         })),
       } : {}),
@@ -121,6 +123,12 @@ export class RecordedRun {
       return { ...answer, kind: 'UNKNOWN_OUTCOME', errorCode: step.errorCode, errorData: step.errorData, replayEvidence };
     }
     return { ...answer, kind: 'EXECUTE', attempt: step.attempts + 1, fenceToken: new Uint8Array([1]) };
+  }
+
+  private async receive(id: string, request: any, status: string) {
+    const receipt = this.settle(id, request, status);
+    await this.beforeReceipt?.(this.steps.get(id)!.name);
+    return receipt;
   }
 
   /** Records an outcome as the runtime does, with its checks on the evidence. */

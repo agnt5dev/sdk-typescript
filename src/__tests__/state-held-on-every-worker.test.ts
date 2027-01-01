@@ -205,6 +205,8 @@ const pause = () => new Promise(resolve => { setImmediate(resolve); });
 async function run(actions: Action[], { pause: kind, large }: Scenario, options: { recovers: boolean; writes: boolean; canLose: boolean; stepsRunAgain?: boolean }) {
   WorkflowRegistry.clear();
   const seen: any[] = [];
+  /** Starts the work that a step left running. */
+  const starts = new Map<string, () => void>();
   let finished: string[] = [];
   const recorded = new RecordedRun(async (run, ctx) => {
     // A step fails again on the next worker, as it would have without a lost one.
@@ -239,6 +241,7 @@ async function run(actions: Action[], { pause: kind, large }: Scenario, options:
           await each.step(step(action.name, async inside => {
             await perform(action.actions, inside, held);
             const ended = new Promise<void>(resolve => { end = resolve; });
+            starts.set(action.name, end);
             if (action.leaves) left = ended.then(() => perform(action.leaves!, inside));
             return null;
           }, { retries: { maxAttempts: 5, initialIntervalMs: 0 } }));
@@ -275,6 +278,12 @@ async function run(actions: Action[], { pause: kind, large }: Scenario, options:
   // The runtime's answers come in another order than the steps ended.
   recorded.beforeAnswer = async name => {
     for (let turn = createHash('sha256').update(`${name} ${recorded.pauses.length}`).digest()[0]! % 4; turn > 0; turn -= 1) await pause();
+  };
+  // Some of that work runs while its step is still being recorded.
+  recorded.beforeReceipt = async name => {
+    if (!starts.has(name) || createHash('sha256').update(name).digest()[1]! % 2 === 0) return;
+    starts.get(name)!();
+    for (let turn = 0; turn < 8; turn += 1) await pause();
   };
   await recorded.output(options.canLose ? 1 : 0);
   // Side by side, the results can come in another order.

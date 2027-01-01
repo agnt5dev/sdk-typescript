@@ -122,9 +122,14 @@ class StepScope {
     for (const each of [this.changes, this.seen, this.first, this.given, this.heldBefore, this.heldSince]) each.clear();
   }
 
+  /** Its record can't get what its code changes now. That starts before the runtime has answered, and the step ends. */
+  get isRecorded(): boolean {
+    return !this.open || this.written;
+  }
+
   /** The innermost step that has yet to write this step's changes in its record: this one, or one around it. */
   get unwritten(): StepScope | undefined {
-    for (let scope: StepScope | undefined = this; scope; scope = scope.parent) if (scope.open && !scope.written) return scope;
+    for (let scope: StepScope | undefined = this; scope; scope = scope.parent) if (!scope.isRecorded) return scope;
     return undefined;
   }
 
@@ -558,7 +563,7 @@ export class StepStateRecovery {
     if (!scope) return;
     let now: HeldObjects | undefined;
     const held = () => now ??= this.lookAt(key, value);
-    if (!scope.open) this.lateReads.set(key, { scope, seen: held() });
+    if (scope.isRecorded) this.lateReads.set(key, { scope, seen: held() });
     for (const each of scope.running()) {
       this.noteFirst(key, value, [each], held);
       if (each.seen.get(key)?.value === value) continue;
@@ -694,7 +699,7 @@ export class StepStateRecovery {
     }
     if (!scope) return;
     const change = this.noteChange(key, effect, this.nextAt(), scope);
-    if (!scope.open) this.late.set(key, { at: change.at, unlessSet: false });
+    if (scope.isRecorded) this.late.set(key, { at: change.at, unlessSet: false });
   }
 
   /** Delete every key. `ctx` can't do this yet, but a record can, and so can a step in the shared cases. */
@@ -917,7 +922,7 @@ export class StepStateRecovery {
     if (!last) return true;
     // This step ran here too, before the runtime said what it had recorded.
     if (last.by.isInside(step)) return true;
-    if (last.order > askedAt && last.by.open && !last.by.written) {
+    if (last.order > askedAt && !last.by.isRecorded) {
       if (last.at <= at) this.moveLater(last);
       return false;
     }

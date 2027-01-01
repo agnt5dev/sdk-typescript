@@ -160,7 +160,8 @@ describe('a list that the workflow adds to beside steps', () => {
       const log = (await ctx.get<string[]>('log'))!;
       await Promise.all(['one', 'two'].map(name => ctx.step(name, async () => { await pause(5); log.push(name); return null; })));
       await ctx.sleep(60_000, 'nap');
-      seen.push([...(await ctx.get<string[]>('log'))!]);
+      // The two can start in another order.
+      seen.push([...(await ctx.get<string[]>('log'))!].sort());
       return null;
     }).output(0);
     expect(seen).toEqual([['one', 'two']]);
@@ -290,6 +291,32 @@ describe('across a pause that saves the state', () => {
       await work;
     };
     expect((await run(body, 'status')).seen).toEqual(['checked', 'checked']);
+  });
+
+  it.each([
+    ['sets a key', 'with one write', true, (ctx: any) => ctx.set('log', ['streaming', 'checked'])],
+    ['sets a key', 'with the classic calls', false, (ctx: any) => ctx.set('log', ['streaming', 'checked'])],
+    ['edits a list', 'with one write', true, async (ctx: any) => { (await ctx.get('log')).push('checked'); }],
+    ['edits a list', 'with the classic calls', false, async (ctx: any) => { (await ctx.get('log')).push('checked'); }],
+  ])('keeps it when that work %s while the step is being recorded %s', async (_what, _how, writes, change) => {
+    const seen: unknown[] = [];
+    const recorded = new RecordedRun(async (_run, ctx) => {
+      let work: Promise<unknown> | undefined;
+      await ctx.step('ask', async () => {
+        await ctx.set('log', ['streaming']);
+        work = written.then(() => change(ctx));
+        return null;
+      });
+      await work;
+      await ctx.sleep(60_000, 'nap');
+      seen.push(structuredClone(await ctx.get('log')));
+      return null;
+    }, { writes });
+    let write = () => {};
+    const written = new Promise<void>(resolve => { write = resolve; });
+    recorded.beforeReceipt = async () => { write(); await pause(20); };
+    await recorded.output(0);
+    expect(seen).toEqual([['streaming', 'checked']]);
   });
 
   it('keeps the list that the workflow holds when a step made it too large to record', async () => {
