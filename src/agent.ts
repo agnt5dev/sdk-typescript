@@ -40,6 +40,7 @@ import {
   finishedToolCalls,
   firstStop,
   groupToolCalls,
+  replaysByPosition,
   takeChildReservation,
   withChildReservation,
   type NestedAgent,
@@ -1810,7 +1811,11 @@ export class Agent {
             error: string | null;
           }> = [];
 
-          const limit = this.maxParallelTools;
+          // Callbacks record their work by order. With both kinds, calls that
+          // run together would change it, for a run begun on a version before
+          // or under another limit.
+          const limit = this.callbacks.beforeTool && this.callbacks.afterTool && replaysByPosition(ctx)
+            ? 1 : this.maxParallelTools;
           for (const group of groupToolCalls(localToolCalls, this.tools, ctx, limit)) {
             // A group's calls run together. Each is announced and prepared in
             // the order the model made them.

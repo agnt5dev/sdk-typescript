@@ -242,7 +242,7 @@ describe('tool calls of one reply', () => {
       },
       afterTool: ({ args }: any) => { log.push(`after ${args.x}`); },
     } });
-    const result = await run(assistant, attempt(new Journal()));
+    const result = await assistant.run('question');
     expect(result.output).toBe('"a" "blocked" "c"');
     expect(log.slice(0, 3)).toEqual(['before a', 'before b', 'before c']);
     expect(log.slice(3, 5).sort()).toEqual(['run a', 'run c']);
@@ -553,6 +553,27 @@ describe('maxParallelTools', () => {
       expect(journal.records.size).toBe(recorded.length + 1);
     },
   );
+
+  // Before calls ran together, each had both its callbacks before the next.
+  it('keeps the place of what both callbacks record, also in a run that began before calls ran together', async () => {
+    const journal = new Journal();
+    let modelCalls = 0;
+    journal.onBegin = request => {
+      if (request.stableKey.startsWith('model:') && ++modelCalls === 2) {
+        throw new ActivationError(ActivationErrorCode.DurabilityUnavailable, 'worker lost');
+      }
+    };
+    const audit = (when: string) => async ({ args, context }: any) => {
+      await context.step('audit', async () => when, { input: { at: `${when} ${args.x}` } });
+    };
+    const callbacks = { beforeTool: audit('before'), afterTool: audit('after') };
+    const attemptWith = (maxParallelTools?: number) => run(
+      agent('assistant', modelAskingFor(...calls('look', 'a', 'b')), [plain('look')], { maxParallelTools, callbacks }),
+      attempt(journal),
+    );
+    await expect(attemptWith(1)).rejects.toThrow('worker lost');
+    expect((await attemptWith()).output).toBe('"a" "b"');
+  });
 
   it('of 1 finishes each call, with its callbacks, before the next', async () => {
     const log: string[] = [];
