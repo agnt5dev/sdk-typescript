@@ -22,10 +22,13 @@ import {
   activationRequestFromContext,
   canonicalActivationValue,
   currentActivation,
+  runCall,
   runWithActivation,
 } from './activation.js';
 import type { ActivationDecision } from './activation.js';
 import { normalizeStepInput } from './step-input.js';
+import { askForTool, comparable, runInWork } from './questions.js';
+import type { AgentCall } from './questions.js';
 import { inWorkflowStep } from './step-scope.js';
 import type { NestedAgent } from './tool-calls.js';
 
@@ -52,6 +55,8 @@ export interface ToolInvokeOptions {
    * turns it off for a top-level tool dispatch, whose run span already is one.
    */
   span?: boolean;
+  /** @internal The run of the agent whose model made the call and reads the result. */
+  agent?: AgentCall;
 }
 
 /** Run a tool body inside a `tool.<name>` span. */
@@ -151,6 +156,17 @@ export class Tool<TInput = any, TOutput = any> {
     stableKey?: string,
     options?: ToolInvokeOptions,
   ): Promise<TOutput> {
+    return runInWork(
+      `tool ${this.name}`, args, () => this.invokeAsked(ctx, args, stableKey, options), options?.agent,
+    );
+  }
+
+  private async invokeAsked(
+    ctx: Context,
+    args: Record<string, any>,
+    stableKey?: string,
+    options?: ToolInvokeOptions,
+  ): Promise<TOutput> {
     if (this.confirmation) {
       return this.runConfirmed(
         ctx,
@@ -202,12 +218,14 @@ export class Tool<TInput = any, TOutput = any> {
             'tool activation executed without admitted authority',
           );
         }
-        return runWithActivation(decision, () => this.invokeHandler(ctx, toolArgs, options?.span));
+        const admitted = decision;
+        return runWithActivation(admitted, () => this.invokeHandler(ctx, toolArgs, options?.span, admitted));
       }, {
         encodeOutput: encodeCheckpointOutput,
         decodeOutput: value => decodeCheckpointOutput<TOutput>(value),
         latencyMs: () => Date.now() - startMs,
         onAdmitted: admitted => { decision = admitted; },
+        usesRunCall: true,
         failureErrorCode: 'TOOL_FAILED',
         failureRetryable: retryable,
         failureExternalOutcomeCertainty: 'UNKNOWN',
@@ -261,8 +279,9 @@ export class Tool<TInput = any, TOutput = any> {
     if (args && Object.keys(args).length > 0) {
       question += `\n\nArguments:\n${JSON.stringify(args, null, 2)}`;
     }
-    // Answers are matched to pauses by position only. Without durable model
-    // replay, an agent resumed after the pause asks the model again and may
+    // The question shows what is approved, but the arguments may hold more
+    // than JSON shows, and a run that paused on an earlier version matches its
+    // answer by position only. Without durable model replay, an agent resumed after the pause asks the model again and may
     // propose another tool or other arguments, so record what the person is
     // asked to approve. The step is keyed by the confirmation's position, not
     // the tool, so on resume it returns the recorded proposal whichever tool
@@ -278,13 +297,16 @@ export class Tool<TInput = any, TOutput = any> {
     confirmationCounts.set(ctx, ordinal + 1);
     const key = String(ordinal);
     const approvedProposal = await step.call(ctx, 'confirm', () => proposal, { key });
-    const decision = await waitForUser.call(ctx, question, {
+    const { answer: decision, told } = await askForTool(() => waitForUser.call(ctx, question, {
       inputType: 'approval',
       options: [
         { id: 'approve', label: 'Approve' },
         { id: 'reject', label: 'Reject' },
       ],
-    });
+    }), JSON.stringify([this.name, comparable(normalizeStepInput(args))]));
+    // The person decided on a call with other arguments, which the model made
+    // before the pause.
+    if (told) return `${decision} This call is a different one, so it did not run.`;
     // Older Studio versions answer approval pauses with "approved".
     if (typeof decision !== 'string' || !['approve', 'approved'].includes(decision.trim().toLowerCase())) {
       return `The user rejected the call to '${this.name}', so it did not run.`;
@@ -306,16 +328,20 @@ export class Tool<TInput = any, TOutput = any> {
     ctx: Context,
     args: Record<string, any>,
     span = true,
+    decision?: ActivationDecision,
   ): Promise<TOutput> {
-    if (!span) return this.runHandler(ctx, args);
-    return traceTool(this.name, ctx, () => this.runHandler(ctx, args));
+    if (!span) return this.runHandler(ctx, args, decision);
+    return traceTool(this.name, ctx, () => this.runHandler(ctx, args, decision));
   }
 
-  private async runHandler(ctx: Context, args: Record<string, any>): Promise<TOutput> {
+  private async runHandler(
+    ctx: Context,
+    args: Record<string, any>,
+    decision?: ActivationDecision,
+  ): Promise<TOutput> {
     ctx.logger.debug(`Invoking tool '${this.name}' with args: ${Object.keys(args).join(', ')}`);
 
-    // Execute handler
-    const result = await this.handler(ctx, args);
+    const result = await runCall(decision, () => this.handler(ctx, args));
 
     ctx.logger.debug(`Tool '${this.name}' completed successfully`);
     return result;
@@ -443,7 +469,8 @@ export function tool<TInput = any, TOutput = any>(
 
     // Otherwise, direct call (positional or no arguments), traced like invoke().
     // It still asks first when the tool needs confirmation.
-    const run = () => traceTool(name, ctx, () => (toolInstance.handler as any)(ctx, ...args));
+    const run = () => runInWork(`tool ${name}`, args, () =>
+      traceTool(name, ctx, () => (toolInstance.handler as any)(ctx, ...args)));
     if (toolInstance.confirmation) {
       // A positional call runs the handler directly, never through a tool
       // activation, so its result is always checkpointed.
@@ -545,7 +572,7 @@ export class AskUserTool extends Tool<{ question: string }, string | null> {
       async (_ctx: Context, args: any) => {
         const question = typeof args === 'string' ? args : args.question;
         requirePauseBoundary('ask_user', 'AskUserTool');
-        return wfContext.waitForUser(question, { inputType: 'text' });
+        return (await askForTool(() => wfContext.waitForUser(question, { inputType: 'text' }))).answer;
       },
       {
         inputSchema: {
@@ -596,13 +623,13 @@ export class RequestApprovalTool extends Tool<{ action: string; details?: string
         }
         question += '\n\nDo you approve?';
         requirePauseBoundary('request_approval', 'RequestApprovalTool');
-        return wfContext.waitForUser(question, {
+        return (await askForTool(() => wfContext.waitForUser(question, {
           inputType: 'approval',
           options: [
             { id: 'approve', label: 'Approve' },
             { id: 'reject', label: 'Reject' },
           ],
-        });
+        }))).answer;
       },
       {
         inputSchema: {

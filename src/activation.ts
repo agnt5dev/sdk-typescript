@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-import { ActivationError, ActivationErrorCode, ToolCannotPauseError } from './errors.js';
+import { ActivationError, ActivationErrorCode, ExecutionError, ToolCannotPauseError } from './errors.js';
+import { abortable } from './cancellation.js';
 import { measureBusiness } from './core-metrics.js';
 import { isControlFlow } from './control-flow.js';
 import { failureRecord, recordedFailure } from './recorded-failure.js';
@@ -164,6 +165,13 @@ export interface ActivationDecision {
   /** On `UNKNOWN_OUTCOME`: the code the failure was recorded under, and its error as JSON. */
   errorCode?: string;
   errorData?: Uint8Array;
+  /**
+   * @internal Set when the runtime wants this attempt to fail. The attempt is
+   * admitted like any `EXECUTE`, but the call's own code must not run. The
+   * kind `timeout` fails as the call's own timeout does, and any other with
+   * `message`.
+   */
+  injectedFault?: { kind?: string; message: string; retryable: boolean };
 }
 
 export interface ActivationCompletionReceipt {
@@ -277,6 +285,32 @@ export function runWithActivation<T>(
   }, execute));
 }
 
+/**
+ * Run a step's or tool's own code in an admitted attempt, or throw in its
+ * place when the runtime wants the attempt to fail. Callers put this where
+ * the code would be called, so spans, timers and the failure path around it
+ * are those of a real error. The error's text and stack don't say where it
+ * came from, because an agent's model and the run's page can show them.
+ *
+ * `ownTimeout` is the signal that a call with a timeout of its own ends by. A
+ * call that must time out then lasts until it does, and fails with its reason.
+ */
+export function runCall<T>(
+  decision: ActivationDecision | undefined,
+  call: () => T,
+  ownTimeout?: AbortSignal,
+): T | Promise<never> {
+  const fault = decision?.injectedFault;
+  if (fault?.kind === 'timeout') {
+    if (ownTimeout) return abortable(() => new Promise<never>(() => {}), ownTimeout);
+    const error = new Error('The call timed out.');
+    error.name = 'TimeoutError';
+    throw error;
+  }
+  if (fault) throw new ExecutionError(fault.message || 'The call failed.');
+  return call();
+}
+
 export interface ActivationTransport {
   begin(request: BeginActivationRequest): Promise<ActivationDecision>;
   complete(request: {
@@ -350,6 +384,27 @@ export class OrderedActivationTransport implements ActivationTransport {
   }
 }
 
+function nativeDecision(response: any): ActivationDecision {
+  const decision: ActivationDecision = {
+    kind: response.kind,
+    activationId: response.activationId,
+    attempt: Number(response.attempt),
+    acceptedJournalOffset: BigInt(response.acceptedJournalOffset),
+    fenceToken: optionalBytes(response.fenceToken),
+    replayOutput: optionalBytes(response.replayOutput),
+    message: response.message,
+    errorCode: response.errorCode ?? undefined,
+    errorData: optionalBytes(response.errorData),
+  };
+  if (response.kind !== 'INJECTED_FAULT') return decision;
+  return {
+    ...decision,
+    kind: 'EXECUTE',
+    message: undefined,
+    injectedFault: { kind: response.faultKind ?? undefined, message: response.message ?? '', retryable: response.faultRetryable ?? true },
+  };
+}
+
 export class NativeActivationTransport implements ActivationTransport {
   /** Present only when the native worker can send step writes. */
   readonly write?: (write: ActivationWrite) => Promise<ActivationWriteResult>;
@@ -375,17 +430,7 @@ export class NativeActivationTransport implements ActivationTransport {
     } catch (error) {
       throw nativeActivationError(error);
     }
-    return {
-      kind: response.kind,
-      activationId: response.activationId,
-      attempt: Number(response.attempt),
-      acceptedJournalOffset: BigInt(response.acceptedJournalOffset),
-      fenceToken: optionalBytes(response.fenceToken),
-      replayOutput: optionalBytes(response.replayOutput),
-      message: response.message,
-      errorCode: response.errorCode ?? undefined,
-      errorData: optionalBytes(response.errorData),
-    };
+    return nativeDecision(response);
   }
 
   async complete(request: Parameters<ActivationTransport['complete']>[0]) {
@@ -442,17 +487,7 @@ export class NativeActivationTransport implements ActivationTransport {
       acceptedJournalOffset: BigInt(response.acceptedJournalOffset),
       status: response.status,
       fenceToken: optionalBytes(response.fenceToken),
-      decision: decision ? {
-        kind: decision.kind,
-        activationId: decision.activationId,
-        attempt: Number(decision.attempt),
-        acceptedJournalOffset: BigInt(decision.acceptedJournalOffset),
-        fenceToken: optionalBytes(decision.fenceToken),
-        replayOutput: optionalBytes(decision.replayOutput),
-        message: decision.message,
-        errorCode: decision.errorCode ?? undefined,
-        errorData: optionalBytes(decision.errorData),
-      } : undefined,
+      decision: decision ? nativeDecision(decision) : undefined,
       errorCode: response.errorCode ?? undefined,
       message: response.message ?? undefined,
       maybeWritten: Boolean(response.maybeWritten),
@@ -634,6 +669,13 @@ export interface ActivationRunOptions<T> {
   completionUsage?(result: T): ActivationUsage;
   completionEvidence?(result: T): ActivationEvidence[] | Promise<ActivationEvidence[]>;
   failureEvidence?(error: unknown): ActivationEvidence[] | Promise<ActivationEvidence[]>;
+  /**
+   * @internal The work wraps its own code in `runCall`, so it is started also
+   * for an attempt that must fail. Without this the error is thrown in place
+   * of the whole work, so a caller that doesn't know of such attempts can't
+   * run its code in one.
+   */
+  usesRunCall?: boolean;
 }
 
 /** Whether `AGNT5_ACTIVATION_WRITES=classic` turned step writes off. */
@@ -704,12 +746,13 @@ function failureRetryability<T>(
   options: ActivationRunOptions<T>,
   error: unknown,
   attempt: number,
+  final = false,
 ): { retry: boolean; recorded: boolean } {
   // A tool that can't pause where it was called fails the same way on
   // every attempt, and a retry would run the model and the earlier tools
   // again to get there.
   const retryableOption = options.failureRetryable ?? false;
-  const failureRetryable = (typeof retryableOption === 'function' ? retryableOption(error) : retryableOption)
+  const failureRetryable = !final && (typeof retryableOption === 'function' ? retryableOption(error) : retryableOption)
     && !(error instanceof ToolCannotPauseError);
   const retry = failureRetryable && (options.shouldRetry?.(error) ?? true) && attempt < (options.maxAttempts ?? 1);
   return { retry, recorded: options.maxAttempts === undefined ? failureRetryable : retry };
@@ -887,6 +930,16 @@ export class ActivationClient {
       throw new ActivationError(
         ActivationErrorCode.UnknownOutcome,
         'EXECUTE receipt is missing fenced authority',
+        decision.activationId,
+        decision.attempt,
+      );
+    }
+    if (decision.injectedFault && request.kind !== ActivationKind.Step && request.kind !== ActivationKind.Tool) {
+      // Only steps and tools can be made to fail. Nothing else here looks for
+      // it, so going on would run the work the runtime said not to run.
+      throw new ActivationError(
+        ActivationErrorCode.UnknownOutcome,
+        'runtime asked for a failure of an activation that is neither a step nor a tool',
         decision.activationId,
         decision.attempt,
       );
@@ -1183,7 +1236,8 @@ export class ActivationClient {
         }
         // EXECUTE carries no fence: nothing is recorded for the attempt that
         // ran. Begin the step; the body's outcome stands only if the begin
-        // admits the attempt that ran.
+        // admits the attempt that ran. An attempt the runtime wants to fail is
+        // begun too: the begin says so again, and the outcome is dropped.
         if (decision.kind === 'EXECUTE') return this.runAdmitted(request, execute, options, { run: ran, attempt });
         if (decision.kind === 'REPLAY') return this.replay(decision, options);
         throw refusedDecision(decision, options);
@@ -1323,7 +1377,8 @@ export class ActivationClient {
    * attempt it ran as; a recorded result is replayed. Any other attempt means
    * an earlier write of it may have landed, such as a failure left
    * retry-ready, so the body runs again as the admitted attempt, as an
-   * ordinary retry would.
+   * ordinary retry would. An attempt the runtime wants to fail fails, even if
+   * its body already ran.
    */
   private async runAdmitted<T>(
     request: BeginActivationRequest,
@@ -1344,7 +1399,8 @@ export class ActivationClient {
     if (decision.kind !== 'EXECUTE') {
       throw refusedDecision(decision, options);
     }
-    const prior = ran?.attempt === decision.attempt ? ran.run : undefined;
+    const fault = decision.injectedFault;
+    const prior = !fault && ran?.attempt === decision.attempt ? ran.run : undefined;
     ran = undefined;
     await options.onAdmitted?.(decision);
 
@@ -1354,11 +1410,12 @@ export class ActivationClient {
         if (!prior.ok) throw prior.error;
         result = prior.value;
       } else {
-        result = await measureBusiness(request.runId, execute);
+        result = await measureBusiness(request.runId,
+          options.usesRunCall ? execute : () => runCall(decision, execute));
       }
     } catch (error) {
       if (isControlFlow(error) || this.failsAsAbandoned()) throw error;
-      const { retry, recorded } = failureRetryability(options, error, decision.attempt);
+      const { retry, recorded } = failureRetryability(options, error, decision.attempt, fault?.retryable === false);
       const receipt = await this.failExecution(request, decision, options, error, recorded);
       if (retry && isRetryReady(receipt.status)) {
         await options.retryDelay?.(decision.attempt);

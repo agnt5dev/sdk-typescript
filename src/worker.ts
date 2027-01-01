@@ -81,6 +81,7 @@ import {
   NativeActivationTransport,
   OrderedActivationTransport,
   refuseUnrecordedSteps,
+  runCall,
   runWithActivation,
   stableStepKey,
   stepActivationRequest,
@@ -91,6 +92,7 @@ import { SavedSteps } from './step-identity.js';
 import type { ActivationExecution } from './activation.js';
 import { installProcessErrorGuards } from './process-errors.js';
 import { decodeCheckpointOutput, decodeCheckpointRecord, encodeCheckpointOutput, encodeCheckpointRecord } from './activation-output.js';
+import { Questions } from './questions.js';
 import { runInWorkflowStep, assertWorkflowWaitBoundary, assertWorkflowStreamsClosed } from './step-scope.js';
 import { errorDetails } from './error-details.js';
 import { startEventLoopLagProbe } from './event-loop-lag.js';
@@ -379,18 +381,16 @@ class SimpleContext implements Context {
   private _stateWrites: Promise<void> = Promise.resolve();
 
   // HITL state — populated by Worker.processMessage on resume from message metadata.
-  // _pauseIndex is the running counter incremented by each waitForUser call.
-  // _userResponses is a sparse cache of {pauseIndex -> user response} populated
-  // from the resume metadata so the workflow handler can replay past pauses.
+  // It holds the answers of the run by pause index, with what was asked, so the
+  // workflow handler can replay past pauses.
   //
   // Multi-step replay works by persisting the full history of past responses
   // into the `step_events` field of the workflow.paused event metadata. On
-  // every resume, loadReplayState hydrates _userResponses from step_events
+  // every resume, loadReplayState hydrates _questions from step_events
   // (historical) + user_response/pause_index (current), so the workflow
   // re-execution can advance through all prior pauses before reaching a new
   // one. Mirrors sdk-python's WorkflowEntity._completed_steps persistence.
-  private _pauseIndex = 0;
-  private _userResponses = new Map<number, string | null>();
+  private readonly _questions = new Questions();
 
   // Populated by Worker.processMessage for workflow dispatches so waitForUser
   // can emit a properly-parented workflow.paused event. Unset for
@@ -474,7 +474,11 @@ class SimpleContext implements Context {
     return readRunTimeByName(this.runClock, (key, read) => this.runCachedStep(key, 'now', read));
   }
 
-  async sleep(durationMs: number, name?: string): Promise<void> {
+  sleep(durationMs: number, name?: string): Promise<void> {
+    return this._questions.during(() => this.callSleep(durationMs, name));
+  }
+
+  private async callSleep(durationMs: number, name?: string): Promise<void> {
     assertWorkflowWaitBoundary(this);
     validateSleepDuration(durationMs);
     if (durationMs === 0) {
@@ -606,7 +610,7 @@ class SimpleContext implements Context {
         completed_steps: completedSteps,
         workflow_state: workflowState,
         workflow_correlation_id: this._workflowCid,
-        ...(this._userResponses.size > 0 ? { step_events: this.answeredStepEvents() } : {}),
+        ...(this._questions.answers.size > 0 ? { step_events: this.answeredStepEvents() } : {}),
       }));
       throw new DurableSleepSuspensionError(
         decision.activationId,
@@ -623,12 +627,9 @@ class SimpleContext implements Context {
     }
   }
 
-  /** Answers given to earlier pauses, keyed by pause index, or undefined if none. */
+  /** Answers given to earlier pauses, keyed by pause index, and what was asked, or undefined if none. */
   private answeredStepEvents(): Record<string, string | null> | undefined {
-    if (this._userResponses.size === 0) return undefined;
-    return Object.fromEntries(
-      [...this._userResponses.entries()].map(([index, response]) => [String(index), response]),
-    );
+    return this._questions.answers.size > 0 ? this._questions.saved() : undefined;
   }
 
   /** Cache a result the runtime recorded, so a by-reference pause can leave it out. */
@@ -675,13 +676,7 @@ class SimpleContext implements Context {
     const stepEventsStr = metadata.step_events;
     if (stepEventsStr) {
       try {
-        const parsed = JSON.parse(stepEventsStr) as Record<string, string | null>;
-        for (const [idxStr, value] of Object.entries(parsed)) {
-          const idx = Number.parseInt(idxStr, 10);
-          if (!Number.isNaN(idx)) {
-            this._userResponses.set(idx, value);
-          }
-        }
+        this._questions.load(JSON.parse(stepEventsStr) as Record<string, unknown>);
       } catch {
         // Ignore corrupt step_events — fall back to the current pause only.
       }
@@ -724,7 +719,7 @@ class SimpleContext implements Context {
     const pauseIndex = Number.parseInt(pauseIndexStr, 10);
     if (Number.isNaN(pauseIndex)) return;
 
-    this._userResponses.set(pauseIndex, decodeUserResponse(userResponse, metadata.input_type));
+    this._questions.answers.set(pauseIndex, decodeUserResponse(userResponse, metadata.input_type));
   }
 
   setEmitter(emitter: EventEmitter): void {
@@ -944,7 +939,7 @@ class SimpleContext implements Context {
 
   /** @internal The position the next waitForUser call pauses at. */
   nextPauseIndex(): number {
-    return this._pauseIndex;
+    return this._questions.nextPlace;
   }
 
   /**
@@ -953,8 +948,8 @@ class SimpleContext implements Context {
    * On first call: throws WaitingForUserInputError, which Worker.processMessage
    * catches and propagates as a `waiting_for_user_input` response to the
    * platform. On resume, the platform re-dispatches the workflow with the
-   * user's response in metadata; loadReplayState seeds _userResponses, and
-   * the next call at the matching pauseIndex returns the cached value.
+   * user's response in metadata; loadReplayState seeds _questions, and the
+   * call that asks the same question returns the answer.
    *
    * The resume cache restores the latest pause response.
    */
@@ -969,12 +964,16 @@ class SimpleContext implements Context {
     },
   ): Promise<string | null> {
     assertWorkflowWaitBoundary(this);
-    const pauseIndex = this._pauseIndex++;
-
-    // Resume path: response was injected from metadata before handler ran.
-    if (this._userResponses.has(pauseIndex)) {
-      return this._userResponses.get(pauseIndex)!;
-    }
+    // Resume path: the answers were injected from metadata before handler ran.
+    // Pausing releases the run lease and a person may take days to answer, so
+    // let other steps finish first: under a released lease they never can.
+    const outcome = await this._questions.ask({ text: question, inputType: options?.inputType, options: options?.options }, {
+      running: () => this._activationClient?.inFlight(this.runId) ?? 0,
+      settle: limitMs => Promise.resolve(this._activationClient?.holdWhileInFlight(this.runId, 0, limitMs, this._signal)),
+      signal: this._signal,
+    });
+    if (outcome.answered) return outcome.answer;
+    const pauseIndex = outcome.number;
 
     // First-time path: emit workflow.paused for push execution, then throw to
     // unwind the handler. Pull execution returns the pause through CompleteJob.
@@ -984,10 +983,6 @@ class SimpleContext implements Context {
     // status via apply_paused. Without this emission, the /run endpoint hangs
     // until the sync deadline. Mirrors sdk-python's wait_for_input which
     // emits Paused via ctx.emit() before raising WaitingForUserInputException.
-    // Pausing releases the run lease and a person may take days to answer, so
-    // let other steps finish first: under a released lease they never can.
-    await this._activationClient?.holdWhileInFlight(this.runId, 0, undefined, this._signal);
-
     const stepName = `wait_for_user_${pauseIndex}`;
     const metadata: Record<string, string> = {
       pause_reason: 'user_input_required',
@@ -1007,8 +1002,8 @@ class SimpleContext implements Context {
     // Persist history of completed pauses so subsequent resumes can replay
     // the full chain. CompleteJob carries this metadata onto workflow.paused,
     // and the gateway copies it onto the next dispatch.
-    const stepEvents = this.answeredStepEvents();
-    if (stepEvents) metadata.step_events = JSON.stringify(stepEvents);
+    const stepEvents = this._questions.saved();
+    metadata.step_events = JSON.stringify(stepEvents);
 
     // Persist ctx.step() results across the pause boundary.
     const checkpointState = this.resumeCheckpointState();
@@ -1074,7 +1069,11 @@ class SimpleContext implements Context {
     });
   }
 
-  async waitForSignal<T = unknown>(signalName: string, name?: string, options?: { timeoutMs?: number }): Promise<T> {
+  waitForSignal<T = unknown>(signalName: string, name?: string, options?: { timeoutMs?: number }): Promise<T> {
+    return this._questions.during(() => this.awaitSignal<T>(signalName, name, options));
+  }
+
+  private async awaitSignal<T>(signalName: string, name?: string, options?: { timeoutMs?: number }): Promise<T> {
     assertWorkflowWaitBoundary(this);
     if (!this._workflowCid) throw new ConfigurationError('ctx.waitForSignal requires a managed or workerless workflow');
     if (!signalName.trim()) throw new ConfigurationError('signalName must not be empty');
@@ -1128,7 +1127,20 @@ class SimpleContext implements Context {
   step<O>(declaration: DeclaredStep<void, O>, options?: StepOptions<void>): Promise<O>;
   step<T, I extends {} | null>(stepName: string, fn: (input: I) => T | Promise<T>, options: StepOptions<I> & { input: I }): Promise<T>;
   step<T>(stepName: string, fn: () => T | Promise<T>, options?: StepOptions): Promise<T>;
-  async step<T, I = undefined>(
+  step<T, I = undefined>(
+    stepName: string | DeclaredStep<I, T>,
+    fn?: ((input: I) => T | Promise<T>) | StepOptions<I>,
+    options?: StepOptions<I>,
+  ): Promise<T> {
+    return this._questions.during(() => this.callStep(stepName, fn, options));
+  }
+
+  /** @internal A model call of an agent, which a question beside it must know of. */
+  openCall(): () => void {
+    return this._questions.openCall();
+  }
+
+  private async callStep<T, I>(
     stepName: string | DeclaredStep<I, T>,
     fn?: ((input: I) => T | Promise<T>) | StepOptions<I>,
     options?: StepOptions<I>,
@@ -1168,12 +1180,14 @@ class SimpleContext implements Context {
         }
         const admitted = decision;
         return runWithActivation(admitted, () =>
-          this.runWithCorrelation(admitted.activationId, () => this.runStepSpan(stepName, body)));
+          this.runWithCorrelation(admitted.activationId, () =>
+            this.runStepSpan(stepName, () => runCall(admitted, body))));
       }, {
         encodeOutput: encodeCheckpointOutput,
         decodeOutput: value => decodeCheckpointOutput<T>(value),
         latencyMs: () => Date.now() - startMs,
         onAdmitted: admitted => { decision = admitted; },
+        usesRunCall: true,
       });
       this.recordRuntimeResult(stepKey, result);
       return result;
