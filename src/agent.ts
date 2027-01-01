@@ -1612,6 +1612,7 @@ export class Agent {
     history?: Message[],
     options: AgentRunOptions = {},
   ): AsyncGenerator<AgentEvent | AgentResult, void, undefined> {
+    (context as ContextImpl | undefined)?.noteAgent?.(this.name);
     const parent = agentRuns.getStore();
     const maxDepth = parent?.maxDepth ?? options.maxHandoffDepth ?? this.maxHandoffDepth;
     if (!Number.isSafeInteger(maxDepth) || maxDepth < 0) throw new RangeError('maxHandoffDepth must be a non-negative integer');

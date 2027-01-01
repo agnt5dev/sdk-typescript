@@ -9,6 +9,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ActivationError, ActivationErrorCode } from './errors.js';
 import type { HITLInputType, HITLOption } from './errors.js';
+import type { Call } from './branch.js';
+import { digestOf } from './digest.js';
 
 /**
  * The first number of a question that can't have its place as its number.
@@ -37,6 +39,10 @@ interface Work {
   steps: Questions[];
   /** Set when the innermost is a tool that an agent's model called. */
   agent?: AgentCall;
+  /** Is set once a question was asked inside, for each step around it. */
+  asking?: Array<{ asked: boolean }>;
+  /** What a confirmed call does. It stands for the question's text, which shows the arguments in the order they came in. */
+  says?: string;
   /** Only the model reads the answer. Gets `told` when the answer is a sentence about another question. */
   forModel?: { told: boolean };
 }
@@ -71,7 +77,7 @@ export function runInWork<T>(name: string, args: unknown, run: () => T, agent?: 
  * JSON carries has the form of its JSON, because a step's result is passed on
  * as it is at first and comes back as JSON after a pause.
  */
-function comparable(value: unknown, around: object[] = []): unknown {
+export function comparable(value: unknown, around: object[] = []): unknown {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return value;
   if (typeof value === 'number') return Number.isFinite(value) ? value : { number: String(value) };
   if (typeof value === 'bigint') return { bigint: String(value) };
@@ -105,26 +111,38 @@ function comparable(value: unknown, around: object[] = []): unknown {
 /**
  * Ask from a built-in tool. Called by an agent, it may get a sentence that says
  * what the person was asked instead of an answer, and `told` is then true. Code
- * that decides by the answer must not take it for one.
+ * that decides by the answer must not take it for one. `says` is what a call
+ * that needs confirmation does; without it, the question holds all the
+ * arguments of the tool, and they aren't compared a second time.
  */
-export async function askForTool<T>(ask: () => Promise<T>): Promise<{ answer: T; told: boolean }> {
-  const work = works.getStore();
-  if (!work?.agent) return { answer: await ask(), told: false };
+export async function askForTool<T>(ask: () => Promise<T>, says?: string): Promise<{ answer: T; told: boolean }> {
+  const outer = works.getStore();
+  const work: Work = { names: [], args: [], steps: [], ...outer, says };
+  if (says === undefined) work.args = work.args.slice(0, -1);
+  if (!work.agent) return { answer: await works.run(work, ask), told: false };
   const forModel = { told: false };
   return { answer: await works.run({ ...work, forModel }, ask), told: forModel.told };
 }
 
 interface Identity {
-  /** Everything that makes it this question. */
+  /** Everything that makes it this question, but for the agent's run it comes from. */
   digest: string;
+  /** The same without the options, and with the text in {@link plainText}. */
+  plain: string;
+  /** `plain` as it would be if a date in the text had been printed from a `Date`. */
+  printed?: string;
+  /** One for each option, in an order of their own. */
+  offered: string[];
   /** The same with the times of day left out of the text. A tool's argument that looks like one can be an ID. */
   shape: string;
   /** Another question may look the same, so no answer is known to be its own. */
   unclear?: boolean;
   /** The tool that asks, without what it was called with. */
   tool: string;
-  /** The run of the agent whose model reads the answer. */
+  /** The run of the agent whose model called the tool that asks. */
   call?: string;
+  /** Which question of that run it is, when its model reads the answer. */
+  nth?: number;
 }
 
 interface Asked extends Identity {
@@ -139,29 +157,26 @@ export interface Question {
   text: string;
   inputType?: HITLInputType;
   options?: HITLOption[];
+  /** One for each option, in their order. */
+  optionDigests?: string[];
 }
 
 export interface AskOptions {
   /** The steps and calls that the runtime counts as running. */
   running?: () => number;
   /** Runs before the pause: lets the steps beside it finish. */
-  settle?: () => Promise<unknown>;
+  settle?: (limitMs?: number) => Promise<unknown>;
   /** Reads the saved answers, where they don't come with the run. */
   refresh?: (place: number) => Promise<void>;
   signal?: AbortSignal;
+  /** The question among the calls of its branch. Gets the number of its answer. */
+  call?: Call;
   /** When the invocation must end, in milliseconds since the epoch. */
   deadlineMs?: number;
 }
 
 /** The answer, or the number to ask it under. */
 export type Outcome = { answered: true; answer: string | null } | { answered: false; number: number };
-
-async function digestOf(value: unknown): Promise<string> {
-  // Node 18 has no global Web Crypto. Everywhere else, edge runtimes included, it is there.
-  const { subtle } = globalThis.crypto ?? (await import('node:crypto')).webcrypto;
-  const bytes = new Uint8Array(await subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value))));
-  return Array.from(bytes.subarray(0, 16), byte => byte.toString(16).padStart(2, '0')).join('');
-}
 
 const CLOCK = String.raw`(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?`;
 const TIME_OF_DAY = new RegExp(
@@ -174,6 +189,38 @@ const TIME_OF_DAY = new RegExp(
 
 /** Only a time of day may change and leave it the same question. Amounts, IDs and dates are what is asked. */
 const withoutTimes = (text: string) => text.replace(TIME_OF_DAY, '$1<time>$2');
+
+/**
+ * The text without what only belongs to a notation. A step's result is printed
+ * as it is at first, and as the JSON it was saved as after a pause. Signs,
+ * decimal points, letters and digits stay, in their order.
+ */
+const plainText = (text: string) => text
+  .replace(/(?<=\d)T(?=\d)/g, ' ')
+  .replace(/["'`\u2018\u2019\u201c\u201d[\]{}()=:,\s]+/g, ' ')
+  .replace(/ (?=[.?!;]+(?: |$))/g, '')
+  .trim();
+
+const PRINTED_DATE = /\b(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d\d \d{4} \d\d:\d\d:\d\d GMT[+-]\d{4}(?: \([^()]*\))?/g;
+const JSON_DATE = /\b(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.\d{3}Z/g;
+/** A `Date` prints without its milliseconds. The mark keeps it apart from a text that had them, or never had any. */
+const printedDate = (text: string) => text.replace(PRINTED_DATE, date =>
+  `${new Date(date.replace(/ \(.*/, '')).toISOString().slice(0, 19)}~`);
+const asPrinted = (text: string) => text.replace(JSON_DATE, '$1~');
+
+/** The ids in an answer that chose from the options, or none when it can't be read as such. */
+function chosenIn(answer: string | null, inputType?: string): string[] {
+  if (answer === null) return [];
+  if (inputType !== 'multiselect' || !answer.startsWith('[')) return [answer];
+  try {
+    const ids = JSON.parse(answer) as unknown;
+    return Array.isArray(ids) && ids.every(id => typeof id === 'string') ? ids : [];
+  } catch {
+    return [];
+  }
+}
+
+const encodeOption = (option: unknown) => JSON.stringify(comparable(option));
 
 /** The questions of one run, as one attempt asks them. */
 export class Questions {
@@ -189,6 +236,10 @@ export class Questions {
   private readonly waiting = new Set<{ beside: boolean }>();
   private order: Promise<unknown> = Promise.resolve();
   private places = 0;
+  /** How many questions each run of an agent asked through the built-in tools, in this attempt. */
+  private readonly askedByCall = new Map<string, number>();
+  /** How many questions of this attempt have this plain text. */
+  private readonly askedPlain = new Map<string, number>();
   private openCalls = 0;
   private changedAt = 0;
 
@@ -216,9 +267,12 @@ export class Questions {
 
   private loadAsked(number: number, value: unknown): void {
     try {
-      const { d, s, w, p, b, t, c } = JSON.parse(String(value)) as Record<string, any>;
+      const { d, s, w, p, b, t, c, n, x, o } = JSON.parse(String(value)) as Record<string, any>;
       if (typeof d !== 'string' || !Number.isSafeInteger(p)) return;
-      this.asked.set(number, { digest: d, shape: s, tool: w, place: p, beside: b !== 0, ...(typeof t === 'string' ? { text: t, call: c } : {}) });
+      this.asked.set(number, {
+        digest: d, shape: s, tool: w, place: p, beside: b !== 0, plain: x, offered: Array.isArray(o) ? o : [], call: c, nth: n,
+        ...(typeof t === 'string' ? { text: t } : {}),
+      });
     } catch {
       // Then the answer counts as one from a version that saved no question.
     }
@@ -234,20 +288,26 @@ export class Questions {
     for (const [number, answer] of this.answers) entries[String(number)] = answer;
     for (const [number, asked] of this.asked) {
       if (!this.answers.has(number) && !this.given.has(number)) continue;
-      const { digest: d, shape: s, tool: w, place: p, beside, text: t, call: c } = asked;
-      entries[`q${number}`] = JSON.stringify({ d, s, w, p, b: beside ? 1 : 0, ...(t === undefined ? {} : { t, c }) });
+      const { digest: d, shape: s, tool: w, place: p, beside, text: t, call: c, nth: n, plain: x, offered } = asked;
+      entries[`q${number}`] = JSON.stringify({ d, s, w, p, b: beside ? 1 : 0, t, c, n, x, ...(offered.length ? { o: offered } : {}) });
       if (this.ownUsed.has(number)) entries[`u${number}`] = '1';
     }
     return entries;
   }
 
   /** Run the body of a step that may ask. {@link during} counts the step. */
-  insideStep<T>(label: string, run: () => T): T {
+  insideStep<T>(label: string, run: () => T, asking = { asked: false }): T {
     const outer = works.getStore();
     return works.run({
+      asking: [...(outer?.asking ?? []), asking],
       names: [...(outer?.names ?? []), `step ${label}`], args: outer?.args ?? [], unclear: outer?.unclear,
       steps: [...(outer?.steps ?? []), this],
     }, run);
+  }
+
+  /** A step around this one holds its answer too. */
+  askedBefore(): void {
+    for (const step of works.getStore()?.asking ?? []) step.asked = true;
   }
 
   /** How many calls are open, apart from the steps around the question. */
@@ -283,46 +343,77 @@ export class Questions {
     const place = this.places++;
     const running = options.running ?? (() => 0);
     const work = works.getStore();
+    for (const step of work?.asking ?? []) step.asked = true;
+    // A step that is at work already has to end before the run can pause. One
+    // that starts after the question may wait for its answer.
+    const limitMs = running() > 0 ? undefined : TURN_LIMIT_MS;
     const own = { beside: this.openBeside(work) > 0 || running() > 0 || this.waiting.size > 0 };
     for (const other of this.waiting) other.beside = true;
     this.waiting.add(own);
     this.changedAt = Date.now();
+    const use = (number: number): Outcome => {
+      this.used.add(number);
+      if (options.call) options.call.number = number;
+      return { answered: true, answer: this.answers.get(number)! };
+    };
     try {
       // One after another, so that questions claim their answers in the order they were asked in.
       const turn = this.order.then(async () => {
         await options.refresh?.(place);
         const identity = await identify(question, work);
-        return { identity, answer: this.claim(identity, place, own) };
+        if (work?.forModel) {
+          identity.nth = this.askedByCall.get(identity.call!) ?? 0;
+          this.askedByCall.set(identity.call!, identity.nth + 1);
+        }
+        this.askedPlain.set(identity.plain, (this.askedPlain.get(identity.plain) ?? 0) + 1);
+        const found = this.claim(question, identity, place, own);
+        if (found !== undefined) {
+          this.used.add(found);
+          this.ownUsed.add(found);
+        }
+        return { identity, found };
       });
       this.order = turn.catch(() => {});
-      const { identity, answer } = await turn;
-      if (answer) return answer;
+      const { identity, found } = await turn;
+      if (found !== undefined) return use(found);
 
-      own.beside ||= running() > 0;
-      await options.settle?.();
-      // Another branch may still have to ask for the answers left at this place.
-      const toTell = () => (work?.forModel ? this.toTell(identity, place) : []);
-      if (this.left(place).length > 1 || toTell().length > 0) await this.othersHadTheirTurn(own, () => running() + this.openBeside(work), options);
-
-      const told = toTell().at(-1);
-      if (told !== undefined) {
+      const tell = (number: number): Outcome => {
         // The model words its question anew when it is called again after the
         // pause. It is told what was asked, so it can't take the answer for
         // one to its new words, and the person isn't asked again.
-        this.used.add(told);
+        const { answer } = use(number) as { answer: string | null };
         // Now it belongs to this run of the agent, and isn't told to the next one.
-        if (this.asked.get(told)!.call === identity.call) this.ownUsed.add(told);
+        if (this.asked.get(number)!.call === identity.call) this.ownUsed.add(number);
         work!.forModel!.told = true;
-        const answer = this.answers.get(told)!;
         const reply = answer === null ? 'skipped it' : `answered ${JSON.stringify(answer)}`;
-        return { answered: true, answer: `The user was asked ${JSON.stringify(this.asked.get(told)!.text)} and ${reply}.` };
+        return { answered: true, answer: `The user was asked ${JSON.stringify(this.asked.get(number)!.text)} and ${reply}.` };
+      };
+      const sameCall = work?.forModel ? this.toTell(identity) : [];
+      if (sameCall.length === 1) return tell(sameCall[0]!);
+
+      own.beside ||= running() > 0;
+      await options.settle?.(limitMs);
+      // Another branch may still have to ask for the answers left at this place.
+      const reworded = () => (work?.forModel ? this.left(place).filter(number => this.asked.get(number)!.text !== undefined
+        && this.asked.get(number)!.tool === identity.tool) : []);
+      const alike = () => this.onlyOneAlike(question, identity);
+      if (this.left(place).length > 1 || reworded().length > 0 || alike() !== undefined) {
+        await this.othersHadTheirTurn(own, () => running() + this.openBeside(work), options);
       }
+      const other = alike();
+      if (other !== undefined) {
+        this.ownUsed.add(other);
+        return use(other);
+      }
+      // The agent's input changes too. Beside other work the answer could be another agent's.
+      const told = this.alone(own) ? reworded().at(-1) : undefined;
+      if (told !== undefined) return tell(told);
       // The pause saves which answers were used, so let the questions asked
       // meanwhile take theirs first.
       for (let order; order !== this.order;) await (order = this.order);
 
       const left = this.left(place);
-      if (left.length > 1) return this.changing(question, identity, place, own, left);
+      if (left.length > 1) return use(this.changing(question, identity, place, own, left));
 
       const number = this.newNumber(place);
       this.given.add(number);
@@ -334,21 +425,58 @@ export class Questions {
     }
   }
 
-  private claim(identity: Identity, place: number, own: { beside: boolean }): Outcome | undefined {
-    let found: number | undefined;
+  /** No other branch was, or may have been, at work beside any question of the run. */
+  private alone(own: { beside: boolean }): boolean {
+    return !own.beside && [...this.answers.keys()].every(number => this.asked.get(number)?.beside === false);
+  }
+
+  private unused(): Array<[number, Asked]> {
+    return [...this.answers.keys()].sort((a, b) => a - b)
+      .filter(number => !this.used.has(number) && this.asked.has(number))
+      .map(number => [number, this.asked.get(number)!]);
+  }
+
+  /** The answer that is this question's own. */
+  private claim(question: Question, identity: Identity, place: number, own: { beside: boolean }): number | undefined {
     if (this.answers.has(place) && !this.asked.has(place) && !this.used.has(place)) {
       // Saved by a version that kept no question: it goes by its place, as there.
-      found = place;
       this.asked.set(place, { ...identity, place, beside: own.beside });
-    } else {
-      const same = identity.unclear ? [] : [...this.answers.keys()].sort((a, b) => a - b)
-        .filter(number => !this.used.has(number) && this.asked.get(number)?.digest === identity.digest);
-      found = same.find(number => this.asked.get(number)!.place === place) ?? same[0];
+      return place;
     }
-    if (found === undefined) return undefined;
-    this.used.add(found);
-    this.ownUsed.add(found);
-    return { answered: true, answer: this.answers.get(found)! };
+    if (identity.unclear) return undefined;
+    const alone = this.alone(own);
+    const first = (found: Array<[number, Asked]>) =>
+      (found.find(([, asked]) => asked.place === place) ?? found[0])?.[0];
+    const same = this.unused().filter(([, asked]) => asked.digest === identity.digest);
+    const exact = first(same.filter(([, asked]) => asked.call === identity.call))
+      // The same words for another input can be about something else. One after
+      // another they can't be mixed up, and the input may hold the time.
+      ?? (alone ? first(same) : undefined);
+    if (exact !== undefined) return exact;
+    return this.unused().find(([number, asked]) => asked.place === place && asked.call === identity.call
+      && samePlainText(asked, identity)
+      && (sameOptions(asked, identity) || (alone && this.stillOffered(number, asked, question))))?.[0];
+  }
+
+  /** What was chosen is offered now too, with the same content. */
+  private stillOffered(number: number, asked: Asked, question: Question): boolean {
+    const chosen = chosenIn(this.answers.get(number)!, question.inputType);
+    return chosen.length > 0 && chosen.every(id => {
+      const at = (question.options ?? []).findIndex(option => (typeof option === 'string' ? option : option.id) === id);
+      return at >= 0 && asked.offered.includes(question.optionDigests![at]!);
+    });
+  }
+
+  /**
+   * Beside other branches, the one answer to these words with other options,
+   * when what was chosen is still offered and this is the one call that asks so.
+   */
+  private onlyOneAlike(question: Question, identity: Identity): number | undefined {
+    if (identity.unclear || this.askedPlain.get(identity.plain) !== 1) return undefined;
+    const alike = [...this.asked].filter(([number, asked]) => this.answers.has(number) && samePlainText(asked, identity));
+    if (alike.length !== 1) return undefined;
+    const [[number, asked]] = alike as [[number, Asked]];
+    return !this.used.has(number) && asked.call === identity.call && this.stillOffered(number, asked, question) ? number : undefined;
   }
 
   /** The answers given at a place that no question, in any attempt, was found for. */
@@ -358,27 +486,21 @@ export class Questions {
   }
 
   /**
-   * The answers an agent's tool got at a place under other words. One that was
-   * used before counts only in the same run of the agent: the model may have
-   * repeated its question after one pause, and word it anew after the next. In
-   * another run of the agent it is the answer to an earlier question.
+   * What the person was asked for this question of this run of the agent, in
+   * other words. It counts after later pauses too: the model may repeat its
+   * question after one pause, and word it anew after the next.
    */
-  private toTell(identity: Identity, place: number): number[] {
-    return [...this.answers.keys()].sort((a, b) => a - b).filter(number => {
-      const asked = this.asked.get(number);
-      return !this.used.has(number) && asked?.place === place && asked.text !== undefined && asked.tool === identity.tool
-        && (!this.ownUsed.has(number) || asked.call === identity.call);
-    });
+  private toTell(identity: Identity): number[] {
+    return this.unused().filter(([, asked]) => asked.text !== undefined && asked.tool === identity.tool
+      && asked.call === identity.call && asked.nth === identity.nth).map(([number]) => number);
   }
 
   /** The place was asked at least twice, and each time under another text. */
-  private changing(question: Question, identity: Identity, place: number, own: { beside: boolean }, left: number[]): Outcome {
+  private changing(question: Question, identity: Identity, place: number, own: { beside: boolean }, left: number[]): number {
     const latest = left.at(-1)!;
-    const alone = !own.beside && [...this.answers.keys()].every(number => this.asked.get(number)?.beside === false);
     // An approval is only ever for the words the person saw.
-    if (alone && question.inputType !== 'approval' && !identity.unclear && this.asked.get(latest)!.shape === identity.shape) {
-      this.used.add(latest);
-      return { answered: true, answer: this.answers.get(latest)! };
+    if (this.alone(own) && question.inputType !== 'approval' && !identity.unclear && this.asked.get(latest)!.shape === identity.shape) {
+      return latest;
     }
     throw new ActivationError(
       ActivationErrorCode.NonDeterministicReplay,
@@ -386,8 +508,8 @@ export class Questions {
       `(pause_index ${left.join(' and ')}), so the run can't tell whose answers they are. ` + (identity.unclear
         ? 'It is asked by a tool whose arguments can\'t be compared. Call the tool with plain data, ' +
           'without functions or objects that hide what they hold.'
-        : 'Give the question a text that doesn\'t change when the run resumes: compute a changing value in a step, ' +
-          'so it stays the same after a pause.'),
+        : 'Give the question a text and options that don\'t change when the run resumes: compute them in a step, ' +
+          'so they stay the same after a pause.'),
     );
   }
 
@@ -411,14 +533,26 @@ export class Questions {
   }
 }
 
+const samePlainText = (asked: Asked, identity: Identity) =>
+  asked.plain !== undefined && (asked.plain === identity.plain || asked.plain === identity.printed);
+const sameOptions = (asked: Asked, identity: Identity) => asked.offered.join() === identity.offered.join();
+
 async function identify(question: Question, work: Work | undefined): Promise<Identity> {
-  const rest = [question.inputType ?? null, question.options ?? null, work?.names ?? []];
-  const args = work?.args ?? [];
+  const from = [question.inputType ?? null, work?.names ?? [], work?.args ?? []];
+  const text = work?.says ?? question.text;
+  // What a confirmed call does is compared as it is.
+  const plain = work?.says === undefined ? plainText : (value: string) => value;
+  question.optionDigests = await Promise.all((question.options ?? []).map(option => digestOf(encodeOption(option))));
+  const offered = [...question.optionDigests].sort();
+  const printed = asPrinted(text);
   return {
-    digest: await digestOf([question.text, ...rest, args]),
-    shape: await digestOf([withoutTimes(question.text), ...rest, args]),
+    digest: await digestOf([text, ...from, offered]),
+    plain: await digestOf([plain(printedDate(text)), ...from]),
+    ...(printed === text ? {} : { printed: await digestOf([plain(printed), ...from]) }),
+    offered,
+    shape: await digestOf([withoutTimes(text), ...from, offered]),
     tool: await digestOf(work?.names ?? []),
     ...(work?.unclear ? { unclear: true } : {}),
-    ...(work?.forModel ? { call: await digestOf([work.names, work.agent!.input]) } : {}),
+    ...(work?.agent ? { call: await digestOf([work.names, work.agent.input]) } : {}),
   };
 }

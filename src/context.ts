@@ -37,6 +37,9 @@ import type { ProgressOptions } from './progress.js';
 import { abortable, throwIfAborted } from './cancellation.js';
 import { isControlFlow } from './control-flow.js';
 import { callLabel, nextStepCall, runInsideStep, SavedSteps } from './step-identity.js';
+import type { StepCall } from './step-identity.js';
+import { callsBefore, describeCalls, noteCall, sameCalls } from './branch.js';
+import type { Before, Call } from './branch.js';
 import { readRunTime, RunClock, runNestedCountingReads } from './run-clock.js';
 
 function getNativeLogFn() {
@@ -219,6 +222,7 @@ class MemoryStorage implements StorageBackend {
 export class ContextImpl implements Context {
   private storage: StorageBackend;
   private readonly _questions = new Questions();
+  private readonly _agentRuns = new Map<string, number>();
   private _questionsLoaded = false;
   private _emitter?: EventEmitter;
   private _checkpointSnapshot = new Map<string, any>();
@@ -329,7 +333,17 @@ export class ContextImpl implements Context {
     fn?: ((input: I) => T | Promise<T>) | StepOptions<I>,
     options?: StepOptions<I>,
   ): Promise<T> {
-    return this._questions.during(() => this.callStep(stepName, fn, options));
+    // Both before anything is awaited, while the branch that calls is known.
+    const before = callsBefore(this._questions);
+    const noted = noteCall(this._questions, { label: '' });
+    return this._questions.during(() => this.callStep(stepName, fn, options, before, noted));
+  }
+
+  /** @internal An agent's run, which the steps after it are known by. */
+  noteAgent(name: string): void {
+    const number = this._agentRuns.get(name) ?? 0;
+    this._agentRuns.set(name, number + 1);
+    noteCall(this._questions, { label: JSON.stringify(['agent', name, number]) });
   }
 
   /** @internal A model call of an agent, which a question beside it must know of. */
@@ -339,8 +353,10 @@ export class ContextImpl implements Context {
 
   private async callStep<T, I>(
     stepName: string | DeclaredStep<I, T>,
-    fn?: ((input: I) => T | Promise<T>) | StepOptions<I>,
-    options?: StepOptions<I>,
+    fn: ((input: I) => T | Promise<T>) | StepOptions<I> | undefined,
+    options: StepOptions<I> | undefined,
+    before: Call[],
+    noted: Call,
   ): Promise<T> {
     if (typeof stepName !== 'string') {
       const ordinal = nextActivationOrdinal('step') ?? this._activationStepCounter++;
@@ -387,21 +403,27 @@ export class ContextImpl implements Context {
     // Numbered before anything is awaited, so steps started together keep the
     // order they were called in.
     const next = nextStepCall(this._stepCalls, stepName, options?.key);
+    noted.label = callLabel(next);
     const steps = await (this._savedSteps ??= this.loadSavedSteps());
     const saved = await steps.result(next);
-    if ('key' in saved) return saved.value as T;
+    if ('key' in saved) {
+      await this.checkWhoAsked(next, before);
+      return saved.value as T;
+    }
     const call = saved.runAs;
+    const asking = { asked: false };
 
     let result: T;
     try {
       result = await runInsideStep(this._stepCalls, call, () =>
         runNestedCountingReads(`step:${callLabel(call)}`,
-          () => this._questions.insideStep(callLabel(call), () => runInWorkflowStep(body)), `step:${call.name}`));
+          () => this._questions.insideStep(callLabel(call), () => runInWorkflowStep(body), asking), `step:${call.name}`));
     } catch (error) {
       if (!isControlFlow(error)) await steps.fail(call, error);
       throw error;
     }
     try {
+      if (asking.asked) await this.storage.setCheckpoint(this.askedKey(call), await describeCalls(before));
       await steps.record(call, result);
     } catch (error) {
       // JSON can't hold the result, or the storage failed. The workflow sees
@@ -410,6 +432,24 @@ export class ContextImpl implements Context {
       throw error;
     }
     return result;
+  }
+
+  private askedKey(call: StepCall): string {
+    return `asked_step:${callLabel(call)}`;
+  }
+
+  /** A finished step that asked goes only to a call that comes after the same calls as the one that asked. */
+  private async checkWhoAsked(call: StepCall, before: Call[]): Promise<void> {
+    const saved = await this.storage.getCheckpoint(this.askedKey(call)) as Before | undefined;
+    // None when the step asked nothing, or was saved by an earlier version.
+    if (!saved) return;
+    this._questions.askedBefore();
+    if (sameCalls(saved, await describeCalls(before))) return;
+    throw new ActivationError(
+      ActivationErrorCode.NonDeterministicReplay,
+      `step '${call.name}' asked a question, and now comes after other steps or questions than it did then, so the run ` +
+      "can't tell whose answer its result holds. Give each such step a `key` or a name of its own.",
+    );
   }
 
   private async loadSavedSteps(): Promise<SavedSteps> {
@@ -520,10 +560,12 @@ export class ContextImpl implements Context {
     if (options?.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 0)) {
       throw new RangeError('timeoutMs must be a non-negative safe integer');
     }
+    const call = noteCall(this._questions, {});
     // Check for a saved response (resume path)
     const outcome = await this._questions.ask({ text: question, inputType: options?.inputType, options: options?.options }, {
       running: () => this._activationClient?.inFlight(this.runId) ?? 0,
       refresh: place => this.loadAnswers(place),
+      call,
       signal: this.signal,
     });
     if (outcome.answered) return outcome.answer;

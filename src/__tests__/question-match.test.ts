@@ -188,7 +188,7 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     const error = await run.output().then(() => undefined, caught => caught as Error);
 
     expect(error?.message).toContain('the question at place 0');
-    expect(error?.message).toContain("a text that doesn't change");
+    expect(error?.message).toContain("a text and options that don't change");
     expect(run.asked).toHaveLength(2);
     for (const { question } of run.asked) expect(error?.message).not.toContain(question);
     expect(error?.message).not.toMatch(/answer to|Ann|Bob|Cid|12:0/);
@@ -213,7 +213,7 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     const run = start(async (ctx, pass) => ctx.waitForUser(texts[pass - 1], options as any));
     run.answer = () => 'approve';
 
-    await expect(run.output()).rejects.toThrow('compute a changing value in a step');
+    await expect(run.output()).rejects.toThrow('compute them in a step');
     expect(run.questions).toEqual(texts.slice(0, 2));
   });
 
@@ -222,6 +222,7 @@ describe.each(MODES)('whose answer it is, %s', mode => {
     ['14:05:03', '14:05:09', '14:06:00'],
     ['3:05', '3:59', '4:00'],
     ['3:05 PM', '3:06 PM', '3:07 PM'],
+    ['2:05pm', '2:06pm', '2:07pm'],
     ['2027-01-01T14:05:03Z', '2027-01-01T14:05:09.120Z', '2027-01-01T15:00:00Z'],
     // Answered the next day, and the second time on the same day.
     ['2027-01-01T23:59:58Z', '2027-01-02T09:00:00Z', '2027-01-02T09:04:10Z'],
@@ -273,6 +274,183 @@ describe.each(MODES)('whose answer it is, %s', mode => {
 
     for (const [name, answer] of await run.output()) expect(askers.get(answer)).toBe(name);
     expect(run.asked).toHaveLength(2);
+  });
+
+  const DAY = Date.UTC(2027, 0, 1, 10);
+  it.each<[string, () => unknown, (value: any) => string]>([
+    ['a date', () => new Date(DAY), value => `Close ${value}?`],
+    ['a date with milliseconds in a row', () => ({ at: new Date(DAY + 123) }), value => `Close on ${value.at}.`],
+    ['a list', () => [1, 2], value => `Close ${value}?`],
+    ['a row as JSON', () => ({ id: 1, at: new Date(DAY), note: undefined }), value => `Close ${JSON.stringify(value)}?`],
+  ])('asks once when a step gives %s as it is first and as JSON after the pause', async (_name, load, text) => {
+    const run = start(async ctx => {
+      const question = text(await ctx.step('load', load));
+      return [await ctx.waitForUser(question, APPROVAL as any), await ctx.waitForUser('Ready?'), await ctx.waitForUser('Sure?')];
+    });
+    run.answer = asked => `answer ${asked.number}`;
+
+    expect(await run.output()).toEqual(['answer 0', 'answer 1', 'answer 2']);
+    expect(run.asked).toHaveLength(3);
+  });
+
+  it.each([
+    ['Close id=0?', "Close {'id': 0}?"],
+    ['Close (1, 2)?', 'Close [1, 2]?'],
+    ['Close [1,2]!', 'Close 1, 2!'],
+    ['Close 2027-01-01 10:00:00?', 'Close 2027-01-01T10:00:00?'],
+  ])('knows an approval again when only its notation changes: %s, %s', async (first, later) => {
+    const run = start(async (ctx, pass) => [
+      await ctx.waitForUser(pass === 1 ? first : later, APPROVAL as any), await ctx.waitForUser('Ready?'), await ctx.waitForUser('Sure?'),
+    ]);
+
+    expect(await run.output()).toEqual([to(first), to('Ready?'), to('Sure?')]);
+    expect(run.asked).toHaveLength(3);
+  });
+
+  it.each([
+    ['the sign', 'Pay -5?', 'Pay 5?'],
+    ['the decimal point', 'Pay 1.5?', 'Pay 15?'],
+    ['the order', 'Move 1, 2?', 'Move 2, 1?'],
+    ['the instant of a date', `Close ${new Date(DAY)}?`, `Close ${new Date(DAY + 1000).toISOString()}?`],
+  ])('asks again when %s of a question changes', async (_name, first, later) => {
+    const run = start(async (ctx, pass) => ctx.waitForUser(pass === 1 ? first : later, APPROVAL as any));
+
+    expect(await run.output()).toBe(to(later));
+    expect(run.questions).toEqual([first, later]);
+  });
+
+  const choices = (...ids: string[]) => ids.map(id => ({ id, label: id.toUpperCase() }));
+  const choose = (chosen: unknown, options: (pass: number) => any[], inputType = 'select', beside?: (ctx: any) => Promise<unknown>) => {
+    const run = start(async (ctx, pass) => {
+      const ask = ctx.waitForUser('Which?', { inputType: inputType as any, options: options(pass) });
+      const [answer] = await Promise.all([ask, beside?.(ctx)]);
+      await ctx.waitForUser('Ready?');
+      return [answer, await ctx.waitForUser('Sure?')];
+    });
+    run.answer = asked => (asked.question === 'Which?' ? chosen : to(asked.question));
+    return run;
+  };
+  it.each<[string, unknown, (pass: number) => any[], string?]>([
+    ['come in another order', 'a', pass => (pass % 2 ? choices('a', 'b') : choices('b', 'a'))],
+    ['change and the chosen one stays', 'a', pass => choices('a', `c${pass}`)],
+    ['change and all the chosen ones stay', '["a","b"]', pass => choices(`c${pass}`, 'b', 'a'), 'multiselect'],
+  ])('asks once when the options %s', async (_name, chosen, options, inputType) => {
+    const run = choose(chosen, options, inputType);
+
+    expect(await run.output()).toEqual([chosen, to('Sure?')]);
+    expect(run.asked).toHaveLength(3);
+  });
+
+  it('asks once when the options change beside a step', async () => {
+    const run = choose('a', pass => choices('a', `c${pass}`), 'select', ctx => ctx.step('slow', () => wait(20)));
+
+    expect((await run.output())[0]).toBe('a');
+    expect(run.questions.filter(question => question === 'Which?')).toHaveLength(1);
+  });
+
+  it('never uses an answer with changed options for one of two calls that look alike', async () => {
+    const run = start((ctx, pass) => Promise.all((pass % 2 ? [1, 2] : [2, 1]).map(item =>
+      ctx.waitForUser('Which?', { inputType: 'select', options: choices('a', `item${item}`, `c${pass}`) }))));
+    run.answer = () => 'a';
+
+    await expect(run.output()).rejects.toThrow('options');
+  });
+
+  it.each<[string, unknown, (pass: number) => any[], string?]>([
+    ['the chosen option is another one now', 'a', pass => [{ id: 'a', label: `Pay ${pass} EUR` }]],
+    ['the chosen option is gone', 'c1', pass => choices('a', `c${pass}`)],
+    ['one of the chosen options is gone', '["a","c1"]', pass => choices('a', `c${pass}`), 'multiselect'],
+    ['the user typed an answer', '__custom__:mine', pass => choices('a', `c${pass}`)],
+  ])('asks once more and then stops, and names the options, when %s', async (_name, chosen, options, inputType) => {
+    const run = choose(chosen, options, inputType);
+
+    await expect(run.output()).rejects.toThrow("a text and options that don't change");
+    expect(run.questions).toEqual(['Which?', 'Which?']);
+  });
+
+  it('tells each of two agents beside each other about its own question, in any order', async () => {
+    const run = start(async (ctx, pass) => Promise.all((pass % 2 ? [1, 2] : [2, 1]).map(async item => [item, JSON.parse((
+      await agent('helper', [new AskUserTool(ctx)], results => (
+        results.length === 0 ? [['ask_user', { question: `Item ${item} ok, in pass ${'abcdefgh'[pass]}?` }]] : results[0]
+      )).run(`Check item ${item}`, ctx as any)).output)])));
+
+    for (const [item, told] of await run.output()) expect(told).toMatch(new RegExp(`asked "Item ${item} ok.*answered "answer to Item ${item} ok`));
+    expect(run.asked).toHaveLength(2);
+  });
+
+  it('keeps the same words of two runs of an agent with other input apart', async () => {
+    const askers = new Map<string, number>();
+    const run = start(async (ctx, pass) => Promise.all((pass === 1 ? [1, 2] : [2, 1]).map(async item => {
+      const gate = tool('gate', { description: 'Gate', durable: false }, async (inner: any) => {
+        try {
+          return await inner.waitForUser('Approve?');
+        } catch (error: any) {
+          if (error.pauseIndex !== undefined) askers.set(`answer ${error.pauseIndex}`, item);
+          throw error;
+        }
+      });
+      const { output } = await agent('gater', [gate], results => (results.length === 0 ? [['gate', {}]] : results[0]))
+        .run(`Check item ${item}`, ctx as any);
+      return [item, JSON.parse(output)];
+    })));
+    run.answer = asked => `answer ${asked.number}`;
+
+    for (const [item, answer] of await run.output()) expect(askers.get(answer)).toBe(item);
+    expect(run.asked).toHaveLength(2);
+  });
+
+  it.each(['an agent', 'the workflow'])('runs an approved call of %s once when its arguments come in another order', async caller => {
+    const paid: unknown[] = [];
+    const run = start(async (ctx, pass) => {
+      const pay = tool('pay', { description: 'Pay', confirmation: true }, async (_ctx: any, args: any) => { paid.push(args); return 'paid'; }) as any;
+      const args = pass % 2 ? { to: 'Ann', amount: { value: 1, unit: 'EUR' } } : { amount: { unit: 'EUR', value: 1 }, to: 'Ann' };
+      if (caller === 'the workflow') return pay(ctx, args);
+      return JSON.parse((await agent('payer', [pay], results => (results.length === 0 ? [['pay', args]] : results[0])).run('Pay', ctx as any)).output);
+    });
+    run.answer = () => 'approve';
+
+    expect(await run.output()).toBe('paid');
+    expect(paid).toHaveLength(1);
+    expect(run.asked).toHaveLength(1);
+  });
+
+  it('asks a question that a step started after it waits for', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] });
+    let ended = false;
+    const outcome = start(async ctx => {
+      const answer = ctx.waitForUser('Ready?');
+      return Promise.all([answer, ctx.step('after', () => answer)]);
+    }).output().finally(() => { ended = true; });
+    for (let turn = 0; turn < 500 && !ended; turn++) {
+      await vi.advanceTimersByTimeAsync(1_000);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+
+    expect(ended).toBe(true);
+    expect(await outcome).toEqual([to('Ready?'), to('Ready?')]);
+  });
+
+  it('saves and prints nothing readable of a question, its options or its arguments', async () => {
+    const printed: unknown[] = [];
+    for (const method of ['log', 'info', 'warn', 'error', 'debug'] as const) vi.mocked(console[method]).mockImplementation((...line) => { printed.push(line); });
+    const saved: string[] = [];
+    const run = start(async (ctx, pass) => {
+      const gate = tool('gate', { description: 'Gate', durable: false }, async (inner: any, _args: any) =>
+        inner.waitForUser(`SECRET text${pass > 2 ? ' anew' : ''}?`, { inputType: 'select', options: [{ id: 'SECRET-id', label: 'SECRET label' }] })) as any;
+      await gate(ctx, { account: 'SECRET argument' });
+      // An agent logs what its model calls a tool with, so that is left out here.
+      await agent('helper', [gate], results => (results.length === 0 ? [['gate', {}]] : 'done')).run('SECRET input', ctx as any);
+      return ctx.waitForUser('Sure?');
+    });
+    run.answer = () => 'fine';
+    run.afterPause = () => { saved.push(run.row.step_events ?? ''); };
+
+    const error = await run.output().then(() => undefined, caught => caught as Error);
+
+    expect(saved.join()).toContain('"q0"');
+    expect(saved.join()).not.toContain('SECRET');
+    expect(JSON.stringify(printed)).not.toContain('SECRET');
+    expect(String(error?.message)).not.toContain('SECRET');
   });
 
   /** Two calls of one tool side by side. The second asks first, and after a pause the first does. */
@@ -694,6 +872,52 @@ describe('a local context', () => {
 
     expect(output).toBe('answer 2');
     expect(asked).toHaveLength(2);
+  });
+
+  /** Each item has a step of its own and then the same-named one, which asks. Item 2 gets there first. */
+  const items = (own: (ctx: ContextImpl, item: number) => Promise<unknown>) => (ctx: ContextImpl) => Promise.all([1, 2].map(async item => {
+    await own(ctx, item);
+    return [item, await ctx.step('approve', () => ctx.waitForUser(`Item ${item}?`))];
+  }));
+
+  it.each<[string, (ctx: ContextImpl, item: number) => Promise<unknown>]>([
+    ['steps', (ctx, item) => ctx.step(`load ${item}`, () => wait(item === 1 ? 40 : 2))],
+    ['same-named steps', (ctx, item) => ctx.step('load', () => wait(item === 1 ? 40 : 2))],
+  ])('stops instead of giving a step the answer that a same-named one got after other %s', async (_name, own) => {
+    await expect(resume(items(own))).rejects.toThrow("step 'approve' asked a question");
+  });
+
+  it('gives same-named steps side by side their own answers', async () => {
+    const { output, asked } = await resume(async ctx => {
+      const answers = await items(async () => {})(ctx);
+      return [answers, await ctx.waitForUser('Sure?')];
+    });
+
+    expect(output).toEqual([[[1, 'answer 1'], [2, 'answer 2']], 'answer 3']);
+    expect(asked).toEqual(['Item 1?', 'Item 2?', 'Sure?']);
+  });
+
+  it('hands out a step that asked when what came before it is the same in other words', async () => {
+    let pass = 0;
+    const { output, asked } = await resume(async ctx => {
+      pass += 1;
+      await Promise.all([ctx.step('a', () => wait(pass * 5)), ctx.step('b', () => wait(20 - pass * 5))]);
+      await ctx.waitForUser(`How many at 12:0${Math.min(pass, 3)}?`);
+      const inner = await ctx.step('outer', () => ctx.step('approve', () => ctx.waitForUser('Go?')));
+      return [inner, await ctx.waitForUser('Sure?')];
+    });
+
+    expect(output).toEqual(['answer 3', 'answer 4']);
+    expect(asked).toHaveLength(4);
+  });
+
+  it('goes on with a step that asked on an earlier version', async () => {
+    const storage = new ContextImpl('invocation', 'run-local', 0, 'test', { storage: 'memory' }) as any;
+    await storage.storage.setCheckpoint('step:approve', 'yes');
+    const ctx = new ContextImpl('invocation', 'run-local', 0, 'test', { storage: 'memory' }) as any;
+    ctx.storage = storage.storage;
+
+    expect(await ctx.step('approve', () => 'no')).toBe('yes');
   });
 
   it('asks without a global Web Crypto, as on Node 18', async () => {

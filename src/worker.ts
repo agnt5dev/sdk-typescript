@@ -967,7 +967,7 @@ class SimpleContext implements Context {
     // let other steps finish first: under a released lease they never can.
     const outcome = await this._questions.ask({ text: question, inputType: options?.inputType, options: options?.options }, {
       running: () => this._activationClient?.inFlight(this.runId) ?? 0,
-      settle: () => Promise.resolve(this._activationClient?.holdWhileInFlight(this.runId, 0, undefined, this._signal)),
+      settle: limitMs => Promise.resolve(this._activationClient?.holdWhileInFlight(this.runId, 0, limitMs, this._signal)),
       signal: this._signal,
     });
     if (outcome.answered) return outcome.answer;

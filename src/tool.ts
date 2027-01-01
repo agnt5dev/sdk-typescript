@@ -26,7 +26,7 @@ import {
 } from './activation.js';
 import type { ActivationDecision } from './activation.js';
 import { normalizeStepInput } from './step-input.js';
-import { askForTool, runInWork } from './questions.js';
+import { askForTool, comparable, runInWork } from './questions.js';
 import type { AgentCall } from './questions.js';
 import { inWorkflowStep } from './step-scope.js';
 import type { NestedAgent } from './tool-calls.js';
@@ -300,7 +300,7 @@ export class Tool<TInput = any, TOutput = any> {
         { id: 'approve', label: 'Approve' },
         { id: 'reject', label: 'Reject' },
       ],
-    }));
+    }), JSON.stringify([this.name, comparable(normalizeStepInput(args))]));
     // The person decided on a call with other arguments, which the model made
     // before the pause.
     if (told) return `${decision} This call is a different one, so it did not run.`;
